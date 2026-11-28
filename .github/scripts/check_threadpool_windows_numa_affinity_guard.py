@@ -32,7 +32,7 @@ def check_repo(repo_root):
         return [(TARGET.as_posix(), 0, 'missing file')]
 
     text = path.read_text(encoding='utf-8', errors='ignore')
-    alloc_text = extract_braced_block(text, 'ThreadPool* ThreadPool::allocThreadPools(x265_param* p, int& numPools, bool isThreadsReserved)')
+    alloc_text = extract_braced_block(text, 'ThreadPool* ThreadPool::allocThreadPools(')
     cpu_text = extract_braced_block(text, 'int ThreadPool::getCpuCount()')
     failures = []
 

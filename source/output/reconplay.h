@@ -56,7 +56,7 @@ protected:
     int    height;         /* height of frame */
     int    colorSpace;     /* color space of frame */
 
-    int    poc[RECON_BUF_SIZE];
+    AtomicInt32    poc[RECON_BUF_SIZE];
     pixel* frameData[RECON_BUF_SIZE];
 
     /* Note that the class uses read and write counters to signal that reads and

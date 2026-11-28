@@ -34,6 +34,7 @@
 #include <charconv>
 #include <cctype>
 #include <cerrno>
+#include <limits>
 
 #if _MSC_VER
 #pragma warning(disable: 4996) // POSIX functions are just fine, thanks
@@ -99,6 +100,7 @@ namespace X265_NS {
 struct ParamInstance
 {
     x265_param* param;
+    char* foveaGazeFile;
     ParamInstance* next;
 };
 
@@ -121,6 +123,7 @@ static bool registerParamInstance(x265_param* param)
     if (!entry)
         return false;
     entry->param = param;
+    entry->foveaGazeFile = nullptr;
     entry->next = g_paramInstances;
     g_paramInstances = entry;
     return true;
@@ -136,11 +139,42 @@ static void unregisterParamInstance(x265_param* param)
         if (entry->param == param)
         {
             *current = entry->next;
+            std::free(entry->foveaGazeFile);
             x265_free(entry);
             return;
         }
         current = &entry->next;
     }
+}
+
+static bool setFoveaGazeFile(x265_param* param, const char* path)
+{
+    if (path)
+    {
+        size_t length = 0;
+        while (length < X265_MAX_STRING_SIZE && path[length])
+            ++length;
+        if (length == X265_MAX_STRING_SIZE)
+            return false;
+    }
+
+    ScopedLock lock(g_paramInstanceLock);
+    for (ParamInstance* entry = g_paramInstances; entry; entry = entry->next)
+    {
+        if (entry->param != param)
+            continue;
+
+        char* ownedPath = path ? strdup(path) : nullptr;
+        if (path && !ownedPath)
+            return false;
+        std::free(entry->foveaGazeFile);
+        entry->foveaGazeFile = ownedPath;
+        param->foveaGazeFile = ownedPath;
+        return true;
+    }
+
+    param->foveaGazeFile = const_cast<char*>(path);
+    return true;
 }
 
 bool isAllocatedParamInstance(const x265_param* param)
@@ -283,6 +317,9 @@ void finalizeZoneParamCopy(x265_param* zoneParam, const x265_param* src)
         return;
 
     resetZoneParamDetachedState(zoneParam);
+    zoneParam->foveaGazeFile = nullptr;
+    if (src && !setFoveaGazeFile(zoneParam, src->foveaGazeFile))
+        x265_log(nullptr, X265_LOG_ERROR, "unable to copy the fovea gaze file path\n");
 
 #ifdef SVT_HEVC
     if (src && !copySvtHevcParamStorage(zoneParam, src))
@@ -440,6 +477,7 @@ void x265_param_default(x265_param* param)
     EB_H265_ENC_CONFIGURATION* svtParam = getSvtHevcParamStorage(param);
 #endif
 
+    setFoveaGazeFile(param, nullptr);
     std::fill_n(reinterpret_cast<uint8_t*>(param), sizeof(x265_param), uint8_t(0));
 
     /* Applying default values to all elements in the param structure */
@@ -728,14 +766,12 @@ void x265_param_default(x265_param* param)
 
     /* MCSTF */
     param->bEnableTemporalFilter = 0;
-    param->temporalFilterStrength = 0.95;
-    param->searchRangeForLayer0 = 3;
-    param->searchRangeForLayer1 = 3;
-    param->searchRangeForLayer2 = 3;
+    param->bSelectiveMCSTF = 0;
 
     /* Threaded ME */
     param->tmeTaskBlockSize = 1;
     param->tmeNumBufferRows = 10;
+    param->tmeNumThreads = 0;
 
     /*Alpha Channel Encoding*/
     param->bEnableAlpha = 0;
@@ -756,6 +792,14 @@ void x265_param_default(x265_param* param)
     param->bEnableSCC = 0;
 
     param->bConfigRCFrame = 0;
+
+    /* Foveated encoding - all disabled by default; encoder is bit-for-bit
+     * identical to upstream when foveaDelta == 0 */
+    param->foveaGazeX    = -1.0f;  /* -1 = use frame center */
+    param->foveaGazeY    = -1.0f;
+    param->foveaDelta    = 0.0f;   /* 0 = foveation disabled */
+    param->foveaSigma    = 0.0f;   /* 0 = auto (95px) */
+    param->foveaGazeFile = nullptr;
 }
 
 int x265_param_default_preset(x265_param* param, const char* preset, const char* tune)
@@ -1476,6 +1520,31 @@ static bool parseOptionDoubleToken(const char* token, size_t length, double& val
     return false;
 }
 
+static bool parseFoveaFloat(const char* value, size_t length, float& output)
+{
+    double parsed = 0.0;
+    if (!parseOptionDoubleToken(value, length, parsed) ||
+        std::abs(parsed) > std::numeric_limits<float>::max())
+        return false;
+    output = static_cast<float>(parsed);
+    return true;
+}
+
+static bool parseFoveaGaze(const char* value, x265_param* param)
+{
+    const char* xToken = nullptr;
+    const char* yToken = nullptr;
+    size_t xLength = 0, yLength = 0;
+    float x = 0.0f, y = 0.0f;
+    if (!splitOptionPair(value, ',', xToken, xLength, yToken, yLength) ||
+        !parseFoveaFloat(xToken, xLength, x) || !parseFoveaFloat(yToken, yLength, y))
+        return false;
+
+    param->foveaGazeX = x;
+    param->foveaGazeY = y;
+    return true;
+}
+
 static bool parseZoneOptionEntry(char* entry, char* entryEnd, x265_zone& zone)
 {
     if (!entry || !entryEnd || entry >= entryEnd)
@@ -2047,6 +2116,10 @@ int x265_zone_param_parse(x265_param* p, const char* name, const char* value)
             p->rdPenalty = rdPenalty;
     }
     OPT("dynamic-rd") bError |= !parseOptionDoubleToken(value, std::strlen(value), p->dynamicRd);
+    OPT("fovea-gaze") bError |= !parseFoveaGaze(value, p);
+    OPT("fovea-delta") bError |= !parseFoveaFloat(value, std::strlen(value), p->foveaDelta);
+    OPT("fovea-sigma") bError |= !parseFoveaFloat(value, std::strlen(value), p->foveaSigma);
+    OPT("fovea-gaze-file") bError |= !setFoveaGazeFile(p, value);
     else
         return X265_PARAM_BAD_NAME;
 
@@ -3493,6 +3566,15 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         OPT("film-grain") p->filmGrain = (char* )value;
         OPT("aom-film-grain") p->aomFilmGrain = (char*)value;
         OPT("mcstf") p->bEnableTemporalFilter = atobool(value);
+        OPT("mcstf-ref-range")
+        {
+            int refRange = 0;
+            if (!parseOptionNonNegativeIntToken(value, std::strlen(value), INT_MAX, refRange) || refRange < 1)
+                bError = true;
+            else
+                p->mcstfFrameRange = refRange;
+        }
+        OPT("selective-mcstf") p->bSelectiveMCSTF = atobool(value);
         OPT("sbrc") p->bEnableSBRC = atobool(value);
 #if ENABLE_ALPHA
         OPT("alpha")
@@ -3535,6 +3617,10 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
 #endif
         OPT("frame-rc") p->bConfigRCFrame = atobool(value);
         OPT("threaded-me") p->bThreadedME = atobool(value);
+        OPT("fovea-gaze") bError |= !bValueWasNull && !parseFoveaGaze(value, p);
+        OPT("fovea-delta") bError |= !bValueWasNull && !parseFoveaFloat(value, std::strlen(value), p->foveaDelta);
+        OPT("fovea-sigma") bError |= !bValueWasNull && !parseFoveaFloat(value, std::strlen(value), p->foveaSigma);
+        OPT("fovea-gaze-file") bError |= !bValueWasNull && !setFoveaGazeFile(p, value);
         else
             return X265_PARAM_BAD_NAME;
     }
@@ -4083,6 +4169,13 @@ int x265_check_params(x265_param* param)
             }
         }
     }
+    if (param->mcstfFrameRange > 4)
+    {
+        param->mcstfFrameRange = 4;
+        x265_log(param, X265_LOG_WARNING, "MCSTF reference range should not exceed 4. Setting MCSTF reference range to 4\n");
+    }
+    CHECK((param->bEnableTemporalFilter || param->bSelectiveMCSTF) && param->mcstfFrameRange < 1,
+          "MCSTF reference range must be at least 1");
     if (param->bEnableHME)
     {
         for (int level = 0; level < 3; level++)
@@ -4298,6 +4391,8 @@ void x265_print_params(x265_param* param)
     if (param->logLevel < X265_LOG_INFO)
         return;
 
+    x265_log(param, X265_LOG_INFO, "Slices                              : %d\n", param->maxSlices);
+
     if (param->interlaceMode)
         x265_log(param, X265_LOG_INFO, "Interlaced field inputs             : %s\n", x265_interlace_names[param->interlaceMode]);
 
@@ -4434,7 +4529,11 @@ void x265_print_params(x265_param* param)
     TOOLOPT(param->toneMapFile[0] != '\0', "dhdr10-info");
 #endif
     if(param->bEnableTemporalFilter)
+    {
         TOOLOPT(param->bEnableTemporalFilter, "mcstf");
+        TOOLVAL(param->mcstfFrameRange, "mcstf-ref-range=%d");
+        TOOLOPT(param->bSelectiveMCSTF, "selective-mcstf");
+    }
     x265_log(param, X265_LOG_INFO, "tools:%s\n", buf);
     fflush(stderr);
 }
@@ -4720,6 +4819,11 @@ char *x265_param2string(x265_param* p, int padx, int pady)
     if (p->aomFilmGrain)
         s += snprintf(s, bufSize - (s - buf), " aom-film-grain=%s", p->aomFilmGrain);
     BOOL(p->bEnableTemporalFilter, "mcstf");
+    if (p->bEnableTemporalFilter)
+    {
+        s += snprintf(s, bufSize - (s - buf), " mcstf-ref-range=%d", p->mcstfFrameRange);
+        BOOL(p->bSelectiveMCSTF, "selective-mcstf");
+    }
 #if ENABLE_ALPHA
     BOOL(p->bEnableAlpha, "alpha");
 #endif
@@ -4969,6 +5073,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
         return;
 
     dst->mcstfFrameRange = src->mcstfFrameRange;
+    dst->bSelectiveMCSTF = src->bSelectiveMCSTF;
     dst->cpuid = src->cpuid;
     dst->frameNumThreads = src->frameNumThreads;
     if (strlen(src->numaPools)) snprintf(dst->numaPools, X265_MAX_STRING_SIZE, "%s", src->numaPools);
@@ -5315,6 +5420,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->bThreadedME = src->bThreadedME;
     dst->tmeTaskBlockSize = src->tmeTaskBlockSize;
     dst->tmeNumBufferRows = src->tmeNumBufferRows;
+    dst->tmeNumThreads = src->tmeNumThreads;
     dst->bEnableFades = src->bEnableFades;
     dst->bEnableSceneCutAwareQp = src->bEnableSceneCutAwareQp;
     dst->fwdMaxScenecutWindow = src->fwdMaxScenecutWindow;
@@ -5330,10 +5436,6 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     }
     dst->bField = src->bField;
     dst->bEnableTemporalFilter = src->bEnableTemporalFilter;
-    dst->temporalFilterStrength = src->temporalFilterStrength;
-    dst->searchRangeForLayer0 = src->searchRangeForLayer0;
-    dst->searchRangeForLayer1 = src->searchRangeForLayer1;
-    dst->searchRangeForLayer2 = src->searchRangeForLayer2;
     dst->confWinRightOffset = src->confWinRightOffset;
     dst->confWinBottomOffset = src->confWinBottomOffset;
     dst->bliveVBV2pass = src->bliveVBV2pass;
@@ -5363,6 +5465,13 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->bEnableSBRC = src->bEnableSBRC;
     dst->bConfigRCFrame = src->bConfigRCFrame;
     dst->isAbrLadderEnable = src->isAbrLadderEnable;
+    /* Foveated encoding */
+    dst->foveaGazeX    = src->foveaGazeX;
+    dst->foveaGazeY    = src->foveaGazeY;
+    dst->foveaDelta    = src->foveaDelta;
+    dst->foveaSigma    = src->foveaSigma;
+    if (!setFoveaGazeFile(dst, src->foveaGazeFile))
+        x265_log(nullptr, X265_LOG_ERROR, "unable to copy the fovea gaze file path\n");
 }
 
 void x265_copy_params_writeonly(x265_param* dst, x265_param* src)

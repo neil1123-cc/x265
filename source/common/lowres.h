@@ -28,6 +28,7 @@
 #include "common.h"
 #include "picyuv.h"
 #include "mv.h"
+#include "threading.h"
 
 namespace X265_NS {
 // private namespace
@@ -71,7 +72,7 @@ struct ReferencePlanes
     pixel*   fpelLowerResPlane[3];
     pixel*   lowerResPlane[4];
 
-    bool     isWeighted;
+    AtomicBool     isWeighted;
     bool     isLowres;
     bool     isHMELowres;
 
@@ -199,6 +200,8 @@ struct Lowres : public ReferencePlanes
     bool   bKeyframe = false;
     bool   bLastMiniGopBFrame = false;
     bool   bIsFadeEnd = false;
+    bool   filterThisGOP = false;   // Set by the lookahead noise gate at the start of each GOP.
+    int32_t noiseScore = -1;        // Raw noise score at GOP start; -1 on other frames.
 
     double ipCostRatio = 0.0;
 
@@ -214,7 +217,6 @@ struct Lowres : public ReferencePlanes
     uint16_t* lowresCosts[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2] = {};
     int32_t*  lowresMvCosts[2][X265_BFRAME_MAX + 2] = {};
     MV*       lowresMvs[2][X265_BFRAME_MAX + 2] = {};
-    MV*       lowresMcstfMvs[2][4] = {};
     uint32_t  maxBlocksInRow = 0;
     uint32_t  maxBlocksInCol = 0;
     uint32_t  maxBlocksInRowFullRes = 0;
@@ -275,7 +277,7 @@ struct Lowres : public ReferencePlanes
 
     bool create(x265_param* param, PicYuv *origPic, uint32_t qgSize);
     void destroy(x265_param* param);
-    void init(PicYuv *origPic, int poc);
+    void init(PicYuv* origPic, int poc, bool bEnableTemporalFilter);
 };
 }
 

@@ -73,10 +73,27 @@ def valid_threadedme_text():
 
 def valid_encoder_text():
     return '\n'.join((
-        'if (!m_threadedME->create())',
+        'void Encoder::create()',
         '{',
+        '    if (!m_threadedME->create())',
+        '    {',
+        '        m_param->bThreadedME = 0;',
+        '    }',
+        '    else if (!m_threadedME->start())',
+        '    {',
+        '        m_threadedME->stopJobs();',
+        '        m_param->bThreadedME = 0;',
+        '    }',
+        '}',
+        'void Encoder::stopJobs()',
+        '{',
+        '    m_threadedME->stopJobs();',
+        '    m_threadPool[i].stopWorkers();',
+        '}',
+        'void Encoder::destroy()',
+        '{',
+        '    m_threadedME->destroy();',
         '    delete m_threadedME;',
-        '    m_threadedME = nullptr;',
         '}',
     )) + '\n'
 
@@ -133,18 +150,21 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/encoder/threadedme.cpp': valid_threadedme_text(),
-                'source/encoder/encoder.cpp': valid_encoder_text().replace(
-                    '    delete m_threadedME;\n',
-                    '    X265_FREE(m_threadedME);\n',
-                    1,
-                ),
-            },
-        )
-        expect_fail(run_checker(root), 'Encoder::create must delete failed ThreadedME instances with delete, not X265_FREE')
+        write_targets(root, {'source/encoder/threadedme.cpp': valid_threadedme_text()})
+        for old, new, expected in (
+            ('        m_param->bThreadedME = 0;', '        return;',
+             'Encoder::create must disable ThreadedME when creation fails'),
+            ('        m_param->bThreadedME = 0;', '        delete m_threadedME;\n        m_param->bThreadedME = 0;',
+             'Encoder::create must keep ThreadedME alive until worker pools stop'),
+            ('        m_threadedME->stopJobs();', '        m_threadedME->stopJobs();\n        X265_FREE(m_threadedME);',
+             'Encoder::create must keep ThreadedME alive until worker pools stop'),
+            ('    m_threadPool[i].stopWorkers();', '',
+             'Encoder shutdown must stop ThreadedME jobs and worker pools before destroying ThreadedME'),
+            ('    m_threadedME->destroy();\n    delete m_threadedME;', '    delete m_threadedME;\n    m_threadedME->destroy();',
+             'Encoder shutdown must stop ThreadedME jobs and worker pools before destroying ThreadedME'),
+        ):
+            write_targets(root, {'source/encoder/encoder.cpp': valid_encoder_text().replace(old, new, 1)})
+            expect_fail(run_checker(root), expected)
 
     print('ThreadedME create guard tests passed')
 

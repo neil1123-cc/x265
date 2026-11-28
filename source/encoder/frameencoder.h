@@ -42,6 +42,7 @@
 #include "nal.h"
 #include "temporalfilter.h"
 #include "threadedme.h"
+#include "threading.h"
 
 #include <algorithm>
 #include <atomic>
@@ -87,7 +88,7 @@ struct CTURow
 {
     Entropy           bufferedEntropy;  /* store CTU2 context for next row CTU0 */
     Entropy           rowGoOnCoder;     /* store context between CTUs, code bitstream if !SAO */
-    unsigned int      sliceId;          /* store current row slice id */
+    AtomicUInt32      sliceId;          /* store current row slice id */
 
     FrameStats        rowStats;
 
@@ -249,11 +250,11 @@ public:
     int64_t                  m_allRowsAvailableTime[MAX_LAYERS];     // timestamp when all reference dependencies are resolved
     int64_t                  m_endCompressTime[MAX_LAYERS];          // timestamp after all CTUs are compressed
     int64_t                  m_endFrameTime[MAX_LAYERS];             // timestamp after RCEnd, NR updates, etc
-    int64_t                  m_stallStartTime[MAX_LAYERS];           // timestamp when worker count becomes 0
+    AtomicInt64              m_stallStartTime[MAX_LAYERS];           // timestamp when worker count becomes 0
     int64_t                  m_prevOutputTime[MAX_LAYERS];           // timestamp when prev frame was retrieved by API thread
     int64_t                  m_slicetypeWaitTime[MAX_LAYERS];        // total elapsed time waiting for decided frame
-    int64_t                  m_totalWorkerElapsedTime[MAX_LAYERS];   // total elapsed time spent by worker threads processing CTUs
-    int64_t                  m_totalNoWorkerTime[MAX_LAYERS];        // total elapsed time without any active worker threads
+    AtomicInt64              m_totalWorkerElapsedTime[MAX_LAYERS];   // total elapsed time spent by worker threads processing CTUs
+    AtomicInt64              m_totalNoWorkerTime[MAX_LAYERS];        // total elapsed time without any active worker threads
     std::atomic<int64_t>     m_totalThreadedMEWait[MAX_LAYERS];      // total time spent waiting by CTUs for ThreadedME
     std::atomic<int64_t>     m_totalThreadedMETime[MAX_LAYERS];      // total time spent processing by ThreadedME
 

@@ -36,7 +36,7 @@ class ThreadPool;
 class WorkerThread;
 class BondedTaskGroup;
 
-#if X86_64
+#if X86_64 || X265_ARCH_ARM64
 typedef uint64_t sleepbitmap_t;
 #else
 typedef uint32_t sleepbitmap_t;
@@ -55,7 +55,7 @@ public:
     ThreadPool*   m_pool;
     std::atomic<sleepbitmap_t> m_ownerBitmap;
     int           m_jpId;
-    int           m_sliceType;
+    ThreadSafeInteger m_sliceType;
     std::atomic<bool> m_helpWanted;
     bool          m_isFrameEncoder; /* rather ugly hack, but nothing better presents itself */
 
@@ -63,10 +63,11 @@ public:
         : m_pool(nullptr)
         , m_ownerBitmap(0)
         , m_jpId(-1)
-        , m_sliceType(INVALID_SLICE_PRIORITY)
         , m_helpWanted(false)
         , m_isFrameEncoder(false)
-    {}
+    {
+        m_sliceType.set(INVALID_SLICE_PRIORITY);
+    }
 
     virtual ~JobProvider() {}
 
@@ -75,7 +76,7 @@ public:
 
     // Will awaken one idle thread, preferring a thread which most recently
     // performed work for this provider.
-    void tryWakeOne();
+    bool tryWakeOne();
 };
 
 class ThreadPool
@@ -105,7 +106,7 @@ public:
     int  tryAcquireSleepingThread(sleepbitmap_t firstTryBitmap, sleepbitmap_t secondTryBitmap);
     int  tryBondPeers(int maxPeers, sleepbitmap_t peerBitmap, BondedTaskGroup& master);
 
-    static ThreadPool* allocThreadPools(x265_param* p, int& numPools, bool isThreadsReserved);
+    static ThreadPool* allocThreadPools(x265_param* p, int& numPools, int& numTmePools, bool isThreadsReserved);
     static int  getCpuCount();
     static int  getNumaNodeCount();
     static int  getFrameThreadsCount(x265_param* p, int cpuCount);

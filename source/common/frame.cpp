@@ -35,7 +35,6 @@ using namespace X265_NS;
 
 Frame::Frame()
 {
-    m_bChromaExtended = false;
     m_lowresInit = false;
     m_reconRowFlag = nullptr;
     m_reconColCount = nullptr;
@@ -349,7 +348,6 @@ fail:
 /* prepare to re-use a FrameData instance to encode a new picture */
 void Frame::reinit(const SPS& sps)
 {
-    m_bChromaExtended = false;
     const int reconPicCount = m_param->bEnableSCC ? 2 : 1;
     for (int i = 0; i < reconPicCount; i++)
         m_reconPic[i] = m_encData->m_reconPic[i];

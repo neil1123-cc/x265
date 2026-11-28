@@ -435,6 +435,9 @@ static const struct option long_options[] =
     { "dup-threshold", required_argument, nullptr, 0 },
     { "mcstf",                 no_argument, nullptr, 0 },
     { "no-mcstf",              no_argument, nullptr, 0 },
+    { "mcstf-ref-range",       required_argument, nullptr, 0 },
+    { "selective-mcstf",       no_argument, nullptr, 0 },
+    { "no-selective-mcstf",    no_argument, nullptr, 0 },
 #if ENABLE_ALPHA
     { "alpha",                 no_argument, nullptr, 0 },
 #endif
@@ -477,6 +480,10 @@ static const struct option long_options[] =
     { "no-frame-rc",no_argument, nullptr, 0 },
     { "threaded-me", no_argument, nullptr, 0 },
     { "no-threaded-me", no_argument, nullptr, 0 },
+    { "fovea-gaze",      required_argument, nullptr, 0 },
+    { "fovea-delta",     required_argument, nullptr, 0 },
+    { "fovea-sigma",     required_argument, nullptr, 0 },
+    { "fovea-gaze-file", required_argument, nullptr, 0 },
     { 0, 0, 0, 0 },
     { 0, 0, 0, 0 },
     { 0, 0, 0, 0 },

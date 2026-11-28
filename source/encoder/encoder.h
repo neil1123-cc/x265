@@ -195,6 +195,7 @@ public:
     int                m_outputCount;
     int                m_bframeDelay;
     int                m_numPools;
+    int                m_numTmePools;
     int                m_curEncoder;
 
     // weighted prediction
@@ -213,6 +214,9 @@ public:
     FILE*              m_analysisFileIn;
     FILE*              m_analysisFileOut;
     FILE*              m_naluFile;
+    FILE*              m_foveaGazeFile = nullptr;
+    float              m_prevFoveaGazeX = 0;
+    float              m_prevFoveaGazeY = 0;
     x265_param*        m_paramBase[3];
     x265_param*        m_param;
     x265_param*        m_latestParam;     // Holds latest param during a reconfigure
@@ -397,6 +401,10 @@ protected:
     void initVPS(VPS *vps);
     void initSPS(SPS *sps);
     void initPPS(PPS *pps);
+
+private:
+
+    bool prepareFoveaOffsets(Frame* const* frames);
 };
 }
 

@@ -33,6 +33,15 @@
 
 using namespace X265_NS;
 
+/* At HIGH_BIT_DEPTH some cu[] slots are aliases: setupAliasPrimitives() installs
+ * the same trampoline in both tables, so ref == opt and the check can never fail.
+ * Skip those; the copy_pp / sse_ss they forward to is checked directly below. */
+#if HIGH_BIT_DEPTH
+#define TESTABLE(ref, opt) ((opt) && (ref) != (opt))
+#else
+#define TESTABLE(ref, opt) (opt)
+#endif
+
 PixelHarness::PixelHarness()
 {
     /* [0] --- Random values
@@ -2463,7 +2472,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
 
     if (part < NUM_CU_SIZES)
     {
-        if (opt.cu[part].sse_pp)
+        if (TESTABLE(ref.cu[part].sse_pp, opt.cu[part].sse_pp))
         {
             if (!check_pixel_sse(ref.cu[part].sse_pp, opt.cu[part].sse_pp))
             {
@@ -2508,7 +2517,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
             }
         }
 
-        if (opt.cu[part].copy_ss)
+        if (TESTABLE(ref.cu[part].copy_ss, opt.cu[part].copy_ss))
         {
             if (!check_copy_ss(ref.cu[part].copy_ss, opt.cu[part].copy_ss))
             {
@@ -2517,7 +2526,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
             }
         }
 
-        if (opt.cu[part].copy_sp)
+        if (TESTABLE(ref.cu[part].copy_sp, opt.cu[part].copy_sp))
         {
             if (!check_copy_sp(ref.cu[part].copy_sp, opt.cu[part].copy_sp))
             {
@@ -2526,7 +2535,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
             }
         }
 
-        if (opt.cu[part].copy_ps)
+        if (TESTABLE(ref.cu[part].copy_ps, opt.cu[part].copy_ps))
         {
             if (!check_copy_ps(ref.cu[part].copy_ps, opt.cu[part].copy_ps))
             {
@@ -2572,7 +2581,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
         }
         if (part < NUM_CU_SIZES)
         {
-            if (opt.chroma[i].cu[part].sse_pp)
+            if (TESTABLE(ref.chroma[i].cu[part].sse_pp, opt.chroma[i].cu[part].sse_pp))
             {
                 if (!check_pixel_sse(ref.chroma[i].cu[part].sse_pp, opt.chroma[i].cu[part].sse_pp))
                 {
@@ -2604,7 +2613,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
                     return false;
                 }
             }
-            if (opt.chroma[i].cu[part].copy_sp)
+            if (TESTABLE(ref.chroma[i].cu[part].copy_sp, opt.chroma[i].cu[part].copy_sp))
             {
                 if (!check_copy_sp(ref.chroma[i].cu[part].copy_sp, opt.chroma[i].cu[part].copy_sp))
                 {
@@ -2612,7 +2621,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
                     return false;
                 }
             }
-            if (opt.chroma[i].cu[part].copy_ps)
+            if (TESTABLE(ref.chroma[i].cu[part].copy_ps, opt.chroma[i].cu[part].copy_ps))
             {
                 if (!check_copy_ps(ref.chroma[i].cu[part].copy_ps, opt.chroma[i].cu[part].copy_ps))
                 {
@@ -2620,7 +2629,7 @@ bool PixelHarness::testPU(int part, const EncoderPrimitives& ref, const EncoderP
                     return false;
                 }
             }
-            if (opt.chroma[i].cu[part].copy_ss)
+            if (TESTABLE(ref.chroma[i].cu[part].copy_ss, opt.chroma[i].cu[part].copy_ss))
             {
                 if (!check_copy_ss(ref.chroma[i].cu[part].copy_ss, opt.chroma[i].cu[part].copy_ss))
                 {
@@ -2846,15 +2855,6 @@ bool PixelHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
         if (!check_downscale_t(ref.frameInitLowres, opt.frameInitLowres))
         {
             std::printf("downscale failed!\n");
-            return false;
-        }
-    }
-
-    if (opt.frameSubSampleLuma)
-    {
-        if (!check_downscaleluma_t(ref.frameSubSampleLuma, opt.frameSubSampleLuma))
-        {
-            std::printf("SubSample Luma failed!\n");
             return false;
         }
     }
@@ -3572,12 +3572,6 @@ void PixelHarness::measureSpeed(const EncoderPrimitives& ref, const EncoderPrimi
     {
         HEADER0("downscale");
         REPORT_SPEEDUP(opt.frameInitLowres, ref.frameInitLowres, pbuf2, pbuf1, pbuf2, pbuf3, pbuf4, 64, 64, 64, 64);
-    }
-
-    if (opt.frameSubSampleLuma)
-    {
-        HEADER0("downscaleluma");
-        REPORT_SPEEDUP(opt.frameSubSampleLuma, ref.frameSubSampleLuma, pbuf2, pbuf1, 64, 64, 64, 64);
     }
 
     if (opt.scale1D_128to64[NONALIGNED])

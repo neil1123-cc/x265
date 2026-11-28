@@ -502,7 +502,7 @@ def cmake_commands(path):
     start_line = None
     balance = 0
     bracket_comment_end = None
-    for index, line in enumerate(path.read_text().splitlines(), 1):
+    for index, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
         stripped, bracket_comment_end = strip_cmake_comment(line, bracket_comment_end)
         if not stripped:
             continue

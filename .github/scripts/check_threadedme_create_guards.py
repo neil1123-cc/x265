@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import re
 from pathlib import Path
 
 
@@ -62,20 +63,29 @@ def check_encoder(repo_root):
 
     text = path.read_text(encoding='utf-8', errors='ignore')
     failures = []
-    for snippet in (
-        'if (!m_threadedME->create())',
-        'delete m_threadedME;',
-        'm_threadedME = nullptr;',
-    ):
-        if snippet not in text:
-            failures.append((ENCODER_TARGET.as_posix(), 0, f'missing threadedME create cleanup guardrail: {snippet}'))
 
-    branch_pos = text.find('if (!m_threadedME->create())')
-    delete_pos = text.find('delete m_threadedME;', branch_pos if branch_pos != -1 else 0)
-    null_pos = text.find('m_threadedME = nullptr;', delete_pos if delete_pos != -1 else 0)
-    free_pos = text.find('X265_FREE(m_threadedME);', branch_pos if branch_pos != -1 else 0)
-    if -1 in (branch_pos, delete_pos, null_pos) or not (branch_pos < delete_pos < null_pos) or free_pos != -1:
-        failures.append((ENCODER_TARGET.as_posix(), 0, 'Encoder::create must delete failed ThreadedME instances with delete, not X265_FREE'))
+    def method_body(name):
+        match = re.search(rf'^void Encoder::{name}\(\)\s*\{{(.*?)^\}}', text, re.MULTILINE | re.DOTALL)
+        return match.group(1) if match else ''
+
+    create = method_body('create')
+    if 'if (!m_threadedME->create())' not in create:
+        failures.append((ENCODER_TARGET.as_posix(), 0, 'missing threadedME create cleanup guardrail: if (!m_threadedME->create())'))
+    elif not re.search(r'if \(!m_threadedME->create\(\)\)\s*\{[^}]*m_param->bThreadedME = 0;', create):
+        failures.append((ENCODER_TARGET.as_posix(), 0, 'Encoder::create must disable ThreadedME when creation fails'))
+
+    # Bound worker pools retain proxies that refer to m_threadedME until shutdown.
+    if re.search(r'delete\s+m_threadedME\s*;|X265_FREE\s*\(\s*m_threadedME\s*\)|m_threadedME\s*(?:->destroy\s*\(|=\s*nullptr)', create):
+        failures.append((ENCODER_TARGET.as_posix(), 0, 'Encoder::create must keep ThreadedME alive until worker pools stop'))
+
+    stop_jobs = method_body('stopJobs')
+    destroy = method_body('destroy')
+    stop_pos = stop_jobs.find('m_threadedME->stopJobs();')
+    pools_pos = stop_jobs.find('m_threadPool[i].stopWorkers();')
+    destroy_pos = destroy.find('m_threadedME->destroy();')
+    delete_pos = destroy.find('delete m_threadedME;')
+    if not (0 <= stop_pos < pools_pos and 0 <= destroy_pos < delete_pos):
+        failures.append((ENCODER_TARGET.as_posix(), 0, 'Encoder shutdown must stop ThreadedME jobs and worker pools before destroying ThreadedME'))
 
     return failures
 

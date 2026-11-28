@@ -33,6 +33,9 @@
 
 #include <cstring>
 
+#if HAVE_GETAUXVAL || HAVE_ELF_AUX_INFO
+#include <sys/auxv.h>
+#endif
 #if MACOS || SYS_FREEBSD
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -43,7 +46,7 @@
 #include <machine/cpu.h>
 #endif
 
-#if X265_ARCH_ARM && !defined(HAVE_NEON)
+#if X265_ARCH_ARM && !defined(HAVE_NEON) && !(HAVE_GETAUXVAL || HAVE_ELF_AUX_INFO)
 #include <signal.h>
 #include <setjmp.h>
 static sigjmp_buf jmpbuf;
@@ -134,10 +137,27 @@ const cpu_name_t cpu_names[] =
 #elif X265_ARCH_RISCV64
     { "RVV",           X265_CPU_RVV },
     { "Zbb",           X265_CPU_ZBB },
+#elif X265_ARCH_LOONGARCH64
+    { "LSX",             X265_CPU_LSX},
+    { "LASX",            X265_CPU_LASX},
 
 #endif // if X265_ARCH_X86
     { "", 0 },
 };
+
+unsigned long x265_getauxval(unsigned long type)
+{
+#if HAVE_GETAUXVAL
+    return getauxval(type);
+#elif HAVE_ELF_AUX_INFO
+    unsigned long aux = 0;
+    elf_aux_info(type, &aux, sizeof(aux));
+    return aux;
+#else
+    (void)type;
+    return 0;
+#endif
+}
 
 #if X265_ARCH_X86
 
@@ -160,7 +180,7 @@ bool detect512()
 uint32_t cpu_detect(bool benableavx512 )
 {
 
-    uint32_t cpu = 0; 
+    uint32_t cpu = 0;
     uint32_t eax, ebx, ecx, edx;
     uint32_t vendor[4] = { 0 };
     uint32_t max_extended_cap, max_basic_cap;
@@ -359,6 +379,8 @@ void PFX(cpu_neon_test)(void);
 int PFX(cpu_fast_neon_mrc_test)(void);
 }
 
+#define X265_ARM_HWCAP_NEON (1U << 12)
+
 uint32_t cpu_detect(bool benableavx512)
 {
     int flags = 0;
@@ -366,6 +388,11 @@ uint32_t cpu_detect(bool benableavx512)
 #if HAVE_ARMV6 && ENABLE_ASSEMBLY
     flags |= X265_CPU_ARMV6;
 
+#if HAVE_GETAUXVAL || HAVE_ELF_AUX_INFO
+    unsigned long hwcap = x265_getauxval(AT_HWCAP);
+
+    if (hwcap & X265_ARM_HWCAP_NEON) flags |= X265_CPU_NEON;
+#else
     // don't do this hack if compiled with -mfpu=neon
 #if !HAVE_NEON
     static void (* oldsig)(int);
@@ -383,6 +410,7 @@ uint32_t cpu_detect(bool benableavx512)
 #endif // if !HAVE_NEON
 
     flags |= X265_CPU_NEON;
+#endif
 
     // fast neon -> arm (Cortex-A9) detection relies on user access to the
     // cycle counter; this assumes ARMv7 performance counters.
@@ -406,7 +434,7 @@ uint32_t cpu_detect(bool benableavx512)
 uint32_t cpu_detect(bool benableavx512)
 {
     (void)benableavx512;
-    int flags = 0;
+    uint32_t flags = 0;
 
 #ifdef ENABLE_ASSEMBLY
     flags = aarch64_cpu_detect();
@@ -430,15 +458,32 @@ uint32_t cpu_detect(bool benableavx512)
     return flags;
 }
 
+#elif X265_ARCH_LOONGARCH64
+#include "loongarch64/cpu.h"
+
+uint32_t cpu_detect( bool benableavx512 )
+{
+    (void)benableavx512;
+    uint32_t flags = 0;
+
+#ifdef ENABLE_ASSEMBLY
+    flags = loongarch64_cpu_detect();
+#endif
+
+    return flags;
+}
+
 #elif X265_ARCH_POWER8
+#include "ppc/cpu.h"
 
 uint32_t cpu_detect(bool benableavx512)
 {
-#if HAVE_ALTIVEC
-    return X265_CPU_ALTIVEC;
-#else
-    return 0;
-#endif
+    (void)benableavx512;
+    uint32_t flags = 0;
+
+    flags = ppc_cpu_detect();
+
+    return flags;
 }
 
 #else // if X265_ARCH_POWER8

@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#include <type_traits>
 
 using namespace X265_NS;
 
@@ -82,6 +83,9 @@ bool FrameData::create(const x265_param& param, const SPS& sps, int csp)
         goto fail;
     CHECKED_MALLOC_ZERO(m_cuStat, RCStatCU, sps.numCUsInFrame + 1);
     CHECKED_MALLOC(m_rowStat, RCStatRow, sps.numCuInHeight);
+    static_assert(std::is_trivially_destructible<RCStatRow>::value, "m_rowStat is released with X265_FREE");
+    for (uint32_t i = 0; i < sps.numCuInHeight; i++)
+        new (&m_rowStat[i]) RCStatRow;
     reinit(sps);
     
     for (int i = 0; i < INTEGRAL_PLANE_NUM; i++)
@@ -99,7 +103,20 @@ fail:
 void FrameData::reinit(const SPS& sps)
 {
     std::fill_n(m_cuStat, sps.numCUsInFrame, RCStatCU());
-    std::fill_n(m_rowStat, sps.numCuInHeight, RCStatRow());
+    for (uint32_t i = 0; i < sps.numCuInHeight; i++)
+    {
+        RCStatRow& row = m_rowStat[i];
+        row.numEncodedCUs = 0;
+        row.encodedBits = 0;
+        row.satdForVbv = 0;
+        row.intraSatdForVbv = 0;
+        row.rowSatd = 0;
+        row.rowIntraSatd = 0;
+        row.rowQp = 0.0;
+        row.rowQpScale = 0.0;
+        row.sumQpRc = 0.0;
+        row.sumQpAq = 0.0;
+    }
     if (m_param->bThreadedME)
     {
         uint32_t totalPUs = sps.numCuInWidth * sps.numCuInHeight * MAX_NUM_PUS_PER_CTU;
