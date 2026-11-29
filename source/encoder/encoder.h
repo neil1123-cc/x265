@@ -372,7 +372,7 @@ public:
 
     double ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_param *param);
 
-    void copyPicture(x265_picture *dest, const x265_picture *src);
+    bool copyPicture(x265_picture *dest, const x265_picture *src);
 
     void initRefIdx();
     void analyseRefIdx(int *numRefIdx);

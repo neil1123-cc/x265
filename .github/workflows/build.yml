@@ -5,12 +5,12 @@ on:
     branches:
       - '**'
     tags:
-      - '**'
+      - '[0-9]+.[0-9]+'
   workflow_dispatch:
 
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -918,6 +918,29 @@ jobs:
         awk -F= '/^duration=/{ d=$2+0 } END { if (d < 0.60 || d > 0.75) exit 1 }' smoke_recovery_format.txt
         awk -F= '/^duration=/{ d=$2+0 } END { if (d < 0.60 || d > 0.75) exit 1 }' smoke_recovery_timing.txt
 
+    - name: Narrow Y4M and MP4 Track Smoke
+      if: matrix.target_cpu == 'x86-64'
+      run: |
+        set -euo pipefail
+        for depth in 8 10 12; do
+          pix_fmt=yuv420p
+          if [ "$depth" != 8 ]; then
+            pix_fmt="yuv420p${depth}le"
+          fi
+          input="smoke_narrow_${depth}.y4m"
+          output="smoke_narrow_${depth}.mp4"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:size=318x178:rate=24 -frames:v 12 -pix_fmt "$pix_fmt" -strict -1 "$input"
+          build/all/x265.exe --output-depth "$depth" --preset ultrafast --frame-dup --dup-threshold 1 --hrd --vbv-maxrate 1000 --vbv-bufsize 1000 "$input" -o "$output" 2>"${output}.log"
+          if grep -F 'Disabling frame duplication' "${output}.log"; then exit 1; fi
+          ffprobe -v error -nofind_stream_info -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$output" | grep -Fx '318,178'
+          ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$output" |
+            awk '{ print "Decoded frames:", $1 } END { exit !(NR == 1 && $1 + 0 > 0 && $1 + 0 < 12) }'
+        done
+        status=0
+        timeout 30s build/all/x265.exe --preset ultrafast --sar 65535:1 smoke_narrow_8.y4m -o smoke_mp4_overflow.mp4 2>smoke_mp4_overflow.log || status=$?
+        test "$status" -eq 3
+        grep -F 'display width exceeds MP4 fixed-point range after SAR scaling' smoke_mp4_overflow.log
+
     - name: Package
       run: |
         mkdir dist
@@ -936,7 +959,9 @@ jobs:
       id: package_version
       shell: bash
       run: |
-        if [ "${{ github.event_name }}" = 'workflow_dispatch' ] || [[ "${{ github.ref }}" == refs/tags/* ]]; then
+        if [ "$GITHUB_EVENT_NAME" = 'push' ] && [ "$GITHUB_REF_TYPE" = 'tag' ]; then
+          echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+        elif [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
           echo "version=${{ steps.tag.outputs.version }}" >> "$GITHUB_OUTPUT"
         else
           echo "version=${{ steps.ci_version.outputs.version }}" >> "$GITHUB_OUTPUT"
@@ -946,6 +971,7 @@ jobs:
       run: |
         cd dist
         7za a -t7z -mx=9 ../x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z ./*.exe
+        7za t ../x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z
 
     - name: Upload Artifact
       uses: actions/upload-artifact@v7
@@ -954,12 +980,33 @@ jobs:
         path: x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z
         compression-level: 0
 
-    - name: Release
-      uses: softprops/action-gh-release@v3
-      if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+  publish-release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout Asset Validator
+      uses: actions/checkout@v6
       with:
-        tag_name: ${{ steps.tag.outputs.version }}
-        files: x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z
+        persist-credentials: false
+        sparse-checkout: .github/scripts/validate_release_assets.sh
+        sparse-checkout-cone-mode: false
+
+    - name: Download Release Artifacts
+      uses: actions/download-artifact@v7
+      with:
+        path: release-assets
+
+    - name: Validate Release Assets
+      run: bash .github/scripts/validate_release_assets.sh release release-assets "$GITHUB_REF_NAME"
+
+    - name: Release Artifacts
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ github.ref_name }}
+        files: release-assets/**/*.7z
         fail_on_unmatched_files: true
         generate_release_notes: false
         prerelease: true

@@ -314,7 +314,7 @@ void PicYuv::copyFromPicture(const x265_picture& pic, const x265_param& param, i
             uint8_t *yChar = (uint8_t*)pic.planes[0];
             int shift = (X265_DEPTH - 8);
 
-            primitives.planecopy_cp(yChar, pic.stride[0] / sizeof(*yChar), yPixel, m_stride, width, height, shift);
+            copyPlaneFrom8(yChar, pic.stride[0] / sizeof(*yChar), yPixel, m_stride, width, height, shift);
 
             if (param.internalCsp != X265_CSP_I400)
             {
@@ -324,8 +324,8 @@ void PicYuv::copyFromPicture(const x265_picture& pic, const x265_param& param, i
                 uint8_t *uChar = (uint8_t*)pic.planes[1];
                 uint8_t *vChar = (uint8_t*)pic.planes[2];
 
-                primitives.planecopy_cp(uChar, pic.stride[1] / sizeof(*uChar), uPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift);
-                primitives.planecopy_cp(vChar, pic.stride[2] / sizeof(*vChar), vPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift);
+                copyPlaneFrom8(uChar, pic.stride[1] / sizeof(*uChar), uPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift);
+                copyPlaneFrom8(vChar, pic.stride[2] / sizeof(*vChar), vPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift);
             }
         }
 #else /* Case for (X265_DEPTH == 8) */
@@ -415,12 +415,12 @@ void PicYuv::copyFromPicture(const x265_picture& pic, const x265_param& param, i
                 if (pic.bitDepth > X265_DEPTH)
                 {
                     /* shift right and mask pixels to final size */
-                    primitives.planecopy_sp(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
+                    copyPlaneShiftRight(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
                 }
                 else /* Case for (pic.bitDepth <= X265_DEPTH) */
                 {
                     /* shift left and mask pixels to final size */
-                    primitives.planecopy_sp_shl(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
+                    copyPlaneShiftLeft(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
                 }
 
                 if (param.internalCsp != X265_CSP_I400)
@@ -433,13 +433,13 @@ void PicYuv::copyFromPicture(const x265_picture& pic, const x265_param& param, i
 
                     if (pic.bitDepth > X265_DEPTH)
                     {
-                        primitives.planecopy_sp(uShort, pic.stride[1] / sizeof(*uShort), uPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
-                        primitives.planecopy_sp(vShort, pic.stride[2] / sizeof(*vShort), vPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
+                        copyPlaneShiftRight(uShort, pic.stride[1] / sizeof(*uShort), uPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
+                        copyPlaneShiftRight(vShort, pic.stride[2] / sizeof(*vShort), vPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
                     }
                     else /* Case for (pic.bitDepth <= X265_DEPTH) */
                     {
-                        primitives.planecopy_sp_shl(uShort, pic.stride[1] / sizeof(*uShort), uPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
-                        primitives.planecopy_sp_shl(vShort, pic.stride[2] / sizeof(*vShort), vPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
+                        copyPlaneShiftLeft(uShort, pic.stride[1] / sizeof(*uShort), uPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
+                        copyPlaneShiftLeft(vShort, pic.stride[2] / sizeof(*vShort), vPixel, m_strideC, width >> m_hChromaShift, height >> m_vChromaShift, shift, mask);
                     }
                 }
             }
@@ -456,12 +456,12 @@ void PicYuv::copyFromPicture(const x265_picture& pic, const x265_param& param, i
                 if (pic.bitDepth > X265_DEPTH)
                 {
                     /* shift right and mask pixels to final size */
-                    primitives.planecopy_sp(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
+                    copyPlaneShiftRight(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
                 }
                 else /* Case for (pic.bitDepth <= X265_DEPTH) */
                 {
                     /* shift left and mask pixels to final size */
-                    primitives.planecopy_sp_shl(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
+                    copyPlaneShiftLeft(yShort, pic.stride[0] / sizeof(*yShort), yPixel, m_stride, width, height, shift, mask);
                 }
 
                 if (param.internalCsp != X265_CSP_I400)

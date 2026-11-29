@@ -664,7 +664,7 @@ bool MP4Muxer::init(const char* fname, const InputFileInfo& info)
     return true;
 }
 
-bool MP4Muxer::setParam(const x265_param* param)
+bool MP4Muxer::configureTrack(const x265_param* param, int frameWidth, int frameHeight)
 {
     if (!(m_root && m_summary))
     {
@@ -701,44 +701,13 @@ bool MP4Muxer::setParam(const x265_param* param)
         m_fail = true;
         return false;
     }
-    MP4_FAIL_IF(param->rc.bStrictCbr,
-                "MP4 hvc1 output does not support strict-cbr because it may require filler data NAL units.\n");
+    MP4_FAIL_IF(m_paramConfigured, "MP4 track parameters are already configured.\n");
 
     const uint32_t fpsNum = param->fpsNum;
     const uint32_t fpsDenom = param->fpsDenom ? param->fpsDenom : 1;
 
-    if (((m_root && m_summary) && (m_track != 0)))
-    {
-        MP4_FAIL_IF(!(m_timeInc && m_movieTimescale && m_videoTimescale),
-                    "MP4 muxer lost timeline state before resetting parameters.\n");
-        MP4_FAIL_IF((uint32_t)param->sourceWidth != m_summary->width || (uint32_t)param->sourceHeight != m_summary->height,
-                    "cannot change MP4 frame dimensions after track initialization.\n");
-        MP4_FAIL_IF(param->vui.sarWidth != (int)m_summary->par_h || param->vui.sarHeight != (int)m_summary->par_v,
-                    "cannot change MP4 sample aspect ratio after track initialization.\n");
-        MP4_FAIL_IF(param->vui.colorPrimaries != m_summary->color.primaries_index
-                    || param->vui.transferCharacteristics != m_summary->color.transfer_index,
-                    "cannot change MP4 color primaries or transfer characteristics after track initialization.\n");
-        const int unspecifiedMatrixIndex = 2;
-        int matrixIndex = param->vui.matrixCoeffs >= 0 ? param->vui.matrixCoeffs : unspecifiedMatrixIndex;
-        int fullRange = param->vui.bEnableVideoFullRangeFlag >= 0 ? param->vui.bEnableVideoFullRangeFlag : 0;
-        MP4_FAIL_IF(matrixIndex != m_summary->color.matrix_index || fullRange != m_summary->color.full_range,
-                    "cannot change MP4 matrix coefficients or range after track initialization.\n");
-        MP4_FAIL_IF(fpsNum != m_fpsNum || fpsDenom != m_fpsDenom,
-                    "cannot change MP4 frame rate parameters after track initialization.\n");
-        m_paramConfigured = true;
-        m_maxTemporalId = (param->bEnableTemporalSubLayers > 0)
-                       ? (uint8_t)(param->bEnableTemporalSubLayers - 1)
-                       : 0;
-        m_fpsNum = fpsNum;
-        m_fpsDenom = fpsDenom;
-        m_dtsDelayFrames = param->bframes ? (param->bBPyramid ? 2 : 1) : 0;
-        return true;
-    }
-
     MP4_FAIL_IF(m_timebaseDenom <= 0, "input timebase denominator must be positive.\n");
     MP4_FAIL_IF(m_timebaseNum <= 0, "input timebase numerator must be positive.\n");
-    MP4_FAIL_IF(param->sourceWidth <= 0 || param->sourceHeight <= 0,
-                "source dimensions must be positive for MP4 output.\n");
     MP4_FAIL_IF(param->vui.sarWidth < 0 || param->vui.sarHeight < 0,
                 "sample aspect ratio must be non-negative for MP4 output.\n");
     MP4_FAIL_IF((param->vui.sarWidth && !param->vui.sarHeight) || (!param->vui.sarWidth && param->vui.sarHeight),
@@ -750,10 +719,14 @@ bool MP4Muxer::setParam(const x265_param* param)
     MP4_FAIL_IF(mediaTimescale > UINT32_MAX,
                 "MP4 media timescale %" PRIu64 " exceeds maximum\n", mediaTimescale);
 
-    MP4_FAIL_IF((uint32_t)param->sourceWidth > (UINT32_MAX >> 16) || (uint32_t)param->sourceHeight > (UINT32_MAX >> 16),
-                "source dimensions exceed MP4 fixed-point display range.\n");
-    uint32_t displayWidth = param->sourceWidth << 16;
-    uint32_t displayHeight = param->sourceHeight << 16;
+    MP4_FAIL_IF(frameWidth <= 0 || frameHeight <= 0, "video dimensions must be positive for MP4 output.\n");
+    MP4_FAIL_IF(frameWidth > param->sourceWidth || frameHeight > param->sourceHeight,
+                "MP4 display dimensions exceed the encoded frame dimensions.\n");
+    MP4_FAIL_IF(static_cast<uint32_t>(frameWidth) > (UINT32_MAX >> 16)
+                    || static_cast<uint32_t>(frameHeight) > (UINT32_MAX >> 16),
+                "video dimensions exceed MP4 fixed-point display range.\n");
+    uint32_t displayWidth = static_cast<uint32_t>(frameWidth) << 16;
+    uint32_t displayHeight = static_cast<uint32_t>(frameHeight) << 16;
     uint32_t parH = 0;
     uint32_t parV = 0;
     if (param->vui.sarWidth && param->vui.sarHeight)
@@ -853,8 +826,8 @@ bool MP4Muxer::setParam(const x265_param* param)
     m_fpsDenom = fpsDenom;
     m_dtsDelayFrames = param->bframes ? (param->bBPyramid ? 2 : 1) : 0;
 
-    m_summary->width = param->sourceWidth;
-    m_summary->height = param->sourceHeight;
+    m_summary->width = static_cast<uint32_t>(frameWidth);
+    m_summary->height = static_cast<uint32_t>(frameHeight);
     m_summary->par_h = parH;
     m_summary->par_v = parV;
     m_summary->color.primaries_index = primariesIndex;
@@ -1398,14 +1371,16 @@ MP4Output::MP4Output(const char* fname, InputFileInfo& inputInfo)
 
 void MP4Output::setParam(x265_param* param)
 {
-    if (!param || m_closed)
+    if (!param || isFail() || m_paramSet || m_closed)
     {
         m_fail = true;
         return;
     }
 
-    if ((m_fail || m_muxer.isFail()) || m_headersWritten || m_closed)
+    if (param->rc.bStrictCbr)
     {
+        MP4_LOG_ERROR("MP4 hvc1 output does not support strict-cbr because it may require filler data NAL units.\n");
+        m_muxer.abort();
         m_fail = true;
         return;
     }
@@ -1415,7 +1390,23 @@ void MP4Output::setParam(x265_param* param)
     param->bEnableAccessUnitDelimiters = false;
     param->bEnableEndOfSequence = false;
     param->bEnableEndOfBitstream = false;
-    if (!m_muxer.setParam(param))
+
+    // Encoder initialization can pad sourceWidth and sourceHeight.
+    m_frameWidth = param->sourceWidth;
+    m_frameHeight = param->sourceHeight;
+}
+
+void MP4Output::setEncoderParam(x265_param* param)
+{
+    if (!param || isFail() || m_paramSet || m_closed)
+    {
+        m_fail = true;
+        return;
+    }
+
+    // Request global headers from the CLI even if the encoder repeats them.
+    param->bRepeatHeaders = false;
+    if (!m_muxer.configureTrack(param, m_frameWidth, m_frameHeight))
     {
         m_muxer.abort();
         m_fail = true;

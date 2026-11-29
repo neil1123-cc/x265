@@ -76,6 +76,8 @@ public:
 
     virtual void setParam(x265_param* param) = 0;
 
+    virtual void setEncoderParam(x265_param* param) { setParam(param); }
+
     virtual void setPS(x265_encoder*) { }
 
     virtual int writeHeaders(const x265_nal* nal, uint32_t nalcount) = 0;

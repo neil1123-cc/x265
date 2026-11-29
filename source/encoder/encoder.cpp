@@ -196,7 +196,7 @@ void Encoder::create()
         for (int i = 0; i < x265_cli_csps[p->internalCsp].planes; i++)
         {
             int stride = (p->sourceWidth >> x265_cli_csps[p->internalCsp].width[i]) * pixelbytes;
-            framesize += (stride * (p->sourceHeight >> x265_cli_csps[p->internalCsp].height[i]));
+            framesize += (size_t)stride * (p->sourceHeight >> x265_cli_csps[p->internalCsp].height[i]);
         }
 
         //Sets the picture structure and emits it in the picture timing SEI message
@@ -1245,7 +1245,7 @@ uint64_t Encoder::computeSSD(pixel *fenc, pixel *rec, intptr_t stride, uint32_t 
 
     /* Handle last few rows of frames for videos 
     with height not divisble by 4 */
-    uint32_t h = height % y;
+    uint32_t h = height - y;
     if (param->bEnableFrameDuplication && h)
     {
         for (uint32_t i = 0; i < h; i++)
@@ -1311,8 +1311,8 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
         yChar1 = (uint8_t*)firstPic->planes[0];
         yChar2 = (uint8_t*)secPic->planes[0];
 
-        primitives.planecopy_cp(yChar1, firstPic->stride[0] / sizeof(*yChar1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yChar1), width, height, shift);
-        primitives.planecopy_cp(yChar2, secPic->stride[0] / sizeof(*yChar2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yChar2), width, height, shift);
+        copyPlaneFrom8(yChar1, firstPic->stride[0] / sizeof(*yChar1), m_dupPicOne[0], strideL, width, height, shift);
+        copyPlaneFrom8(yChar2, secPic->stride[0] / sizeof(*yChar2), m_dupPicTwo[0], strideL, width, height, shift);
 
         if (param->internalCsp != X265_CSP_I400)
         {
@@ -1321,11 +1321,11 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
             vChar1 = (uint8_t*)firstPic->planes[2];
             vChar2 = (uint8_t*)secPic->planes[2];
 
-            primitives.planecopy_cp(uChar1, firstPic->stride[1] / sizeof(*uChar1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uChar1), widthC, heightC, shift);
-            primitives.planecopy_cp(uChar2, secPic->stride[1] / sizeof(*uChar2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uChar2), widthC, heightC, shift);
+            copyPlaneFrom8(uChar1, firstPic->stride[1] / sizeof(*uChar1), m_dupPicOne[1], strideC, widthC, heightC, shift);
+            copyPlaneFrom8(uChar2, secPic->stride[1] / sizeof(*uChar2), m_dupPicTwo[1], strideC, widthC, heightC, shift);
 
-            primitives.planecopy_cp(vChar1, firstPic->stride[2] / sizeof(*vChar1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vChar1), widthC, heightC, shift);
-            primitives.planecopy_cp(vChar2, secPic->stride[2] / sizeof(*vChar2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vChar2), widthC, heightC, shift);
+            copyPlaneFrom8(vChar1, firstPic->stride[2] / sizeof(*vChar1), m_dupPicOne[2], strideC, widthC, heightC, shift);
+            copyPlaneFrom8(vChar2, secPic->stride[2] / sizeof(*vChar2), m_dupPicTwo[2], strideC, widthC, heightC, shift);
         }
     }
     else
@@ -1341,14 +1341,14 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
         if (firstPic->bitDepth > X265_DEPTH)
         {
             /* shift right and mask pixels to final size */
-            primitives.planecopy_sp(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yShort1), width, height, shift, mask);
-            primitives.planecopy_sp(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yShort2), width, height, shift, mask);
+            copyPlaneShiftRight(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], strideL, width, height, shift, mask);
+            copyPlaneShiftRight(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], strideL, width, height, shift, mask);
         }
         else /* Case for (pic.bitDepth <= X265_DEPTH) */
         {
             /* shift left and mask pixels to final size */
-            primitives.planecopy_sp_shl(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yShort1), width, height, shift, mask);
-            primitives.planecopy_sp_shl(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yShort2), width, height, shift, mask);
+            copyPlaneShiftLeft(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], strideL, width, height, shift, mask);
+            copyPlaneShiftLeft(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], strideL, width, height, shift, mask);
         }
 
         if (param->internalCsp != X265_CSP_I400)
@@ -1360,19 +1360,19 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
 
             if (firstPic->bitDepth > X265_DEPTH)
             {
-                primitives.planecopy_sp(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftRight(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], strideC, widthC, heightC, shift, mask);
+                copyPlaneShiftRight(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], strideC, widthC, heightC, shift, mask);
 
-                primitives.planecopy_sp(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftRight(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], strideC, widthC, heightC, shift, mask);
+                copyPlaneShiftRight(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], strideC, widthC, heightC, shift, mask);
             }
             else /* Case for (pic.bitDepth <= X265_DEPTH) */
             {
-                primitives.planecopy_sp_shl(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp_shl(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], strideC, widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], strideC, widthC, heightC, shift, mask);
 
-                primitives.planecopy_sp_shl(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp_shl(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], strideC, widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], strideC, widthC, heightC, shift, mask);
             }
         }
     }
@@ -1400,29 +1400,76 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
     return psnrWeight = (psnrY * 6 + psnrU + psnrV) / 8;
 }
 
-void Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
+bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
 {
+    if (!dest->planes[0] || src->colorSpace < X265_CSP_I400 ||
+        src->colorSpace >= X265_CSP_COUNT || src->colorSpace != m_param->internalCsp)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Frame duplication requires encoder-matching planar input\n");
+        return false;
+    }
+
+    if (m_param->numViews > 1 || src->format || m_param->numScalableLayers > 1)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Frame duplication does not support packed or layered input\n");
+        return false;
+    }
+
+    const int width = m_param->sourceWidth - m_sps.conformanceWindow.rightOffset;
+    const int height = m_param->sourceHeight - m_sps.conformanceWindow.bottomOffset;
+    if (width <= 0 || height <= 0 || src->width < width || src->height < height ||
+        src->width > m_param->sourceWidth || src->height > m_param->sourceHeight)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Frame duplication received invalid input picture geometry\n");
+        return false;
+    }
+
+    const int bytesPerSample = src->bitDepth > 8 ? 2 : 1;
+    if (bytesPerSample > (m_param->sourceBitDepth > 8 ? 2 : 1))
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Frame duplication input bit depth exceeds the configured source bit depth\n");
+        return false;
+    }
+
+    const x265_cli_csp& csp = x265_cli_csps[src->colorSpace];
+    for (int plane = 0; plane < csp.planes; plane++)
+    {
+        const int rowBytes = (width >> csp.width[plane]) * bytesPerSample;
+        if (!src->planes[plane] || src->stride[plane] < rowBytes)
+        {
+            x265_log(m_param, X265_LOG_ERROR, "Frame duplication received an invalid input plane or stride\n");
+            return false;
+        }
+    }
+
+    // Pack the visible rows into the buffer allocated for the coded frame.
+    char* const base = (char*)dest->planes[0];
+    char* dst = base;
+    for (int plane = 0; plane < csp.planes; plane++)
+    {
+        const int rowBytes = (width >> csp.width[plane]) * bytesPerSample;
+        const int planeHeight = height >> csp.height[plane];
+        const char* srcPlane = (const char*)src->planes[plane];
+        dest->planes[plane] = dst;
+        dest->stride[plane] = rowBytes;
+        for (int row = 0; row < planeHeight; row++)
+        {
+            memcpy(dst, srcPlane + (size_t)row * src->stride[plane], rowBytes);
+            dst += rowBytes;
+        }
+    }
+
     dest->poc = src->poc;
     dest->pts = src->pts;
     dest->userSEI = src->userSEI;
     dest->bitDepth = src->bitDepth;
-    dest->framesize = src->framesize;
-    dest->height = src->height;
-    dest->width = src->width;
+    dest->framesize = dst - base;
+    dest->height = height;
+    dest->width = width;
     dest->colorSpace = src->colorSpace;
-    dest->userSEI = src->userSEI;
     dest->rpu.payload = src->rpu.payload;
     dest->picStruct = src->picStruct;
-    dest->stride[0] = src->stride[0];
-    dest->stride[1] = src->stride[1];
-    dest->stride[2] = src->stride[2];
-    memcpy(dest->planes[0], src->planes[0], src->framesize * sizeof(char));
-    dest->planes[1] = (char*)dest->planes[0] + src->stride[0] * src->height;
-    dest->planes[2] = (char*)dest->planes[1] + src->stride[1] * (src->height >> x265_cli_csps[src->colorSpace].height[1]);
-#if ENABLE_ALPHA
-    if(m_param->bEnableAlpha)
-        dest->planes[3] = (char*)dest->planes[2] + src->stride[2] * (src->height >> x265_cli_csps[src->colorSpace].height[2]);
-#endif
+    return true;
 }
 
 bool Encoder::isFilterThisframe(uint8_t sliceTypeConfig, int curSliceType)
@@ -1522,20 +1569,27 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             {
                 if (!m_dupBuffer[0]->bOccupied)
                 {
-                    copyPicture(m_dupBuffer[0]->dupPic, pic_in);
+                    if (!copyPicture(m_dupBuffer[0]->dupPic, pic_in))
+                        return -1;
                     m_dupBuffer[0]->bOccupied = true;
                     written++;
                     return 0;
                 }
                 else if (!m_dupBuffer[1]->bOccupied)
                 {
-                    copyPicture(m_dupBuffer[1]->dupPic, pic_in);
+                    if (!copyPicture(m_dupBuffer[1]->dupPic, pic_in))
+                        return -1;
                     m_dupBuffer[1]->bOccupied = true;
                     written++;
                 }
 
                 if (m_param->bEnableFrameDuplication)
                 {
+                    if (m_dupBuffer[0]->dupPic->bitDepth != m_dupBuffer[1]->dupPic->bitDepth)
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "Frame duplication requires consistent input bit depth\n");
+                        return -1;
+                    }
                     psnrWeight = ComputePSNR(m_dupBuffer[0]->dupPic, m_dupBuffer[1]->dupPic, m_param);
                     if (psnrWeight >= m_param->dupThreshold)
                         dropflag = true;
@@ -1878,7 +1932,8 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 m_dupBuffer[0]->bOccupied = m_dupBuffer[1]->bOccupied = false;
             else
             {
-                copyPicture(m_dupBuffer[0]->dupPic, m_dupBuffer[1]->dupPic);
+                if (!copyPicture(m_dupBuffer[0]->dupPic, m_dupBuffer[1]->dupPic))
+                    return -1;
                 m_dupBuffer[1]->bOccupied = false;
             }
         }
