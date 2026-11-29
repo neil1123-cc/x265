@@ -4064,10 +4064,20 @@ def main():
             case(
                 lambda repo: replace_text(
                     archive_verify_helper(repo),
-                    '  if [ "$expected_count" -eq 4 ]; then\n    for depth in 8bit 10bit 12bit; do\n      local exe="$extract_dir/x265-win64-${target_cpu}-${depth}.exe"\n      test -s "$exe"\n      run_with_isolated_path "$exe" --version >/dev/null\n    done\n  fi',
-                    '  if [ "$expected_count" -eq 4 ]; then\n    for depth in 8bit 10bit 12bit; do\n      local exe="$extract_dir/x265-win64-${target_cpu}-${depth}.exe"\n      test -s "$exe"\n      "$exe" --version >/dev/null\n    done\n  fi',
+                    '    if [ "$target_cpu" = "x86-64" ]; then\n      run_with_isolated_path "$exe" --version >/dev/null',
+                    '    if [ "$target_cpu" = "x86-64" ]; then\n      "$exe" --version >/dev/null',
                 ),
                 'archive verification helper missing release isolation: run_with_isolated_path "$exe" --version >/dev/null',
+                'verify-ci-archive-helper',
+            ),
+            case(lambda repo: replace_text(archive_verify_helper(repo), '    if [ "$target_cpu" = "x86-64" ]; then', '    if true; then', count=1), 'archive verification helper missing release isolation: if [ "$target_cpu" = "x86-64" ]; then', 'verify-ci-archive-helper'),
+            case(
+                lambda repo: replace_text(
+                    archive_verify_helper(repo),
+                    "      # GitHub's Windows runner may lack instructions enabled for this target.\n      verify_system_dll_imports \"$exe\"",
+                    '      :',
+                ),
+                'archive verification helper must check DLL imports for specialized release CPUs',
                 'verify-ci-archive-helper',
             ),
             case(
@@ -4079,7 +4089,7 @@ def main():
                 'archive verification helper missing profiling isolation: run_with_isolated_path "$exe" --version >/dev/null',
                 'verify-ci-archive-helper',
             ),
-            case(lambda repo: replace_text(archive_verify_helper(repo), '      verify_system_dll_imports "$exe"', '      :'), 'archive verification helper must check DLL imports for unsupported profiling CPUs', 'verify-ci-archive-helper'),
+            case(lambda repo: replace_text(archive_verify_helper(repo), '    if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 1 ]; then\n      verify_system_dll_imports "$exe"', '    if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 1 ]; then\n      :'), 'archive verification helper must check DLL imports for unsupported profiling CPUs', 'verify-ci-archive-helper'),
             case(lambda repo: replace_text(archive_verify_helper(repo), '  test -s "$extract_dir/llvm-profdata.exe"\n', '', count=1), 'archive verification helper missing function: test -s "$extract_dir/llvm-profdata.exe"', 'verify-ci-archive-helper'),
             case(lambda repo: replace_text(archive_verify_helper(repo), 'dll_count=$(find "$extract_dir" -maxdepth 1 -type f -iname \'*.dll\' | wc -l)', 'dll_count=0', count=1), 'archive verification helper missing function: dll_count=$(find "$extract_dir" -maxdepth 1 -type f -iname \'*.dll\' | wc -l)', 'verify-ci-archive-helper'),
             case(lambda repo: replace_text(archive_verify_helper(repo), 'run_with_isolated_path "$extract_dir/llvm-profdata.exe" --version >/dev/null', '"$extract_dir/llvm-profdata.exe" --version >/dev/null'), 'archive verification helper missing function: run_with_isolated_path "$extract_dir/llvm-profdata.exe" --version >/dev/null', 'verify-ci-archive-helper'),

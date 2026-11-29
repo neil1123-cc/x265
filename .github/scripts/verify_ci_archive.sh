@@ -49,17 +49,22 @@ verify_x265_release() {
   exe_count=$(find "$extract_dir" -maxdepth 1 -type f -name '*.exe' | wc -l)
   test "$exe_count" -eq "$expected_count"
 
-  local all_exe="$extract_dir/x265-win64-${target_cpu}-all.exe"
-  test -s "$all_exe"
-  run_with_isolated_path "$all_exe" --version >/dev/null
-
+  local variants=(all)
   if [ "$expected_count" -eq 4 ]; then
-    for depth in 8bit 10bit 12bit; do
-      local exe="$extract_dir/x265-win64-${target_cpu}-${depth}.exe"
-      test -s "$exe"
-      run_with_isolated_path "$exe" --version >/dev/null
-    done
+    variants+=(8bit 10bit 12bit)
   fi
+
+  local variant exe
+  for variant in "${variants[@]}"; do
+    exe="$extract_dir/x265-win64-${target_cpu}-${variant}.exe"
+    test -s "$exe"
+    if [ "$target_cpu" = "x86-64" ]; then
+      run_with_isolated_path "$exe" --version >/dev/null
+    else
+      # GitHub's Windows runner may lack instructions enabled for this target.
+      verify_system_dll_imports "$exe"
+    fi
+  done
 
   test -z "$(find "$extract_dir" -mindepth 1 -maxdepth 1 ! -name '*.exe' -print -quit)"
 }

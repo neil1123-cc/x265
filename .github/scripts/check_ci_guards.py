@@ -253,10 +253,16 @@ def validate_verify_ci_archive_helper(repo_root, bash):
     path = repo_root / VERIFY_CI_ARCHIVE_HELPER
     release_lines = smoke_suite_function_lines(repo_root, VERIFY_CI_ARCHIVE_HELPER, 'verify_x265_release', 'missing archive verification helper')
     for required in (
-        'run_with_isolated_path "$all_exe" --version >/dev/null',
+        'if [ "$target_cpu" = "x86-64" ]; then',
         'run_with_isolated_path "$exe" --version >/dev/null',
     ):
         require_active_line_contains(release_lines, required, path, f'archive verification helper missing release isolation: {required}')
+    require_active_line_contains(
+        release_lines,
+        'verify_system_dll_imports "$exe"',
+        path,
+        'archive verification helper must check DLL imports for specialized release CPUs',
+    )
     profiling_lines = smoke_suite_function_lines(repo_root, VERIFY_CI_ARCHIVE_HELPER, 'verify_x265_profiling', 'missing archive verification helper')
     require_active_line_contains(
         profiling_lines,
