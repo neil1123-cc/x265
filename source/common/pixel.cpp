@@ -1014,6 +1014,25 @@ static pixel planeClipAndMax_c(pixel *src, intptr_t stride, int width, int heigh
 namespace X265_NS {
 // x265 private namespace
 
+// SIMD plane copies can require up to 32 samples per row and at least two rows.
+void copyPlaneFrom8(const uint8_t* src, intptr_t srcStride, pixel* dst, intptr_t dstStride, int width, int height, int shift)
+{
+    const auto copy = width >= 32 && height >= 2 ? primitives.planecopy_cp : planecopy_cp_c;
+    copy(src, srcStride, dst, dstStride, width, height, shift);
+}
+
+void copyPlaneShiftRight(const uint16_t* src, intptr_t srcStride, pixel* dst, intptr_t dstStride, int width, int height, int shift, uint16_t mask)
+{
+    const auto copy = width >= 32 && height >= 2 ? primitives.planecopy_sp : planecopy_sp_c;
+    copy(src, srcStride, dst, dstStride, width, height, shift, mask);
+}
+
+void copyPlaneShiftLeft(const uint16_t* src, intptr_t srcStride, pixel* dst, intptr_t dstStride, int width, int height, int shift, uint16_t mask)
+{
+    const auto copy = width >= 32 && height >= 2 ? primitives.planecopy_sp_shl : planecopy_sp_shl_c;
+    copy(src, srcStride, dst, dstStride, width, height, shift, mask);
+}
+
 /* Scalar lowres downscale for MCSTF path - HM-equivalent filter, no SIMD override */
     void frameInitLowresCoreMCSTF(const pixel* src0, pixel* dst0, pixel* dsth, pixel* dstv, pixel* dstc,
         intptr_t src_stride, intptr_t dst_stride, int width, int height)

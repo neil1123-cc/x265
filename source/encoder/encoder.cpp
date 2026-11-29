@@ -2117,8 +2117,8 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
         yChar1 = (uint8_t*)firstPic->planes[0];
         yChar2 = (uint8_t*)secPic->planes[0];
 
-        primitives.planecopy_cp(yChar1, firstPic->stride[0] / sizeof(*yChar1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yChar1), width, height, shift);
-        primitives.planecopy_cp(yChar2, secPic->stride[0] / sizeof(*yChar2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yChar2), width, height, shift);
+        copyPlaneFrom8(yChar1, firstPic->stride[0] / sizeof(*yChar1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yChar1), width, height, shift);
+        copyPlaneFrom8(yChar2, secPic->stride[0] / sizeof(*yChar2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yChar2), width, height, shift);
 
         if (param->internalCsp != X265_CSP_I400)
         {
@@ -2127,11 +2127,11 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
             vChar1 = (uint8_t*)firstPic->planes[2];
             vChar2 = (uint8_t*)secPic->planes[2];
 
-            primitives.planecopy_cp(uChar1, firstPic->stride[1] / sizeof(*uChar1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uChar1), widthC, heightC, shift);
-            primitives.planecopy_cp(uChar2, secPic->stride[1] / sizeof(*uChar2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uChar2), widthC, heightC, shift);
+            copyPlaneFrom8(uChar1, firstPic->stride[1] / sizeof(*uChar1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uChar1), widthC, heightC, shift);
+            copyPlaneFrom8(uChar2, secPic->stride[1] / sizeof(*uChar2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uChar2), widthC, heightC, shift);
 
-            primitives.planecopy_cp(vChar1, firstPic->stride[2] / sizeof(*vChar1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vChar1), widthC, heightC, shift);
-            primitives.planecopy_cp(vChar2, secPic->stride[2] / sizeof(*vChar2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vChar2), widthC, heightC, shift);
+            copyPlaneFrom8(vChar1, firstPic->stride[2] / sizeof(*vChar1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vChar1), widthC, heightC, shift);
+            copyPlaneFrom8(vChar2, secPic->stride[2] / sizeof(*vChar2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vChar2), widthC, heightC, shift);
         }
     }
     else
@@ -2147,14 +2147,14 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
         if (firstPic->bitDepth > X265_DEPTH)
         {
             /* shift right and mask pixels to final size */
-            primitives.planecopy_sp(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yShort1), width, height, shift, mask);
-            primitives.planecopy_sp(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yShort2), width, height, shift, mask);
+            copyPlaneShiftRight(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yShort1), width, height, shift, mask);
+            copyPlaneShiftRight(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yShort2), width, height, shift, mask);
         }
         else /* Case for (pic.bitDepth <= X265_DEPTH) */
         {
             /* shift left and mask pixels to final size */
-            primitives.planecopy_sp_shl(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yShort1), width, height, shift, mask);
-            primitives.planecopy_sp_shl(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yShort2), width, height, shift, mask);
+            copyPlaneShiftLeft(yShort1, firstPic->stride[0] / sizeof(*yShort1), m_dupPicOne[0], firstPic->stride[0] / sizeof(*yShort1), width, height, shift, mask);
+            copyPlaneShiftLeft(yShort2, secPic->stride[0] / sizeof(*yShort2), m_dupPicTwo[0], secPic->stride[0] / sizeof(*yShort2), width, height, shift, mask);
         }
 
         if (param->internalCsp != X265_CSP_I400)
@@ -2166,19 +2166,19 @@ double Encoder::ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_p
 
             if (firstPic->bitDepth > X265_DEPTH)
             {
-                primitives.planecopy_sp(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftRight(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uShort1), widthC, heightC, shift, mask);
+                copyPlaneShiftRight(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uShort2), widthC, heightC, shift, mask);
 
-                primitives.planecopy_sp(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftRight(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vShort1), widthC, heightC, shift, mask);
+                copyPlaneShiftRight(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vShort2), widthC, heightC, shift, mask);
             }
             else /* Case for (pic.bitDepth <= X265_DEPTH) */
             {
-                primitives.planecopy_sp_shl(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp_shl(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(uShort1, firstPic->stride[1] / sizeof(*uShort1), m_dupPicOne[1], firstPic->stride[1] / sizeof(*uShort1), widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(uShort2, secPic->stride[1] / sizeof(*uShort2), m_dupPicTwo[1], secPic->stride[1] / sizeof(*uShort2), widthC, heightC, shift, mask);
 
-                primitives.planecopy_sp_shl(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vShort1), widthC, heightC, shift, mask);
-                primitives.planecopy_sp_shl(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vShort2), widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(vShort1, firstPic->stride[2] / sizeof(*vShort1), m_dupPicOne[2], firstPic->stride[2] / sizeof(*vShort1), widthC, heightC, shift, mask);
+                copyPlaneShiftLeft(vShort2, secPic->stride[2] / sizeof(*vShort2), m_dupPicTwo[2], secPic->stride[2] / sizeof(*vShort2), widthC, heightC, shift, mask);
             }
         }
     }
@@ -2257,7 +2257,10 @@ bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
         return false;
     }
 
-    if (src->width <= 0 || src->height <= 0 || src->width > (int)m_param->sourceWidth || src->height > (int)m_param->sourceHeight)
+    const int width = m_param->sourceWidth - m_sps.conformanceWindow.rightOffset;
+    const int height = m_param->sourceHeight - m_sps.conformanceWindow.bottomOffset;
+    if (width <= 0 || height <= 0 || src->width < width || src->height < height ||
+        src->width > m_param->sourceWidth || src->height > m_param->sourceHeight)
     {
         x265_log(m_param, X265_LOG_ERROR, "Frame duplication received invalid input picture geometry\n");
         return false;
@@ -2286,8 +2289,8 @@ bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
             return false;
         }
 
-        int planeWidth = src->width >> csp.width[plane];
-        int planeHeight = src->height >> csp.height[plane];
+        int planeWidth = width >> csp.width[plane];
+        int planeHeight = height >> csp.height[plane];
         size_t rowBytes = (size_t)planeWidth * bytesPerSample;
 
         if (src->stride[plane] <= 0 || (size_t)src->stride[plane] < rowBytes)
@@ -2312,8 +2315,8 @@ bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
     char* planeBase = base;
     for (int plane = 0; plane < numPlanes; plane++)
     {
-        int planeWidth = src->width >> csp.width[plane];
-        int planeHeight = src->height >> csp.height[plane];
+        int planeWidth = width >> csp.width[plane];
+        int planeHeight = height >> csp.height[plane];
         size_t rowBytes = (size_t)planeWidth * bytesPerSample;
 
         dest->planes[plane] = planeBase;
@@ -2347,11 +2350,11 @@ bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
     dest->colorSpace = src->colorSpace;
     dest->forceqp = src->forceqp;
     dest->framesize = requiredPlaneSize;
-    dest->height = src->height;
+    dest->height = height;
     dest->reorderedPts = src->reorderedPts;
     dest->fieldNum = src->fieldNum;
     dest->picStruct = src->picStruct;
-    dest->width = src->width;
+    dest->width = width;
     dest->layerID = src->layerID;
     dest->format = 0;
 
@@ -2414,6 +2417,14 @@ bool Encoder::validateInputPicture(const x265_picture* pic, bool isBaseView) con
     const int packedWidthFactor = pic->format == 1 ? 2 : 1;
     const int numPlanes = m_param->internalCsp == X265_CSP_I400 ? 1 : 3;
     const x265_cli_csp& csp = x265_cli_csps[pic->colorSpace];
+    // The native copy adds conformance padding after reading the input rows.
+    const Window& crop = m_sps.conformanceWindow;
+    const int inputWidth = m_param->sourceWidth - (crop.bEnabled ? crop.rightOffset : 0);
+    if (inputWidth <= 0)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Input picture width must be positive\n");
+        return false;
+    }
 
     for (int plane = 0; plane < numPlanes; plane++)
     {
@@ -2429,8 +2440,8 @@ bool Encoder::validateInputPicture(const x265_picture* pic, bool isBaseView) con
             return false;
         }
 
-        int planeWidth = m_param->sourceWidth >> csp.width[plane];
-        int minStrideBytes = planeWidth * packedWidthFactor * bytesPerSample;
+        int planeWidth = inputWidth >> csp.width[plane];
+        int64_t minStrideBytes = (int64_t)planeWidth * packedWidthFactor * bytesPerSample;
         if (pic->stride[plane] < minStrideBytes)
         {
             x265_log(m_param, X265_LOG_ERROR, "Input stride %d is smaller than the minimum row size\n", plane);
@@ -2459,7 +2470,7 @@ bool Encoder::validateInputPicture(const x265_picture* pic, bool isBaseView) con
             return false;
         }
 
-        int minAlphaStrideBytes = m_param->sourceWidth * packedWidthFactor * bytesPerSample;
+        int64_t minAlphaStrideBytes = (int64_t)inputWidth * packedWidthFactor * bytesPerSample;
         if (pic->stride[3] < minAlphaStrideBytes)
         {
             x265_log(m_param, X265_LOG_ERROR, "Input alpha stride is smaller than the minimum row size\n");
