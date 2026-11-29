@@ -1754,6 +1754,16 @@ jobs:
           *) echo "Release artifacts require a numeric version tag, got ${GITHUB_REF_NAME:-}" >&2; exit 1 ;;
         esac
 
+    - name: Checkout X265
+      uses: actions/checkout@v6
+      with:
+        path: x265
+        fetch-depth: 1
+        persist-credentials: false
+        sparse-checkout: |
+          .github/scripts/validate_release_assets.sh
+        sparse-checkout-cone-mode: false
+
     - name: Download Release Artifacts
       uses: actions/download-artifact@v7
       with:

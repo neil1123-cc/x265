@@ -5991,6 +5991,22 @@ def validate_checkout_scope(repo_root):
     expect_sparse('linux-clang-sanitizers', common_sparse)
     expect_sparse('build', common_sparse)
     expect_sparse('build-metadata', '.\n.github\n')
+    expect_sparse('publish-release', '.github/scripts/validate_release_assets.sh\n')
+
+    release_checkout = workflow_step(parsed, path, 'publish-release', 'Checkout X265')
+    if release_checkout.get('uses') != 'actions/checkout@v6':
+        fail('publish-release Checkout X265 must use actions/checkout@v6', path)
+    if release_checkout.get('if') is not None:
+        fail('publish-release Checkout X265 must not be step-gated', path)
+    release_with = release_checkout['with']
+    if release_with.get('ref') or release_with.get('repository'):
+        fail('publish-release Checkout X265 must use the triggering repository and ref', path)
+    if release_with.get('path') != 'x265' or release_with.get('sparse-checkout-cone-mode') is not False:
+        fail('publish-release Checkout X265 must place the sparse file checkout in x265 with cone mode disabled', path)
+    release_validation = workflow_step(parsed, path, 'publish-release', 'Validate Release Assets')
+    release_steps = jobs['publish-release']['steps']
+    if release_steps.index(release_checkout) >= release_steps.index(release_validation):
+        fail('publish-release Checkout X265 must run before Validate Release Assets', path)
 
     metadata_step = workflow_step(parsed, path, 'build-metadata', 'Checkout X265')
     metadata_with = metadata_step.get('with')
@@ -6505,7 +6521,7 @@ def validate_package_scope(repo_root, bash):
         ('for base in /clang64/bin /usr/bin; do', 'Build Profiling workflow Package LLVM Profdata Tool must search DLL dependencies in clang64 and system bin directories'),
         ('if [ -f "$base/$dll_name" ]; then', 'Build Profiling workflow Package LLVM Profdata Tool must resolve DLL dependencies by checking candidate directories'),
         ('dll_path="$base/$dll_name"', 'Build Profiling workflow Package LLVM Profdata Tool must bind resolved DLL dependency paths from the candidate directory'),
-        ('advapi32.dll|bcrypt.dll|kernel32.dll|msvcrt.dll|ntdll.dll|ole32.dll|shell32.dll|user32.dll|ws2_32.dll) ;;', 'Build Profiling workflow Package LLVM Profdata Tool must tolerate the expected Windows system DLL set without packaging them'),
+        ('advapi32.dll|api-ms-win-crt-*.dll|bcrypt.dll|crypt32.dll|kernel32.dll|msvcrt.dll|ntdll.dll|ole32.dll|shell32.dll|ucrtbase.dll|user32.dll|winhttp.dll|ws2_32.dll) ;;', 'Build Profiling workflow Package LLVM Profdata Tool must tolerate the expected Windows system DLL set without packaging them'),
         ('seen[$dll_key]=missing', 'Build Profiling workflow Package LLVM Profdata Tool must mark unresolved non-system DLL dependencies as missing'),
         ('missing_dlls+=("$dll_name")', 'Build Profiling workflow Package LLVM Profdata Tool must record unresolved non-system DLL dependency names'),
         ('seen[$dll_key]="$dll_path"', 'Build Profiling workflow Package LLVM Profdata Tool must record resolved DLL dependency paths to avoid duplicate staging'),

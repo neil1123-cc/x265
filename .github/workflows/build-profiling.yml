@@ -143,8 +143,9 @@ jobs:
             done
 
             if [ -z "$dll_path" ]; then
+              # Windows resolves UCRT API-set imports through its loader.
               case "$dll_key" in
-                advapi32.dll|bcrypt.dll|kernel32.dll|msvcrt.dll|ntdll.dll|ole32.dll|shell32.dll|user32.dll|ws2_32.dll) ;;
+                advapi32.dll|api-ms-win-crt-*.dll|bcrypt.dll|crypt32.dll|kernel32.dll|msvcrt.dll|ntdll.dll|ole32.dll|shell32.dll|ucrtbase.dll|user32.dll|winhttp.dll|ws2_32.dll) ;;
                 *)
                   seen[$dll_key]=missing
                   missing_dlls+=("$dll_name")
