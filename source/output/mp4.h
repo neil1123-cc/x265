@@ -92,7 +92,7 @@ public:
     void finalize(int64_t largestPts, int64_t secondLargestPts) override;
     void abort() override;
 
-    bool setParam(const x265_param* param);
+    bool configureTrack(const x265_param* param, int frameWidth, int frameHeight);
     bool isFail() const;
 };
 
@@ -103,6 +103,8 @@ protected:
     bool m_paramSet;
     bool m_headersWritten;
     bool m_closed;
+    int m_frameWidth = 0;
+    int m_frameHeight = 0;
     MP4Muxer m_muxer;
 
 public:
@@ -115,6 +117,7 @@ public:
     const char* getName() const override { return "mp4"; }
 
     void setParam(x265_param* param) override;
+    void setEncoderParam(x265_param* param) override;
 
     int writeHeaders(const x265_nal* nal, uint32_t nalcount) override;
 

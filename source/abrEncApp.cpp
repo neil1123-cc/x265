@@ -62,6 +62,7 @@ namespace X265_NS {
                 ret = 4;
             }
             m_passEnc[i]->init(ret);
+            memcpy(&m_param[i], m_passEnc[i]->m_param, sizeof(x265_param));
             if (m_passEnc[i]->m_ret)
             {
                 if (!ret)
@@ -304,6 +305,15 @@ namespace X265_NS {
 
         /* get the encoder parameters post-initialization */
         m_cliopt.api->encoder_parameters(m_encoder, m_param);
+
+        m_cliopt.output->setEncoderParam(m_param);
+        if (m_cliopt.output->isFail())
+        {
+            m_cliopt.api->encoder_close(m_encoder);
+            m_encoder = NULL;
+            m_ret = 3;
+            return -1;
+        }
 
         return 1;
     }
@@ -613,20 +623,7 @@ ret:
 #if ENABLE_LIBVMAF
             x265_vmaf_data* vmafdata = m_cliopt.vmafData;
 #endif
-            memcpy(&m_parent->m_param[m_id], m_param, sizeof(x265_param));
-            /* This allows muxers to modify bitstream format */
-            m_cliopt.output->setParam(m_param);
-            if (m_cliopt.output->isFail())
-            {
-                m_ret = 3;
-                m_cliopt.output->closeFile(0, 0);
-                m_cliopt.api->param_free(m_param);
-                m_threadActive = false;
-                m_parent->m_numActiveEncodes.decr();
-                return;
-            }
             const x265_api* api = m_cliopt.api;
-            /* This allows muxers to modify bitstream format */
             ReconPlay* reconPlay = NULL;
             if (m_cliopt.reconPlayCmd)
                 reconPlay = new ReconPlay(m_cliopt.reconPlayCmd, *m_param);
@@ -1043,6 +1040,8 @@ ret:
             m_scaler->destroy();
             delete m_scaler;
         }
+        if (!m_encoder && m_ret == 3)
+            m_cliopt.api->param_free(m_param);
     }
 
     Scaler::Scaler(int threadId, int threadNum, int id, VideoDesc *src, VideoDesc *dst, PassEncoder *parentEnc)

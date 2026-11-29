@@ -213,6 +213,8 @@ public:
     RateControl*       m_rateControl;
     Lookahead*         m_lookahead;
     AdaptiveFrameDuplication* m_dupBuffer[DUP_BUFFER];      // picture buffer of size 2
+    uint32_t           m_dupFramesWritten;
+    uint32_t           m_dupFramesRead;
     /*Frame duplication: Two pictures used to compute PSNR */
     pixel*             m_dupPicOne[3];
     pixel*             m_dupPicTwo[3];
@@ -367,7 +369,7 @@ public:
 
     double ComputePSNR(x265_picture *firstPic, x265_picture *secPic, x265_param *param);
 
-    void copyPicture(x265_picture *dest, const x265_picture *src);
+    bool copyPicture(x265_picture *dest, const x265_picture *src);
 
     void initRefIdx();
     void analyseRefIdx(int *numRefIdx);

@@ -364,5 +364,5 @@ int main(int argc, char **argv)
     assert(VLDReportLeaks() == 0);
 #endif
 
-    return ret || numErrorsDuringEncoding > 0;
+    return ret ? ret : (numErrorsDuringEncoding > 0);
 }

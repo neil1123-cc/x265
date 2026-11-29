@@ -3,12 +3,12 @@ name: Build Profiling
 on:
   push:
     tags:
-      - '**'
+      - '[0-9]+.[0-9]+'
   workflow_dispatch:
 
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -257,7 +257,9 @@ jobs:
       id: package_version
       shell: bash
       run: |
-        if [ "${{ github.event_name }}" = 'workflow_dispatch' ] || [[ "${{ github.ref }}" == refs/tags/* ]]; then
+        if [ "$GITHUB_EVENT_NAME" = 'push' ] && [ "$GITHUB_REF_TYPE" = 'tag' ]; then
+          echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+        elif [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
           echo "version=${{ steps.tag.outputs.version }}" >> "$GITHUB_OUTPUT"
         else
           echo "version=${{ steps.ci_version.outputs.version }}" >> "$GITHUB_OUTPUT"
@@ -267,12 +269,15 @@ jobs:
       run: |
         cd dist
         7za a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z ./*.exe
+        7za t ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z
 
     - name: Compress LLVM Profdata
       if: matrix.target_cpu == 'x86-64'
       run: |
         cd profdata-dist
+        PATH="$PWD:/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem" ./llvm-profdata.exe --version
         7za a -t7z -mx=9 ../llvm-profdata-win64-clang.${{ steps.llvm_profdata.outputs.version }}.7z ./*
+        7za t ../llvm-profdata-win64-clang.${{ steps.llvm_profdata.outputs.version }}.7z
 
     - name: Upload Combined Profiling Artifact
       uses: actions/upload-artifact@v7
@@ -289,22 +294,33 @@ jobs:
         path: llvm-profdata-win64-clang.${{ steps.llvm_profdata.outputs.version }}.7z
         compression-level: 0
 
-    - name: Release Profiling Archive
-      uses: softprops/action-gh-release@v3
-      if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+  publish-release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Checkout Asset Validator
+      uses: actions/checkout@v6
       with:
-        tag_name: ${{ steps.tag.outputs.version }}
-        files: x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z
-        fail_on_unmatched_files: true
-        generate_release_notes: false
-        prerelease: true
+        persist-credentials: false
+        sparse-checkout: .github/scripts/validate_release_assets.sh
+        sparse-checkout-cone-mode: false
 
-    - name: Release LLVM Profdata Archive
-      uses: softprops/action-gh-release@v3
-      if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+    - name: Download Profiling Artifacts
+      uses: actions/download-artifact@v7
       with:
-        tag_name: ${{ steps.tag.outputs.version }}
-        files: llvm-profdata-win64-clang.${{ steps.llvm_profdata.outputs.version }}.7z
+        path: release-assets
+
+    - name: Validate Profiling Release Assets
+      run: bash .github/scripts/validate_release_assets.sh profiling release-assets "$GITHUB_REF_NAME"
+
+    - name: Release Profiling Artifacts
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ github.ref_name }}
+        files: release-assets/**/*.7z
         fail_on_unmatched_files: true
         generate_release_notes: false
         prerelease: true

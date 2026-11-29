@@ -435,6 +435,10 @@ struct EncoderPrimitives
 /* This copy of the table is what gets used by the encoder */
 extern EncoderPrimitives primitives;
 
+void copyPlaneFrom8(const uint8_t* src, intptr_t srcStride, pixel* dst, intptr_t dstStride, int width, int height, int shift);
+void copyPlaneShiftRight(const uint16_t* src, intptr_t srcStride, pixel* dst, intptr_t dstStride, int width, int height, int shift, uint16_t mask);
+void copyPlaneShiftLeft(const uint16_t* src, intptr_t srcStride, pixel* dst, intptr_t dstStride, int width, int height, int shift, uint16_t mask);
+
 /* Returns a LumaPU enum for the given size, always expected to return a valid enum */
 inline int partitionFromSizes(int width, int height)
 {
