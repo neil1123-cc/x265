@@ -45,6 +45,7 @@ def main():
                 'source/common/param.cpp': '\n'.join((
                     'OPT("strict-cbr")',
                     '{',
+                    '    bNameWasBool = true;',
                     '    bool bStrictCbrError = false;',
                     '    int bStrictCbr = x265_atobool(value, bStrictCbrError);',
                     '    bError |= bStrictCbrError;',
@@ -59,6 +60,9 @@ def main():
             },
         )
         expect_pass(run_checker(root))
+        param = root / 'source/common/param.cpp'
+        param.write_text(param.read_text().replace('    bNameWasBool = true;\n', ''))
+        expect_fail(run_checker(root), 'missing strict-cbr guardrail: bNameWasBool = true;')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -68,6 +72,7 @@ def main():
                 'source/common/param.cpp': '\n'.join((
                     'OPT("strict-cbr")',
                     '{',
+                    '    bNameWasBool = true;',
                     '    int bStrictCbr = x265_atobool(value, bStrictCbrError);',
                     '    bError |= bStrictCbrError;',
                     '    if (!bStrictCbrError)',
@@ -106,6 +111,7 @@ def main():
                 'source/common/param.cpp': '\n'.join((
                     'OPT("strict-cbr")',
                     '{',
+                    '    bNameWasBool = true;',
                     '    bool bStrictCbrError = false;',
                     '    int bStrictCbr = x265_atobool(value, bStrictCbrError);',
                     '    bError |= bStrictCbrError;',

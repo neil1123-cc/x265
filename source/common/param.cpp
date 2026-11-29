@@ -2950,6 +2950,7 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     }
     OPT("strict-cbr")
     {
+        bNameWasBool = true;
         bool bStrictCbrError = false;
         int bStrictCbr = x265_atobool(value, bStrictCbrError);
         bError |= bStrictCbrError;

@@ -384,6 +384,7 @@ static const struct option long_options[] =
     { "refine-inter",   required_argument, nullptr, 0 },
     { "dynamic-refine",       no_argument, nullptr, 0 },
     { "no-dynamic-refine",    no_argument, nullptr, 0 },
+    { "no-strict-cbr",        no_argument, nullptr, 0 },
     { "strict-cbr",           no_argument, nullptr, 0 },
     { "temporal-layers",      required_argument, nullptr, 0 },
     { "qg-size",        required_argument, nullptr, 0 },

@@ -6,6 +6,7 @@ from pathlib import Path
 TARGET = Path('source/common/param.cpp')
 REQUIRED_SNIPPETS = (
     'OPT("strict-cbr")',
+    'bNameWasBool = true;',
     'bool bStrictCbrError = false;',
     'int bStrictCbr = x265_atobool(value, bStrictCbrError);',
     'bError |= bStrictCbrError;',
@@ -59,6 +60,7 @@ def check_repo(repo_root):
             region,
             (
                 'OPT("strict-cbr")',
+                'bNameWasBool = true;',
                 'bool bStrictCbrError = false;',
                 'int bStrictCbr = x265_atobool(value, bStrictCbrError);',
                 'bError |= bStrictCbrError;',
