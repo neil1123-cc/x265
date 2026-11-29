@@ -5,7 +5,8 @@ make_y4m() {
   local rate="$2"
   local frames="$3"
   local pix_fmt="$4"
-  ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=size=128x72:rate=${rate}" -frames:v "$frames" -pix_fmt "$pix_fmt" "$output"
+  local size="${5:-128x72}"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=size=${size}:rate=${rate}" -frames:v "$frames" -pix_fmt "$pix_fmt" "$output"
 }
 
 probe_mp4() {
@@ -32,15 +33,15 @@ assert_common_mp4() {
   grep -q "codec_name=hevc" "${prefix}_stream.txt"
   grep -q "codec_tag_string=hvc1" "${prefix}_stream.txt"
   grep -q "codec_type=video" "${prefix}_stream.txt"
-  grep -q "width=${width}" "${prefix}_stream.txt"
-  grep -q "height=${height}" "${prefix}_stream.txt"
+  grep -qx "width=${width}" "${prefix}_stream.txt"
+  grep -qx "height=${height}" "${prefix}_stream.txt"
   grep -q "pix_fmt=${pix_fmt}" "${prefix}_stream.txt"
   awk -F= '/^extradata_size=/{ if (($2+0) > 0) found=1 } END { if (!found) exit 1 }' "${prefix}_stream.txt"
   grep -q "time_base=${time_base}" "${prefix}_timing.txt"
   if grep -q '^nal_length_size=' "${prefix}_timing.txt"; then grep -q "nal_length_size=4" "${prefix}_timing.txt"; fi
   grep -q "r_frame_rate=${fps}" "${prefix}_timing.txt"
   grep -q "avg_frame_rate=${fps}" "${prefix}_timing.txt"
-  grep -q "nb_read_frames=${frames}" "${prefix}_count.txt"
+  grep -qx "nb_read_frames=${frames}" "${prefix}_count.txt"
   test -s "${prefix}_timing.txt"
   test -s "${prefix}_format.txt"
   test -s "${prefix}_count.txt"

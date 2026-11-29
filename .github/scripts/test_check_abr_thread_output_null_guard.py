@@ -55,7 +55,6 @@ def main():
                     '    m_parent->m_numActiveEncodes.decr();',
                     '    return;',
                     '}',
-                    'm_cliopt.output->setParam(m_param);',
                     'if (m_cliopt.output->isFail())',
                     '{',
                     '    return;',
@@ -67,7 +66,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(root, {'source/abrEncApp.cpp': 'm_cliopt.output->setParam(m_param);\n'})
+        write_targets(root, {'source/abrEncApp.cpp': 'if (m_cliopt.output->isFail()) {}\n'})
         expect_fail(run_checker(root), 'missing ABR thread output null guardrail: if (!m_cliopt.output)')
 
     print('ABR thread output null guard tests passed')

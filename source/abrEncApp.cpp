@@ -665,6 +665,18 @@ namespace X265_NS {
         /* get the encoder parameters post-initialization */
         m_cliopt.api->encoder_parameters(m_encoder, m_param);
 
+        m_cliopt.output->setEncoderParam(m_param);
+        if (m_cliopt.output->isFail())
+        {
+            m_cliopt.api->encoder_close(m_encoder);
+            m_encoder = nullptr;
+            rollbackInputHelper();
+            m_ret = 3;
+            if (!result)
+                result = m_ret;
+            return -1;
+        }
+
         return 1;
     }
 
@@ -1321,7 +1333,6 @@ ret:
 #ifdef SVT_HEVC
             m_parent->m_param[m_id].svtHevcParam = nullptr;
 #endif
-            /* This allows muxers to modify bitstream format */
             if (!m_cliopt.output)
             {
                 m_ret = 3;
@@ -1329,7 +1340,6 @@ ret:
                 m_parent->m_numActiveEncodes.decr();
                 return;
             }
-            m_cliopt.output->setParam(m_param);
             if (m_cliopt.output->isFail())
             {
                 m_ret = 3;
@@ -1346,7 +1356,6 @@ ret:
                 m_parent->m_numActiveEncodes.decr();
                 return;
             }
-            /* This allows muxers to modify bitstream format */
             ReconPlay* reconPlay = nullptr;
             const char* profileName = m_cliopt.encName[0] ? m_cliopt.encName : "x265";
             x265_picture pic_orig[MAX_VIEWS];

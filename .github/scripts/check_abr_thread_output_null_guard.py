@@ -11,7 +11,6 @@ REQUIRED_SNIPPETS = (
     'm_threadActive.store(false);',
     'm_parent->m_numActiveEncodes.decr();',
     'return;',
-    'm_cliopt.output->setParam(m_param);',
     'if (m_cliopt.output->isFail())',
 )
 
@@ -29,13 +28,12 @@ def check_repo(repo_root):
             failures.append((TARGET.as_posix(), 0, f'missing ABR thread output null guardrail: {snippet}'))
 
     fail_pos = text.rfind('if (m_cliopt.output->isFail())')
-    set_param_pos = text.rfind('m_cliopt.output->setParam(m_param);', 0, fail_pos)
-    branch_pos = text.rfind(BRANCH, 0, set_param_pos)
+    branch_pos = text.rfind(BRANCH, 0, fail_pos)
     ret_pos = text.find('m_ret = 3;', branch_pos)
     stop_pos = text.find('m_threadActive.store(false);', ret_pos)
     decr_pos = text.find('m_parent->m_numActiveEncodes.decr();', stop_pos)
     return_pos = text.find('return;', decr_pos)
-    if -1 in (branch_pos, set_param_pos, ret_pos, stop_pos, decr_pos, return_pos, fail_pos) or not (branch_pos < ret_pos < stop_pos < decr_pos < return_pos < set_param_pos < fail_pos):
+    if -1 in (branch_pos, ret_pos, stop_pos, decr_pos, return_pos, fail_pos) or not (branch_pos < ret_pos < stop_pos < decr_pos < return_pos < fail_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain must guard null output before dereferencing it'))
 
     return failures

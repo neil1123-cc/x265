@@ -121,6 +121,38 @@ smoke_mp4_vui() {
   awk -F, 'NR == 1 { if ($1 !~ /K/) exit 1 } END { if (NR != 4) exit 1 }' smoke_vui_packets.csv
 }
 
+smoke_mp4_conformance_window() {
+  make_y4m smoke_crop.y4m 24 4 yuv420p 320x180
+  build/all/x265.exe --input smoke_crop.y4m --input-res 320x180 --fps 24 --frames 4 --bframes 0 --min-cu-size 16 --output-depth 8 --sar 4:3 --output smoke_crop.mp4
+  probe_mp4 smoke_crop smoke_crop.mp4 flags
+  assert_common_mp4 smoke_crop 320 180 yuv420p 24/1 4 1/24000
+  ffprobe -v error -nofind_stream_info -select_streams v:0 -show_entries stream=width,height -of default=noprint_wrappers=1 smoke_crop.mp4 > smoke_crop_dimensions.txt
+  grep -qx 'width=320' smoke_crop_dimensions.txt
+  grep -qx 'height=180' smoke_crop_dimensions.txt
+  grep -qx 'coded_height=192' smoke_crop_stream.txt
+  grep -qx 'sample_aspect_ratio=4:3' smoke_crop_stream.txt
+  grep -qx 'display_aspect_ratio=64:27' smoke_crop_stream.txt
+  assert_duration_window smoke_crop 0.16 0.18
+
+  make_y4m smoke_crop_both.y4m 24 4 yuv420p 318x178
+  build/all/x265.exe --input smoke_crop_both.y4m --input-res 318x178 --fps 24 --frames 4 --bframes 0 --min-cu-size 16 --output-depth 8 --output smoke_crop_both.mp4
+  probe_mp4 smoke_crop_both smoke_crop_both.mp4 flags
+  assert_common_mp4 smoke_crop_both 318 178 yuv420p 24/1 4 1/24000
+  ffprobe -v error -nofind_stream_info -select_streams v:0 -show_entries stream=width,height -of default=noprint_wrappers=1 smoke_crop_both.mp4 > smoke_crop_both_dimensions.txt
+  grep -qx 'width=318' smoke_crop_both_dimensions.txt
+  grep -qx 'height=178' smoke_crop_both_dimensions.txt
+  grep -qx 'coded_width=320' smoke_crop_both_stream.txt
+  grep -qx 'coded_height=192' smoke_crop_both_stream.txt
+
+  if build/all/x265.exe --input smoke_crop_both.y4m --frames 4 --sar 65535:1 --output smoke_crop_invalid_sar.mp4 > smoke_crop_invalid_sar.log 2>&1; then
+    echo 'MP4 output must reject display dimensions outside the fixed-point range' >&2
+    return 1
+  else
+    test "$?" -eq 3
+  fi
+  grep -Fq 'display width exceeds MP4 fixed-point range after SAR scaling' smoke_crop_invalid_sar.log
+}
+
 smoke_mp4_strict_cbr_fails() {
   ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=128x72:rate=24 -frames:v 16 -pix_fmt yuv420p smoke_strict_cbr.y4m
   if build/all/x265.exe --input smoke_strict_cbr.y4m --input-res 128x72 --fps 24 --frames 16 --bitrate 300 --vbv-bufsize 300 --strict-cbr --hrd --output smoke_strict_cbr.mp4; then
@@ -242,6 +274,9 @@ run_mp4_smoke_target() {
     vui)
       smoke_mp4_vui
       ;;
+    conformance-window)
+      smoke_mp4_conformance_window
+      ;;
     strict-cbr-fails)
       smoke_mp4_strict_cbr_fails
       ;;
@@ -282,7 +317,7 @@ main() {
       exit 2
       ;;
     all)
-      run_mp4_smoke_targets smoke open-gop cra single-frame frames-zero single-frame-24000-1001 vui strict-cbr-fails frac-24000-1001 b-pyramid aud eos-eob idr-recovery
+      run_mp4_smoke_targets smoke open-gop cra single-frame frames-zero single-frame-24000-1001 vui conformance-window strict-cbr-fails frac-24000-1001 b-pyramid aud eos-eob idr-recovery
       ;;
     *)
       run_mp4_smoke_targets "$@"
