@@ -13,6 +13,7 @@ CHECK_CI_GUARDS_COMMAND = ('python', '.github/scripts/check_ci_guards.py')
 NON_EXECUTED_TESTS = {'test_check_ci_guards_fixture.py'}
 WORKFLOW_GUARD_SUITE = (
     CHECK_CI_GUARDS_COMMAND,
+    ('python', '.github/scripts/test_check_ci_archive_runtime.py'),
     ('python', '.github/scripts/test_check_ci_guards.py'),
     ('python', '.github/scripts/test_check_ci_guards_helpers.py'),
     ('python', '.github/scripts/test_check_ci_guards_checks.py'),
