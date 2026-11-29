@@ -116,6 +116,7 @@ namespace X265_NS {
             ret = 4;
             return;
         }
+        std::fill_n(m_param, m_numEncodes, x265_param{});
 
         for (uint8_t i = 0; i < m_numEncodes; i++)
         {

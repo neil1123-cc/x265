@@ -13,6 +13,7 @@ ABR_REQUIRED = (
     'm_param = X265_MALLOC(x265_param, m_numEncodes);',
     'if (!m_param)',
     'x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for ABR parameter list\\n");',
+    'std::fill_n(m_param, m_numEncodes, x265_param{});',
     'm_numActiveEncodes.set(0);',
     'if (!m_passEnc[i])',
     'm_numActiveEncodes.decr();',

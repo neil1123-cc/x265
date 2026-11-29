@@ -62,6 +62,7 @@ def main():
                     '    x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for ABR parameter list\\n");',
                     '    m_numActiveEncodes.set(0);',
                     '}',
+                    'std::fill_n(m_param, m_numEncodes, x265_param{});',
                     'if (!m_passEnc[i])',
                     '{',
                     '    m_numActiveEncodes.decr();',
@@ -79,6 +80,11 @@ def main():
             },
         )
         expect_pass(run_checker(root))
+
+        abr_path = root / 'source/abrEncApp.cpp'
+        initializer = 'std::fill_n(m_param, m_numEncodes, x265_param{});'
+        abr_path.write_text(abr_path.read_text().replace(initializer + '\n', ''))
+        expect_fail(run_checker(root), f'missing ABR ctor top guardrail: {initializer}')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
