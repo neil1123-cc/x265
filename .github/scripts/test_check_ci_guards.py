@@ -4058,6 +4058,7 @@ def main():
             case(lambda repo: replace_text(release_asset_validator(repo), '      echo "Unexpected release archive: $asset" >&2', '      echo "release archive mismatch" >&2', count=1), 'release asset validator missing detail: echo "Unexpected release archive: $asset" >&2', 'package-scope'),
             case(lambda repo: replace_text(build_workflow(repo), 'check_pgo_consume_commands()', 'check_pgo_consume_commands_disabled()'), 'expected exactly one PGO consume helper run block, found 0', 'pgo-consume-helper'),
             case(lambda repo: replace_text(profiling_smoke_helper(repo), './profdata-dist/llvm-profdata.exe show "$profdata" >/dev/null', 'test -s "$profdata"'), 'profiling smoke helper missing detail: ./profdata-dist/llvm-profdata.exe show "$profdata" >/dev/null', 'profiling-smoke-helper'),
+            case(lambda repo: replace_text(profiling_smoke_helper(repo), 'if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 0 ]; then', 'if true; then'), 'profiling smoke helper missing detail: if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 0 ]; then', 'profiling-smoke-helper'),
             case(lambda repo: replace_text(repo / '.github' / 'scripts' / 'build_x265_profiling.sh', 'check_cxx20_commands_profiling build/12b', 'echo skip-12b-guard'), 'build profiling helper missing detail: check_cxx20_commands_profiling build/12b', 'required-snippets'),
             case(lambda repo: replace_text(archive_verify_helper(repo), 'verify_x265_release()', 'verify_x265_release_disabled()'), 'archive verification helper missing function: verify_x265_release()', 'verify-ci-archive-helper'),
             case(
@@ -4072,12 +4073,13 @@ def main():
             case(
                 lambda repo: replace_text(
                     archive_verify_helper(repo),
-                    '  for profile_class in 8b-lib 12b-lib all; do\n    local exe="$extract_dir/x265-profiling-win64-${target_cpu}-${profile_class}.exe"\n    test -s "$exe"\n    run_with_isolated_path "$exe" --version >/dev/null\n  done',
-                    '  for profile_class in 8b-lib 12b-lib all; do\n    local exe="$extract_dir/x265-profiling-win64-${target_cpu}-${profile_class}.exe"\n    test -s "$exe"\n    "$exe" --version >/dev/null\n  done',
+                    '    else\n      run_with_isolated_path "$exe" --version >/dev/null\n    fi',
+                    '    else\n      "$exe" --version >/dev/null\n    fi',
                 ),
                 'archive verification helper missing profiling isolation: run_with_isolated_path "$exe" --version >/dev/null',
                 'verify-ci-archive-helper',
             ),
+            case(lambda repo: replace_text(archive_verify_helper(repo), '      verify_system_dll_imports "$exe"', '      :'), 'archive verification helper must check DLL imports for unsupported profiling CPUs', 'verify-ci-archive-helper'),
             case(lambda repo: replace_text(archive_verify_helper(repo), '  test -s "$extract_dir/llvm-profdata.exe"\n', '', count=1), 'archive verification helper missing function: test -s "$extract_dir/llvm-profdata.exe"', 'verify-ci-archive-helper'),
             case(lambda repo: replace_text(archive_verify_helper(repo), 'dll_count=$(find "$extract_dir" -maxdepth 1 -type f -iname \'*.dll\' | wc -l)', 'dll_count=0', count=1), 'archive verification helper missing function: dll_count=$(find "$extract_dir" -maxdepth 1 -type f -iname \'*.dll\' | wc -l)', 'verify-ci-archive-helper'),
             case(lambda repo: replace_text(archive_verify_helper(repo), 'run_with_isolated_path "$extract_dir/llvm-profdata.exe" --version >/dev/null', '"$extract_dir/llvm-profdata.exe" --version >/dev/null'), 'archive verification helper missing function: run_with_isolated_path "$extract_dir/llvm-profdata.exe" --version >/dev/null', 'verify-ci-archive-helper'),

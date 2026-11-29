@@ -201,7 +201,9 @@ def validate_profiling_smoke_helper(repo_root, bash):
         required_text=(
             'profile_class="${1:-}"',
             'case "$profile_class" in',
+            'case "$target_cpu:${PROFILING_CPU_UNSUPPORTED:-0}" in',
             'runtime_smoke_enabled=1',
+            'if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 0 ]; then',
             'summary_title=',
             'profile_smoke_output=',
             'dist_exe=',
@@ -261,6 +263,12 @@ def validate_verify_ci_archive_helper(repo_root, bash):
         'run_with_isolated_path "$exe" --version >/dev/null',
         path,
         'archive verification helper missing profiling isolation: run_with_isolated_path "$exe" --version >/dev/null',
+    )
+    require_active_line_contains(
+        profiling_lines,
+        'verify_system_dll_imports "$exe"',
+        path,
+        'archive verification helper must check DLL imports for unsupported profiling CPUs',
     )
     print('CI archive verification helper validated')
 

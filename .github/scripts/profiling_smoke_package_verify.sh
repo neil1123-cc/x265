@@ -66,8 +66,8 @@ run_profile_smoke() {
   test -s "$output"
 }
 
-case "$target_cpu" in
-  x86-64|alderlake|znver4)
+case "$target_cpu:${PROFILING_CPU_UNSUPPORTED:-0}" in
+  x86-64:0|alderlake:0|znver4:0)
     runtime_smoke_enabled=1
     ;;
   *)
@@ -91,19 +91,29 @@ fi
 
 ./profdata-dist/llvm-profdata.exe --version
 rm -f "$profraw" "$profdata"
-export LLVM_PROFILE_FILE="$PWD/$profraw"
-run_profile_smoke "$output_depth" "$roundtrip_pix_fmt" "$profile_smoke_input" "$profile_smoke_output"
-test -s "$LLVM_PROFILE_FILE"
-./profdata-dist/llvm-profdata.exe merge -o "$profdata" "$LLVM_PROFILE_FILE"
-test -s "$profdata"
-./profdata-dist/llvm-profdata.exe show "$profdata" >/dev/null
+if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 0 ]; then
+  export LLVM_PROFILE_FILE="$PWD/$profraw"
+  run_profile_smoke "$output_depth" "$roundtrip_pix_fmt" "$profile_smoke_input" "$profile_smoke_output"
+  test -s "$LLVM_PROFILE_FILE"
+  ./profdata-dist/llvm-profdata.exe merge -o "$profdata" "$LLVM_PROFILE_FILE"
+  test -s "$profdata"
+  ./profdata-dist/llvm-profdata.exe show "$profdata" >/dev/null
 
-if [ "$profile_class" = all ]; then
-  run_profile_smoke 8 yuv420p "$linked_8b_smoke_input" "$linked_8b_smoke_output"
-  linked_8b_smoke_status=ok
+  if [ "$profile_class" = all ]; then
+    run_profile_smoke 8 yuv420p "$linked_8b_smoke_input" "$linked_8b_smoke_output"
+    linked_8b_smoke_status=ok
 
-  run_profile_smoke 12 yuv420p12le "$linked_12b_smoke_input" "$linked_12b_smoke_output"
-  linked_12b_smoke_status=ok
+    run_profile_smoke 12 yuv420p12le "$linked_12b_smoke_input" "$linked_12b_smoke_output"
+    linked_12b_smoke_status=ok
+  fi
+else
+  echo "Skipping profile generation smoke for $target_cpu; the runner lacks required CPU features"
+  profraw=skipped
+  profdata=skipped
+  if [ "$profile_class" = all ]; then
+    linked_8b_smoke_status=skipped
+    linked_12b_smoke_status=skipped
+  fi
 fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

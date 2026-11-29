@@ -64,6 +64,23 @@ verify_x265_release() {
   test -z "$(find "$extract_dir" -mindepth 1 -maxdepth 1 ! -name '*.exe' -print -quit)"
 }
 
+verify_system_dll_imports() {
+  local exe="$1"
+  local imports dll_name
+  imports=$(objdump -p "$exe" | awk -F': ' '/DLL Name:/ { sub(/\r$/, "", $2); print $2 }')
+  test -n "$imports"
+
+  while IFS= read -r dll_name; do
+    case "${dll_name,,}" in
+      api-ms-win-crt-*.dll) continue ;;
+    esac
+    if [ ! -f "/c/Windows/System32/$dll_name" ]; then
+      printf 'Unresolved DLL import in %s: %s\n' "$exe" "$dll_name" >&2
+      return 1
+    fi
+  done <<< "$imports"
+}
+
 verify_x265_profiling() {
   local archive="$1"
   local extract_dir="$2"
@@ -81,7 +98,11 @@ verify_x265_profiling() {
   for profile_class in 8b-lib 12b-lib all; do
     local exe="$extract_dir/x265-profiling-win64-${target_cpu}-${profile_class}.exe"
     test -s "$exe"
-    run_with_isolated_path "$exe" --version >/dev/null
+    if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 1 ]; then
+      verify_system_dll_imports "$exe"
+    else
+      run_with_isolated_path "$exe" --version >/dev/null
+    fi
   done
 
   test -z "$(find "$extract_dir" -mindepth 1 -maxdepth 1 ! -name '*.exe' -print -quit)"

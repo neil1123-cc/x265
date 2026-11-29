@@ -99,6 +99,31 @@ jobs:
             --cc=cc --cxx=c++ --cpu=x86-64
         use-mimalloc: 'true'
 
+    - name: Check Profiling Runner CPU
+      env:
+        TARGET_CPU: ${{ matrix.target_cpu }}
+      run: |
+        set -euo pipefail
+        case "$TARGET_CPU" in
+          znver4|znver5) ;;
+          *) exit 0 ;;
+        esac
+
+        clang_features() {
+          printf 'void probe(void) {}\n' | clang -march="$1" -S -emit-llvm -x c -o - - |
+            sed -n 's/.*"target-features"="\([^"]*\)".*/\1/p' |
+            tr ',' '\n' | sed -n 's/^+//p' | LC_ALL=C sort
+        }
+
+        runner_features=$(clang_features native)
+        target_features=$(clang_features "$TARGET_CPU")
+        test -n "$runner_features" && test -n "$target_features" || exit 1
+        missing_features=$(LC_ALL=C comm -23 <(printf '%s\n' "$target_features") <(printf '%s\n' "$runner_features"))
+        if [ -n "$missing_features" ]; then
+          printf 'Runner lacks CPU features enabled for %s:\n%s\n' "$TARGET_CPU" "$missing_features"
+          echo 'PROFILING_CPU_UNSUPPORTED=1' >> "$GITHUB_ENV"
+        fi
+
     - name: Prepare Artifact Directories
       run: |
         rm -rf dist profdata-dist
