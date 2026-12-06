@@ -915,6 +915,10 @@ void FrameEncoder::compressFrame(int layer)
         }
     }
 
+    // Repeated headers may already have added prefix SEI for this access unit.
+    if (m_param->bSingleSeiNal && !(m_frame[layer]->m_lowres.bKeyframe && m_param->bRepeatHeaders))
+        m_bs.resetBits();
+
     m_rce.encodeOrder = m_frame[layer]->m_encodeOrder;
     int prevBPSEI = m_rce.encodeOrder ? m_top->m_lastBPSEI : 0;
 
@@ -1066,11 +1070,7 @@ void FrameEncoder::compressFrame(int layer)
             x265_log(m_param, X265_LOG_ERROR, "Unrecognized SEI type\n");
     }
 
-    bool isSei = ((m_frame[layer]->m_lowres.bKeyframe && m_param->bRepeatHeaders) || m_param->bEmitHRDSEI ||
-                 (m_param->interlaceMode != 0) || (m_frame[layer]->m_lowres.sliceType == X265_TYPE_IDR && m_param->bEmitIDRRecoverySEI) ||
-                   m_frame[layer]->m_userSEI.numPayloads);
-
-    if (isSei && m_param->bSingleSeiNal)
+    if (m_param->bSingleSeiNal && m_bs.getNumberOfWrittenBits())
     {
         m_bs.writeByteAlignment();
         m_nalList.serialize(NAL_UNIT_PREFIX_SEI, m_bs);

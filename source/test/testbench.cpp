@@ -44,6 +44,8 @@
 using namespace X265_NS;
 
 bool testEncoderParams();
+bool testEncoderHeaders();
+bool testEncoderSei();
 
 const char* lumaPartStr[NUM_PU_SIZES] =
 {
@@ -140,7 +142,7 @@ void do_help()
     std::printf("usage: TestBench [--cpuid CPU] [--testbench BENCH] [--nobench] [--help]\n\n");
     std::printf("       CPU is comma separated SIMD architecture list, for example: SSE4,AVX\n");
     std::printf("       Use `--cpuid list` to print a list of detected SIMD architectures\n\n");
-    std::printf("       BENCH is one of (pixel,transforms,interp,intrapred,mcstf,param)\n\n");
+    std::printf("       BENCH is one of (pixel,transforms,interp,intrapred,mcstf,param,headers,sei)\n\n");
     std::printf("       `--nobench` disables running benchmarks, only run correctness tests\n\n");
     std::printf("By default, the test bench will test all benches on detected CPU architectures\n");
     std::printf("Options and testbench name may be truncated.\n");
@@ -237,6 +239,17 @@ int main(int argc, char *argv[])
     {
         std::memcpy(&primitives, &cprim, sizeof(EncoderPrimitives));
         if (!testEncoderParams())
+            return 1;
+    }
+
+    if (!testname || !std::strncmp(testname, "headers", std::strlen(testname)))
+    {
+        if (!testEncoderHeaders())
+            return 1;
+    }
+    if (!testname || !std::strncmp(testname, "sei", std::strlen(testname)))
+    {
+        if (!testEncoderSei())
             return 1;
     }
 
