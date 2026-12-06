@@ -76,6 +76,104 @@ bool MCSTFHarness::check_motionErrorLumaFrac(const MCSTFPrimitives& ref, const M
     return true;
 }
 
+// cppcheck-suppress functionStatic
+bool MCSTFHarness::check_motionErrorLumaInt(const MCSTFPrimitives& ref, const MCSTFPrimitives& opt)
+{
+    std::fill_n(m_dstBufRef, TEST_BUF_SIZE, 0);
+    std::fill_n(m_dstBufOpt, TEST_BUF_SIZE, PIXEL_MAX);
+
+    for (int bs : { 8, 16 })
+    {
+        for (int i = 0; i <= ITERS; i++)
+        {
+            const bool maxContrast = i == ITERS;
+            const pixel* src = maxContrast ? m_dstBufRef : m_origBuf;
+            const pixel* reference = maxContrast ? m_dstBufOpt : m_refBuf;
+            const int dx = (i % ITERS) - ITERS / 2;
+            const int dy = i % (2 * MV_PIXEL_RANGE + 1) - MV_PIXEL_RANGE;
+            const int refStride = TEST_STRIDE - (i & 1);
+            const pixel* fenc = src + CENTER * TEST_STRIDE + CENTER;
+            const pixel* refBlk = reference + (CENTER + dy) * refStride + CENTER + dx;
+            // Zero-phase interpolation is the same comparison, without the new integer kernel.
+            const int expected = maxContrast ? static_cast<int>(static_cast<uint32_t>(bs * bs) * PIXEL_MAX * PIXEL_MAX)
+                : ref.motionErrorLumaFrac(src, TEST_STRIDE, reference, refStride,
+                                         CENTER, CENTER, dx * 16, dy * 16, bs, INT_MAX, X265_DEPTH);
+
+            for (const auto kernel : { ref.motionErrorLumaInt, opt.motionErrorLumaInt })
+            {
+                if (!kernel)
+                    continue;
+                const int error = kernel(fenc, TEST_STRIDE, refBlk, refStride, bs);
+                if (error != expected)
+                {
+                    printf("motionErrorLumaInt[bs=%d]: failed (dx=%d dy=%d maxContrast=%d expected=%d got=%d)\n",
+                        bs, dx, dy, maxContrast, expected, error);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// cppcheck-suppress functionStatic
+bool MCSTFHarness::check_motionSearchLumaFrac(const MCSTFPrimitives& ref, const MCSTFPrimitives& opt)
+{
+    const int range = MCSTF_FRAC_MAX_RANGE;
+    const MV centers[] = { MV(-16, 15), MV(-1, 0), MV(16, -16), MV(31, -33) };
+    memset(m_dstBufRef, 0, sizeof(m_dstBufRef));
+
+    for (int bs : { 8, 16 })
+    {
+        for (int i = 0; i < ITERS + 2; i++)
+        {
+            const bool flat = i >= ITERS;
+            const pixel* src = flat ? m_dstBufRef : m_origBuf;
+            const pixel* reference = flat ? m_dstBufRef : m_refBuf;
+            const int refStride = TEST_STRIDE - (i & 1);
+            const int window = (MV_PIXEL_RANGE - 1) * 16;
+            const MV center = i < 4 || flat ? centers[i % 4]
+                : MV(rand() % (2 * window + 1) - window, rand() % (2 * window + 1) - window);
+            // On flat input all candidates tie. Check retaining the current MV and picking the first candidate.
+            const int leastError = i == ITERS ? 0 : (i & 1) ? INT_MAX : 100;
+            const MV initialMv = center;
+            MV expectedMv = initialMv;
+            int expected = leastError;
+            for (int dy = center.y - range; dy <= center.y + range; dy++)
+            {
+                for (int dx = center.x - range; dx <= center.x + range; dx++)
+                {
+                    const int error = ref.motionErrorLumaFrac(src, TEST_STRIDE, reference, refStride,
+                        CENTER, CENTER, dx, dy, bs, expected, X265_DEPTH);
+                    if (error < expected)
+                    {
+                        expectedMv.set(dx, dy);
+                        expected = error;
+                    }
+                }
+            }
+
+            for (const auto kernel : { ref.motionSearchLumaFrac, opt.motionSearchLumaFrac })
+            {
+                if (!kernel)
+                    continue;
+                MV best = initialMv;
+                const int error = kernel(src, TEST_STRIDE, reference, refStride,
+                    CENTER, CENTER, center.x, center.y, range, bs, leastError, X265_DEPTH, &best);
+                if (error != expected || best != expectedMv)
+                {
+                    printf("motionSearchLumaFrac[bs=%d]: failed (cx=%d cy=%d leastError=%d "
+                        "expected %d (%d,%d) got %d (%d,%d))\n",
+                        bs, center.x, center.y, leastError, expected, expectedMv.x, expectedMv.y,
+                        error, best.x, best.y);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool MCSTFHarness::check_applyMotion(const MCSTFPrimitives& ref, const MCSTFPrimitives& opt)
 {
     struct Cfg { int blockSizeX, blockSizeY, csx, csy; };
@@ -206,7 +304,15 @@ bool MCSTFHarness::check_bilateralFilter(const MCSTFPrimitives& ref, const MCSTF
 
 bool MCSTFHarness::testCorrectness(const MCSTFPrimitives& ref, const MCSTFPrimitives& opt)
 {
+    if (!ref.motionErrorLumaInt || !ref.motionSearchLumaFrac ||
+        (opt.motionErrorLumaFrac && (!opt.motionErrorLumaInt || !opt.motionSearchLumaFrac)))
+    {
+        printf("MCSTF motion estimation kernels are missing\n");
+        return false;
+    }
     if (opt.motionErrorLumaFrac && !check_motionErrorLumaFrac(ref, opt))
+        return false;
+    if (!check_motionErrorLumaInt(ref, opt) || !check_motionSearchLumaFrac(ref, opt))
         return false;
     if (opt.applyMotion && !check_applyMotion(ref, opt))
         return false;

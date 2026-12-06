@@ -301,10 +301,7 @@ int main(int argc, char *argv[])
         }
     }
 
-#if X265_ARCH_X86
-    /* MCSTFPrimitives is a standalone table with a single SIMD tier (AVX2), so
-     * it is tested once against the effective (possibly --cpuid restricted)
-     * cpuid rather than through the per-arch EncoderPrimitives loop above. */
+    /* MCSTFPrimitives is tested once with scalar kernels and any available AVX2 kernels. */
     if (!testname || !strncmp(testname, HMCSTF.getName(), strlen(testname)))
     {
         MCSTFPrimitives mcstfCRef;
@@ -313,8 +310,10 @@ int main(int argc, char *argv[])
 
         MCSTFPrimitives mcstfOpt;
         memset(&mcstfOpt, 0, sizeof(mcstfOpt));
+#if X265_ARCH_X86
         if (cpuid & X265_CPU_AVX2)
             setupIntrinsicMCSTF_avx2(mcstfOpt);
+#endif
 
         if (!HMCSTF.testCorrectness(mcstfCRef, mcstfOpt))
         {
@@ -323,7 +322,6 @@ int main(int argc, char *argv[])
             return -1;
         }
     }
-#endif
 
     /******************* Cycle count for all primitives **********************/
     if (run_benchmarks)

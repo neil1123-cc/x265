@@ -61,6 +61,7 @@ const double s_refStrengths[3][4] =
   {0.30, 0.30, 0.30, 0.30}   // otherwise
 };
 #define MCSTF_MAX_REFS 16
+#define MCSTF_FRAC_MAX_RANGE 3
 
 namespace X265_NS {
 
@@ -74,6 +75,13 @@ namespace X265_NS {
     {
         int (*motionErrorLumaFrac)(const pixel* origOrigin, intptr_t origStride, const pixel* buffOrigin, intptr_t buffStride, int x, int y,
             int dx, int dy, int bs, int besterror, int bitDepth);
+
+        /* Picture blocks may be unaligned, unlike the cached blocks required by sse_pp. */
+        int (*motionErrorLumaInt)(const pixel* fenc, intptr_t fencStride, const pixel* ref, intptr_t refStride, int bs);
+
+        /* Search in raster order and update bestMv only on strict improvement, reusing horizontal interpolation. */
+        int (*motionSearchLumaFrac)(const pixel* origOrigin, intptr_t origStride, const pixel* buffOrigin, intptr_t buffStride, int x, int y,
+            int cx, int cy, int range, int bs, int leastError, int bitDepth, MV* bestMv);
 
         void (*applyMotion)(const pixel* pSrcImage, int srcStride, pixel* pDstImage, int dstStride, int width, int height, int blockSizeX,
             int blockSizeY, uint32_t mvsStride, const MV* mvs, int csx, int csy, int blockRow, int rowSize, int vShift);
@@ -135,7 +143,10 @@ namespace X265_NS {
             const MV* previous = 0, uint32_t prevmvStride = 0, int factor = 1);
 
         void motionEstimationLumaDoubleRes(MV* mvs, uint32_t mvStride, PicYuv* orig, PicYuv* buffer,
-            const MV* previous, uint32_t prevMvStride, int factor, int* minError, int row, const int rowSize);
+            const MV* previous, uint32_t prevMvStride, int factor, int* minError, int row, const int rowSize,
+            const double* blockVariance, uint32_t varStride);
+
+        void computeBlockVariance(PicYuv* orig, double* blockVariance, uint32_t varStride, int row, const int rowSize);
 
         int motionErrorLumaSSD(pixel* src,
             int stride,
@@ -211,6 +222,9 @@ namespace X265_NS {
 
         MotionEstimatorTLD* m_metld;
         double m_overallStrength;
+
+        double* m_blockVariance;
+        uint32_t m_blockVarStride;
 
         int createRefPicInfo(TemporalFilterRefPicInfo* refFrame, x265_param* param);
 
