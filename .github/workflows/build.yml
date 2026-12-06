@@ -513,10 +513,14 @@ jobs:
         cp build/all-8b-lib/libx265.a build/all/libx265_8b.a
         cp build/all-12b-lib/libx265.a build/all/libx265_12b.a
 
+        enable_tests=OFF
+        if [ "$CPU" = x86-64 ]; then
+          enable_tests=ON
+        fi
         configure_x265 build/all \
           -DEXTRA_LIB="x265_8b.a;x265_12b.a" -DEXTRA_LINK_FLAGS=-L. \
           -DLINKED_8BIT=ON -DLINKED_12BIT=ON -DENABLE_HDR10_PLUS=ON \
-          -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF \
+          -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF -DENABLE_TESTS="$enable_tests" \
           -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
           -DOBUPARSE_LIBRARY=/usr/local/lib/libobuparse.a \
           -DCMAKE_EXE_LINKER_FLAGS=""
@@ -940,6 +944,10 @@ jobs:
         timeout 30s build/all/x265.exe --preset ultrafast --sar 65535:1 smoke_narrow_8.y4m -o smoke_mp4_overflow.mp4 2>smoke_mp4_overflow.log || status=$?
         test "$status" -eq 3
         grep -F 'display width exceeds MP4 fixed-point range after SAR scaling' smoke_mp4_overflow.log
+
+    - name: MP4 Regression Test (All CLI)
+      if: matrix.target_cpu == 'x86-64'
+      run: build/all/test/Mp4Test.exe
 
     - name: Package
       run: |

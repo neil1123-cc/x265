@@ -18,7 +18,6 @@
 
 #include <array>
 #include <string>
-#include <vector>
 
 namespace X265_NS {
 
@@ -29,7 +28,6 @@ protected:
     bool m_paramConfigured;
     int m_timebaseNum;
     int m_timebaseDenom;
-    uint8_t m_maxTemporalId;
 
     lsmash_root_t* m_root;
     lsmash_video_summary_t* m_summary;
@@ -46,22 +44,16 @@ protected:
     int64_t m_startOffset;
     uint64_t m_firstCts;
     uint64_t m_prevDts;
-    uint64_t m_lastIntraCts;
     int64_t m_lastPts;
     int64_t m_secondLastPts;
 
     uint32_t m_seiSize;
     uint8_t* m_seiBuffer;
-    std::vector<uint8_t> m_vpsData;
-    std::vector<uint8_t> m_spsData;
-    std::vector<uint8_t> m_ppsData;
 
     int m_numFrames;
 
-    uint64_t m_oldTimescale;
     uint32_t m_fpsNum;
     uint32_t m_fpsDenom;
-    uint32_t m_fpsScale;
     int m_dtsDelayFrames;
     std::string m_filename;
 
@@ -71,12 +63,8 @@ protected:
     bool scaleTimestampWithOffset(int64_t ts, const char* prepareError, const char* scaleError,
                                   const char* invalidError, uint64_t& scaledTs) const;
     bool scaleSampleTimestamps(int64_t pts, int64_t dts, uint64_t& sampleDts, uint64_t& sampleCts);
-    bool fail();
-    int failWrite();
     void clearBufferedSeiState();
     void resetRuntimeState();
-    void fixTimeScale(uint64_t& mediaTimescale, uint32_t fpsDenom);
-    int64_t getTimeScaled(int64_t ts) const;
     void cleanupHandle();
     void cleanupOutputFile();
     void sign();
@@ -86,8 +74,7 @@ public:
     ~MP4Muxer() override;
 
     bool init(const char* fname, const InputFileInfo& info) override;
-    bool configureParameterSets(const x265_nal* nal, uint32_t nalcount) override;
-    int beginStream(const x265_nal* nal, uint32_t nalcount) override;
+    int configureParameterSets(const x265_nal* nal, uint32_t nalcount) override;
     int writeSample(const ContainerSample& sample) override;
     void finalize(int64_t largestPts, int64_t secondLargestPts) override;
     void abort() override;

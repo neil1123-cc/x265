@@ -26,14 +26,6 @@ using namespace X265_NS;
 #define NALU_LENGTH_SIZE 4
 #define MP4_LOG_ERROR(...) general_log(NULL, "mp4", X265_LOG_ERROR, __VA_ARGS__)
 
-#define MP4_FAIL_IF(cond, ...) \
-if (cond) \
-{ \
-    MP4_LOG_ERROR(__VA_ARGS__); \
-    m_fail = true; \
-    return false; \
-}
-
 #define MP4_FAIL_IF_RET(cond, ret, ...) \
 if (cond) \
 { \
@@ -41,6 +33,8 @@ if (cond) \
     m_fail = true; \
     return ret; \
 }
+
+#define MP4_FAIL_IF(cond, ...) MP4_FAIL_IF_RET(cond, false, __VA_ARGS__)
 
 static bool checkedAddInt64(int64_t a, int64_t b, int64_t& out)
 {
@@ -159,85 +153,61 @@ static bool findHeaderParameterSetOffset(const x265_nal* nal, uint32_t nalcount,
         && nal[offset + 2].type == NAL_UNIT_PPS;
 }
 
-static bool validateParameterSetTriplet(const x265_nal* paramSetNal, const uint32_t expectedTypes[3],
-                                        const char* missingPayloadMessage, const char* invalidSizeMessage,
-                                        const char* invalidTypeMessage)
+static bool validateParameterSetTriplet(const x265_nal* paramSetNal)
 {
+    static const uint32_t expectedTypes[3] = { NAL_UNIT_VPS, NAL_UNIT_SPS, NAL_UNIT_PPS };
     for (uint32_t i = 0; i < 3; i++)
     {
         if (!paramSetNal[i].payload)
         {
-            MP4_LOG_ERROR("%s", missingPayloadMessage);
+            MP4_LOG_ERROR("missing VPS/SPS/PPS payload pointer in headers.\n");
             return false;
         }
         if (paramSetNal[i].sizeBytes <= NALU_LENGTH_SIZE)
         {
-            MP4_LOG_ERROR("%s", invalidSizeMessage);
+            MP4_LOG_ERROR("invalid VPS/SPS/PPS size in headers.\n");
             return false;
         }
         if (getNalPayloadType(paramSetNal[i]) != expectedTypes[i])
         {
-            MP4_LOG_ERROR("%s", invalidTypeMessage);
+            MP4_LOG_ERROR("VPS/SPS/PPS payload type does not match MP4 header metadata.\n");
             return false;
         }
     }
     return true;
 }
 
-static void freeTemporarySeiState(uint8_t* seiBuffer)
-{
-    delete[] seiBuffer;
-}
-
-static bool validateHeaderSeiNal(const x265_nal& nal, const char* nonSeiMessage,
-                                 const char* missingPayloadMessage, const char* invalidSizeMessage,
-                                 const char* invalidTypeMessage)
+static bool validateHeaderSeiNal(const x265_nal& nal)
 {
     if (!isSeiNalType(nal.type))
     {
-        MP4_LOG_ERROR("%s", nonSeiMessage);
+        MP4_LOG_ERROR("unexpected non-SEI NAL in MP4 header extras.\n");
         return false;
     }
     if (!nal.payload)
     {
-        MP4_LOG_ERROR("%s", missingPayloadMessage);
+        MP4_LOG_ERROR("missing SEI payload pointer in headers.\n");
         return false;
     }
     if (nal.sizeBytes <= NALU_LENGTH_SIZE)
     {
-        MP4_LOG_ERROR("%s", invalidSizeMessage);
+        MP4_LOG_ERROR("invalid empty SEI in headers.\n");
         return false;
     }
     if (getNalPayloadType(nal) != nal.type)
     {
-        MP4_LOG_ERROR("%s", invalidTypeMessage);
+        MP4_LOG_ERROR("SEI payload type does not match MP4 header metadata.\n");
         return false;
     }
     return true;
 }
 
-struct SamplePreparation
-{
-    bool keyframe;
-    lsmash_random_access_flag raFlags;
-    uint8_t leading;
-    uint8_t independent;
-    uint8_t disposable;
-    uint8_t redundant;
-    int64_t pts;
-    int64_t dts;
-    int sampleSize;
-    uint64_t sampleDts;
-    uint64_t sampleCts;
-};
-
 MP4Muxer::MP4Muxer()
 {
     m_fail = false;
-    m_root = NULL;
-    m_summary = NULL;
-    m_seiBuffer = NULL;
-    m_brands.fill(static_cast<lsmash_brand_type>(0));
+    m_root = nullptr;
+    m_summary = nullptr;
+    m_seiBuffer = nullptr;
     resetRuntimeState();
 }
 
@@ -276,14 +246,13 @@ bool MP4Muxer::finalizeTimeline(int64_t largestPts, int64_t lastDelta)
     }
 
     int64_t flushDelta = lastDelta ? lastDelta : 1;
-    int64_t flushInput = 0;
-    if (!checkedMulInt64(flushDelta, (int64_t)m_timeInc, flushInput))
+    int64_t scaledLastDelta = 0;
+    if (!checkedMulInt64(flushDelta, (int64_t)m_timeInc, scaledLastDelta))
     {
         MP4_LOG_ERROR("timestamp overflow while preparing last sample delta during finalize.\n");
         return false;
     }
 
-    int64_t scaledLastDelta = getTimeScaled(flushInput);
     if (scaledLastDelta <= 0)
     {
         MP4_LOG_ERROR("invalid sample delta during finalize.\n");
@@ -308,14 +277,13 @@ bool MP4Muxer::finalizeTimeline(int64_t largestPts, int64_t lastDelta)
         return false;
     }
 
-    int64_t movieDurationInput = 0;
-    if (!checkedMulInt64(endPts, (int64_t)m_timeInc, movieDurationInput))
+    int64_t scaledMovieDuration = 0;
+    if (!checkedMulInt64(endPts, (int64_t)m_timeInc, scaledMovieDuration))
     {
         MP4_LOG_ERROR("timestamp overflow while preparing movie duration during finalize.\n");
         return false;
     }
 
-    int64_t scaledMovieDuration = getTimeScaled(movieDurationInput);
     if (scaledMovieDuration < 0)
     {
         MP4_LOG_ERROR("invalid movie duration during finalize.\n");
@@ -367,18 +335,6 @@ bool MP4Muxer::finalizeTimeline(int64_t largestPts, int64_t lastDelta)
     return true;
 }
 
-bool MP4Muxer::fail()
-{
-    m_fail = true;
-    return false;
-}
-
-int MP4Muxer::failWrite()
-{
-    m_fail = true;
-    return -1;
-}
-
 bool MP4Muxer::scaleTimestampWithOffset(int64_t ts, const char* prepareError, const char* scaleError,
                                         const char* invalidError, uint64_t& scaledTs) const
 {
@@ -389,14 +345,13 @@ bool MP4Muxer::scaleTimestampWithOffset(int64_t ts, const char* prepareError, co
         return false;
     }
 
-    int64_t scaledInput = 0;
-    if (!checkedMulInt64(tsWithOffset, (int64_t)m_timeInc, scaledInput))
+    int64_t scaledValue = 0;
+    if (!checkedMulInt64(tsWithOffset, (int64_t)m_timeInc, scaledValue))
     {
         MP4_LOG_ERROR("%s", scaleError);
         return false;
     }
 
-    int64_t scaledValue = getTimeScaled(scaledInput);
     if (scaledValue < 0)
     {
         MP4_LOG_ERROR("%s", invalidError);
@@ -452,8 +407,7 @@ void MP4Muxer::resetRuntimeState()
     m_paramConfigured = false;
     m_timebaseNum = 0;
     m_timebaseDenom = 0;
-    m_maxTemporalId = 0;
-    memset(&m_fileParam, 0, sizeof(m_fileParam));
+    m_fileParam = lsmash_file_parameters_t();
     m_fileOpen = false;
     m_brands.fill(static_cast<lsmash_brand_type>(0));
     m_movieTimescale = 0;
@@ -464,105 +418,13 @@ void MP4Muxer::resetRuntimeState()
     m_startOffset = 0;
     m_firstCts = 0;
     m_prevDts = 0;
-    m_lastIntraCts = 0;
     m_lastPts = 0;
     m_secondLastPts = 0;
     m_seiSize = 0;
-    m_vpsData.clear();
-    m_spsData.clear();
-    m_ppsData.clear();
     m_numFrames = 0;
-    m_oldTimescale = 0;
     m_fpsNum = 0;
     m_fpsDenom = 0;
-    m_fpsScale = 0;
     m_dtsDelayFrames = 0;
-}
-
-void MP4Muxer::fixTimeScale(uint64_t& mediaTimescale, uint32_t fpsDenom)
-{
-    m_oldTimescale = 0;
-    m_fpsScale = 1;
-
-    if (fpsDenom && fpsDenom % 1001 == 0)
-        m_fpsScale = fpsDenom / 1001;
-
-    if (mediaTimescale <= UINT32_MAX)
-        return;
-
-    m_oldTimescale = mediaTimescale;
-    while (mediaTimescale > UINT32_MAX)
-        mediaTimescale = (mediaTimescale + 1) / 2;
-}
-
-#define MAX_OFFSET 50
-
-int64_t MP4Muxer::getTimeScaled(int64_t ts) const
-{
-    if (!m_oldTimescale)
-        return ts;
-
-    int64_t scaledTs = 0;
-    if (!checkedMulInt64(ts, (int64_t)m_videoTimescale, scaledTs))
-    {
-        MP4_LOG_ERROR("timestamp overflow while rescaling timebase.\n");
-        return INT64_MIN;
-    }
-    const int64_t oldTimescale = (int64_t)m_oldTimescale;
-    ts = scaledTs / oldTimescale;
-    if ((scaledTs % oldTimescale) < 0)
-        ts--;
-
-    if (!m_fpsDenom)
-    {
-        MP4_LOG_ERROR("invalid fps denominator while scaling timestamp.\n");
-        return INT64_MIN;
-    }
-    int64_t offsetBase = 0;
-    if (!checkedMulInt64((int64_t)MAX_OFFSET, (int64_t)m_fpsScale, offsetBase))
-    {
-        MP4_LOG_ERROR("timestamp overflow while deriving offset base.\n");
-        return INT64_MIN;
-    }
-
-    int64_t bias = offsetBase % m_fpsDenom;
-    if (bias < 0)
-        bias += m_fpsDenom;
-
-    int64_t tsWithBias = 0;
-    if (!checkedAddInt64(ts, bias, tsWithBias))
-    {
-        MP4_LOG_ERROR("timestamp overflow while deriving offset.\n");
-        return INT64_MIN;
-    }
-    int64_t offset = tsWithBias % m_fpsDenom;
-    if (offset < 0)
-        offset += m_fpsDenom;
-
-    int64_t biasWindow = 0;
-    if (!checkedMulInt64(bias, 2, biasWindow))
-    {
-        MP4_LOG_ERROR("timestamp overflow while deriving offset window.\n");
-        return INT64_MIN;
-    }
-    if (offset <= biasWindow)
-    {
-        int64_t adjust = 0;
-        if (!checkedSubInt64(offset, bias, adjust))
-        {
-            MP4_LOG_ERROR("timestamp overflow while deriving offset adjustment.\n");
-            return INT64_MIN;
-        }
-        int64_t adjustedTs = 0;
-        if (!checkedSubInt64(ts, adjust, adjustedTs))
-        {
-            MP4_LOG_ERROR("timestamp overflow while applying offset adjustment.\n");
-            return INT64_MIN;
-        }
-        ts = adjustedTs;
-    }
-
-    return ts;
 }
 
 void MP4Muxer::cleanupHandle()
@@ -714,8 +576,6 @@ bool MP4Muxer::configureTrack(const x265_param* param, int frameWidth, int frame
                 "sample aspect ratio must provide both width and height for MP4 output.\n");
 
     uint64_t mediaTimescale = (uint64_t)m_timebaseDenom;
-    uint64_t timeInc = (uint64_t)m_timebaseNum;
-    fixTimeScale(mediaTimescale, fpsDenom);
     MP4_FAIL_IF(mediaTimescale > UINT32_MAX,
                 "MP4 media timescale %" PRIu64 " exceeds maximum\n", mediaTimescale);
 
@@ -808,18 +668,14 @@ bool MP4Muxer::configureTrack(const x265_param* param, int frameWidth, int frame
     MP4_FAIL_IF(!videoTimescale, "media timescale for video is broken.\n");
 
     m_paramConfigured = true;
-    m_maxTemporalId = (param->bEnableTemporalSubLayers > 0)
-                   ? (uint8_t)(param->bEnableTemporalSubLayers - 1)
-                   : 0;
     m_numFrames = 0;
     m_track = track;
     m_movieTimescale = movieTimescale;
     m_videoTimescale = videoTimescale;
-    m_timeInc = timeInc;
+    m_timeInc = (uint64_t)m_timebaseNum;
     m_startOffset = 0;
     m_firstCts = 0;
     m_prevDts = 0;
-    m_lastIntraCts = 0;
     m_lastPts = 0;
     m_secondLastPts = 0;
     m_fpsNum = fpsNum;
@@ -838,99 +694,61 @@ bool MP4Muxer::configureTrack(const x265_param* param, int frameWidth, int frame
     return true;
 }
 
-bool MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)
+int MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)
 {
-    if (!((m_root && m_summary) && (m_track != 0)))
-    {
-        MP4_LOG_ERROR("MP4 muxer is not initialized before configuring headers.\n");
-        m_fail = true;
-        return false;
-    }
+    MP4_FAIL_IF_RET(!m_root || !m_summary || !m_track, -1,
+                    "MP4 muxer is not initialized before configuring headers.\n");
     if (!validateParameterState("MP4 muxer reached header configuration with partial parameter state.\n",
                                 "MP4 muxer parameters are incomplete before configuring headers.\n"))
     {
         m_fail = true;
-        return false;
+        return -1;
     }
-    if ((m_sampleEntry != 0))
-    {
-        MP4_LOG_ERROR("MP4 sample entry is already configured.\n");
-        m_fail = true;
-        return false;
-    }
-    if (!isFirstSample())
-    {
-        MP4_LOG_ERROR("cannot configure MP4 headers after samples were written.\n");
-        m_fail = true;
-        return false;
-    }
-    if (m_seiBuffer || m_seiSize)
-    {
-        MP4_LOG_ERROR("stale SEI header state detected before configuring MP4 headers.\n");
-        m_fail = true;
-        return false;
-    }
+    MP4_FAIL_IF_RET(m_sampleEntry, -1, "MP4 sample entry is already configured.\n");
+    MP4_FAIL_IF_RET(!isFirstSample(), -1, "cannot configure MP4 headers after samples were written.\n");
+    MP4_FAIL_IF_RET(m_seiBuffer || m_seiSize, -1,
+                    "stale SEI header state detected before configuring MP4 headers.\n");
     uint32_t headerOffset = 0;
-    if (!nal)
-    {
-        MP4_LOG_ERROR("null NAL array for MP4 headers.\n");
-        m_fail = true;
-        return false;
-    }
-    if (!findHeaderParameterSetOffset(nal, nalcount, headerOffset))
-    {
-        MP4_LOG_ERROR("MP4 headers must contain optional AUD followed by VPS/SPS/PPS NAL units.\n");
-        m_fail = true;
-        return false;
-    }
+    MP4_FAIL_IF_RET(!nal, -1, "null NAL array for MP4 headers.\n");
+    MP4_FAIL_IF_RET(!findHeaderParameterSetOffset(nal, nalcount, headerOffset), -1,
+                    "MP4 headers must contain optional AUD followed by VPS/SPS/PPS NAL units.\n");
     const x265_nal* paramSetNal = nal + headerOffset;
 
-    static const uint32_t expectedParamSetTypes[3] = { NAL_UNIT_VPS, NAL_UNIT_SPS, NAL_UNIT_PPS };
-    if (!validateParameterSetTriplet(paramSetNal, expectedParamSetTypes,
-                                     "missing VPS/SPS/PPS payload pointer in headers.\n",
-                                     "invalid VPS/SPS/PPS size in headers.\n",
-                                     "VPS/SPS/PPS payload type does not match MP4 header metadata.\n"))
+    if (!validateParameterSetTriplet(paramSetNal))
     {
         m_fail = true;
-        return false;
+        return -1;
     }
 
     uint32_t vpsSize = paramSetNal[0].sizeBytes - NALU_LENGTH_SIZE;
     uint32_t spsSize = paramSetNal[1].sizeBytes - NALU_LENGTH_SIZE;
     uint32_t ppsSize = paramSetNal[2].sizeBytes - NALU_LENGTH_SIZE;
-    m_vpsData.assign(paramSetNal[0].payload + NALU_LENGTH_SIZE,
-                     paramSetNal[0].payload + paramSetNal[0].sizeBytes);
-    m_spsData.assign(paramSetNal[1].payload + NALU_LENGTH_SIZE,
-                     paramSetNal[1].payload + paramSetNal[1].sizeBytes);
-    m_ppsData.assign(paramSetNal[2].payload + NALU_LENGTH_SIZE,
-                     paramSetNal[2].payload + paramSetNal[2].sizeBytes);
-    uint8_t* vps = m_vpsData.data();
-    uint8_t* sps = m_spsData.data();
-    uint8_t* pps = m_ppsData.data();
+    uint64_t headerBytes = (uint64_t)vpsSize + spsSize + ppsSize;
+    MP4_FAIL_IF_RET(headerBytes > INT_MAX, -1, "parameter set payload too large for header byte count.\n");
+    std::vector<uint8_t> vps(paramSetNal[0].payload + NALU_LENGTH_SIZE,
+                             paramSetNal[0].payload + paramSetNal[0].sizeBytes);
+    std::vector<uint8_t> sps(paramSetNal[1].payload + NALU_LENGTH_SIZE,
+                             paramSetNal[1].payload + paramSetNal[1].sizeBytes);
+    std::vector<uint8_t> pps(paramSetNal[2].payload + NALU_LENGTH_SIZE,
+                             paramSetNal[2].payload + paramSetNal[2].sizeBytes);
 
     uint8_t* newSeiBuffer = NULL;
     uint32_t newSeiSize = 0;
     const auto failSeiAssembly = [&](const char* message) {
-        freeTemporarySeiState(newSeiBuffer);
+        delete[] newSeiBuffer;
         if (message)
             MP4_LOG_ERROR("%s", message);
         m_fail = true;
-        return false;
+        return -1;
     };
     const uint32_t seiOffset = headerOffset + 3;
-    newSeiBuffer = NULL;
-    newSeiSize = 0;
     if (nalcount > seiOffset)
     {
         uint64_t seiTotalSize = 0;
         for (uint32_t i = seiOffset; i < nalcount; i++)
         {
-            if (!validateHeaderSeiNal(nal[i],
-                                      "unexpected non-SEI NAL in MP4 header extras.\n",
-                                      "missing SEI payload pointer in headers.\n",
-                                      "invalid empty SEI in headers.\n",
-                                      "SEI payload type does not match MP4 header metadata.\n"))
-                return failSeiAssembly(NULL);
+            if (!validateHeaderSeiNal(nal[i]))
+                return failSeiAssembly(nullptr);
             if (UINT64_MAX - seiTotalSize < nal[i].sizeBytes)
                 return failSeiAssembly("SEI payload overflow while assembling MP4 headers.\n");
             seiTotalSize += nal[i].sizeBytes;
@@ -954,10 +772,10 @@ bool MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)
     const auto failSampleEntry = [&](const char* message, lsmash_codec_specific_t* codecSpecific) {
         if (codecSpecific)
             lsmash_destroy_codec_specific_data(codecSpecific);
-        freeTemporarySeiState(newSeiBuffer);
+        delete[] newSeiBuffer;
         MP4_LOG_ERROR("%s", message);
         m_fail = true;
-        return false;
+        return -1;
     };
     lsmash_codec_specific_t* cs = lsmash_create_codec_specific_data(LSMASH_CODEC_SPECIFIC_DATA_TYPE_ISOM_VIDEO_HEVC,
                                                                      LSMASH_CODEC_SPECIFIC_FORMAT_STRUCTURED);
@@ -967,9 +785,9 @@ bool MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)
     lsmash_hevc_specific_parameters_t* hevc = (lsmash_hevc_specific_parameters_t*)cs->data.structured;
     hevc->lengthSizeMinusOne = NALU_LENGTH_SIZE - 1;
 
-    if (lsmash_append_hevc_dcr_nalu(hevc, HEVC_DCR_NALU_TYPE_VPS, vps, vpsSize)
-        || lsmash_append_hevc_dcr_nalu(hevc, HEVC_DCR_NALU_TYPE_SPS, sps, spsSize)
-        || lsmash_append_hevc_dcr_nalu(hevc, HEVC_DCR_NALU_TYPE_PPS, pps, ppsSize))
+    if (lsmash_append_hevc_dcr_nalu(hevc, HEVC_DCR_NALU_TYPE_VPS, vps.data(), vpsSize)
+        || lsmash_append_hevc_dcr_nalu(hevc, HEVC_DCR_NALU_TYPE_SPS, sps.data(), spsSize)
+        || lsmash_append_hevc_dcr_nalu(hevc, HEVC_DCR_NALU_TYPE_PPS, pps.data(), ppsSize))
         return failSampleEntry("failed to append VPS/SPS/PPS to hvcC.\n", cs);
 
     if (lsmash_add_codec_specific_data((lsmash_summary_t*)m_summary, cs))
@@ -983,53 +801,6 @@ bool MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)
     m_sampleEntry = sampleEntry;
     m_seiBuffer = newSeiBuffer;
     m_seiSize = newSeiSize;
-
-    return true;
-}
-
-int MP4Muxer::beginStream(const x265_nal* nal, uint32_t nalcount)
-{
-    if (!((m_root && m_summary) && (m_track != 0)))
-    {
-        MP4_LOG_ERROR("MP4 muxer is not initialized before beginning stream.\n");
-        m_fail = true;
-        return -1;
-    }
-    if (!validateParameterState("MP4 muxer reached stream start with partial parameter state.\n",
-                                "MP4 muxer parameters are incomplete before beginning stream.\n"))
-    {
-        m_fail = true;
-        return -1;
-    }
-    if (!(m_sampleEntry != 0))
-    {
-        MP4_LOG_ERROR("MP4 headers must be configured before beginning stream.\n");
-        m_fail = true;
-        return -1;
-    }
-    if (!isFirstSample())
-    {
-        MP4_LOG_ERROR("cannot begin MP4 stream after samples were written.\n");
-        m_fail = true;
-        return -1;
-    }
-    if ((m_seiBuffer && !m_seiSize) || (!m_seiBuffer && m_seiSize))
-    {
-        MP4_LOG_ERROR("inconsistent SEI transition state before beginning MP4 stream.\n");
-        m_fail = true;
-        return -1;
-    }
-    MP4_FAIL_IF(!nal, "null NAL array for stream headers.\n");
-    MP4_FAIL_IF(nalcount < 3, "header should contain 3+ nals\n");
-
-    uint32_t headerOffset = 0;
-    MP4_FAIL_IF(!findHeaderParameterSetOffset(nal, nalcount, headerOffset),
-                "MP4 headers must contain optional AUD followed by VPS/SPS/PPS NAL units.\n");
-
-    uint64_t headerBytes = (uint64_t)(nal[headerOffset].sizeBytes - NALU_LENGTH_SIZE)
-                         + (uint64_t)(nal[headerOffset + 1].sizeBytes - NALU_LENGTH_SIZE)
-                         + (uint64_t)(nal[headerOffset + 2].sizeBytes - NALU_LENGTH_SIZE);
-    MP4_FAIL_IF(headerBytes > INT_MAX, "parameter set payload too large for header byte count.\n");
 
     return (int)headerBytes;
 }
@@ -1072,92 +843,83 @@ int MP4Muxer::writeSample(const ContainerSample& sample)
         m_fail = true;
         return -1;
     }
-    SamplePreparation prep = {};
-    const bool prepared = [&]() {
-        bool hasVcl = false;
-        bool hasRandomAccessVcl = false;
-        bool hasClosedRandomAccessVcl = false;
-        bool hasLeadingVcl = false;
-        bool hasDecodableLeadingVcl = false;
-        prep.keyframe = sample.pic->sliceType == X265_TYPE_IDR || sample.pic->sliceType == X265_TYPE_I;
-        prep.raFlags = ISOM_SAMPLE_RANDOM_ACCESS_FLAG_NONE;
-        prep.leading = ISOM_SAMPLE_IS_NOT_LEADING;
-        prep.independent = ISOM_SAMPLE_IS_NOT_INDEPENDENT;
-        prep.disposable = ISOM_SAMPLE_IS_NOT_DISPOSABLE;
-        prep.redundant = ISOM_SAMPLE_HAS_NO_REDUNDANCY;
-        prep.pts = sample.pic->pts;
-        MP4_FAIL_IF(!checkedSubInt64(sample.pic->dts, m_dtsDelayFrames, prep.dts),
+    bool hasVcl = false;
+    bool hasRandomAccessVcl = false;
+    bool hasClosedRandomAccessVcl = false;
+    bool hasLeadingVcl = false;
+    bool hasDecodableLeadingVcl = false;
+    bool keyframe = sample.pic->sliceType == X265_TYPE_IDR || sample.pic->sliceType == X265_TYPE_I;
+    lsmash_random_access_flag raFlags = ISOM_SAMPLE_RANDOM_ACCESS_FLAG_NONE;
+    uint8_t leading = ISOM_SAMPLE_IS_NOT_LEADING;
+    uint8_t independent = ISOM_SAMPLE_IS_NOT_INDEPENDENT;
+    int64_t pts = sample.pic->pts;
+    int64_t dts = 0;
+    MP4_FAIL_IF_RET(!checkedSubInt64(sample.pic->dts, m_dtsDelayFrames, dts), -1,
                     "timestamp overflow while applying MP4 DTS delay.\n");
-        MP4_FAIL_IF(prep.pts < prep.dts, "picture PTS precedes adjusted DTS for MP4 sample.\n");
-        uint64_t sampleSize64 = m_seiSize;
-        for (uint32_t i = 0; i < sample.nalCount; i++)
-        {
-            uint32_t nalType = sample.nal[i].type;
-            MP4_FAIL_IF(!sample.nal[i].payload, "missing NAL payload pointer in sample.\n");
-            MP4_FAIL_IF(sample.nal[i].sizeBytes <= NALU_LENGTH_SIZE, "invalid empty NAL in sample.\n");
-            MP4_FAIL_IF(getNalPayloadType(sample.nal[i]) != nalType,
+    MP4_FAIL_IF_RET(pts < dts, -1, "picture PTS precedes adjusted DTS for MP4 sample.\n");
+    uint64_t sampleSize64 = m_seiSize;
+    for (uint32_t i = 0; i < sample.nalCount; i++)
+    {
+        uint32_t nalType = sample.nal[i].type;
+        MP4_FAIL_IF_RET(!sample.nal[i].payload, -1, "missing NAL payload pointer in sample.\n");
+        MP4_FAIL_IF_RET(sample.nal[i].sizeBytes <= NALU_LENGTH_SIZE, -1, "invalid empty NAL in sample.\n");
+        MP4_FAIL_IF_RET(getNalPayloadType(sample.nal[i]) != nalType, -1,
                         "NAL payload type does not match MP4 sample metadata.\n");
-            if (shouldOmitNalFromHvc1Sample(nalType))
-                continue;
-            if (isVclNalType(nalType))
+        if (shouldOmitNalFromHvc1Sample(nalType))
+            continue;
+        if (isVclNalType(nalType))
+        {
+            hasVcl = true;
+            if (isRandomAccessNalType(nalType))
             {
-                hasVcl = true;
-                if (isRandomAccessNalType(nalType))
-                {
-                    hasRandomAccessVcl = true;
-                    if (isIdrNalType(nalType) || isBlaNalType(nalType))
-                        hasClosedRandomAccessVcl = true;
-                }
-                if (isLeadingNalType(nalType))
-                {
-                    hasLeadingVcl = true;
-                    if (isDecodableLeadingNalType(nalType))
-                        hasDecodableLeadingVcl = true;
-                }
+                hasRandomAccessVcl = true;
+                if (isIdrNalType(nalType) || isBlaNalType(nalType))
+                    hasClosedRandomAccessVcl = true;
             }
-            MP4_FAIL_IF(UINT64_MAX - sampleSize64 < sample.nal[i].sizeBytes,
+            if (isLeadingNalType(nalType))
+            {
+                hasLeadingVcl = true;
+                if (isDecodableLeadingNalType(nalType))
+                    hasDecodableLeadingVcl = true;
+            }
+        }
+        MP4_FAIL_IF_RET(UINT64_MAX - sampleSize64 < sample.nal[i].sizeBytes, -1,
                         "sample payload overflow while assembling MP4 sample.\n");
-            sampleSize64 += sample.nal[i].sizeBytes;
-        }
-        if (hasRandomAccessVcl)
-        {
-            prep.keyframe = true;
-            prep.raFlags = static_cast<lsmash_random_access_flag>(ISOM_SAMPLE_RANDOM_ACCESS_FLAG_SYNC
-                         | (hasClosedRandomAccessVcl ? ISOM_SAMPLE_RANDOM_ACCESS_FLAG_CLOSED_RAP
-                                                     : ISOM_SAMPLE_RANDOM_ACCESS_FLAG_OPEN_RAP));
-            prep.independent = ISOM_SAMPLE_IS_INDEPENDENT;
-        }
-        else if (prep.keyframe)
-        {
-            prep.raFlags = ISOM_SAMPLE_RANDOM_ACCESS_FLAG_RAP;
-            prep.independent = ISOM_SAMPLE_IS_INDEPENDENT;
-        }
-        if (hasLeadingVcl)
-            prep.leading = hasDecodableLeadingVcl ? ISOM_SAMPLE_IS_DECODABLE_LEADING
-                                                  : ISOM_SAMPLE_IS_UNDECODABLE_LEADING;
-        MP4_FAIL_IF(!hasVcl, "MP4 sample is missing a VCL NAL unit.\n");
-        MP4_FAIL_IF(isFirstSample() && !prep.keyframe, "first MP4 sample must be a random access access unit.\n");
-        MP4_FAIL_IF(sampleSize64 > INT_MAX, "sample payload too large for muxer buffer.\n");
-        prep.sampleSize = (int)sampleSize64;
-        if (!scaleSampleTimestamps(prep.pts, prep.dts, prep.sampleDts, prep.sampleCts))
-        {
-            m_fail = true;
-            return false;
-        }
-        if (!isFirstSample() && prep.sampleDts <= m_prevDts)
-        {
-            MP4_LOG_ERROR("non-increasing DTS detected while writing MP4 sample.\n");
-            m_fail = true;
-            return false;
-        }
-        MP4_FAIL_IF((m_seiBuffer && !m_seiSize) || (!m_seiBuffer && m_seiSize),
-                    "inconsistent SEI transition state before assembling MP4 sample.\n");
-        return true;
-    }();
-    if (!prepared)
+        sampleSize64 += sample.nal[i].sizeBytes;
+    }
+    if (hasRandomAccessVcl)
+    {
+        keyframe = true;
+        raFlags = static_cast<lsmash_random_access_flag>(ISOM_SAMPLE_RANDOM_ACCESS_FLAG_SYNC
+                     | (hasClosedRandomAccessVcl ? ISOM_SAMPLE_RANDOM_ACCESS_FLAG_CLOSED_RAP
+                                                 : ISOM_SAMPLE_RANDOM_ACCESS_FLAG_OPEN_RAP));
+        independent = ISOM_SAMPLE_IS_INDEPENDENT;
+    }
+    else if (keyframe)
+    {
+        raFlags = ISOM_SAMPLE_RANDOM_ACCESS_FLAG_RAP;
+        independent = ISOM_SAMPLE_IS_INDEPENDENT;
+    }
+    if (hasLeadingVcl)
+        leading = hasDecodableLeadingVcl ? ISOM_SAMPLE_IS_DECODABLE_LEADING
+                                         : ISOM_SAMPLE_IS_UNDECODABLE_LEADING;
+    MP4_FAIL_IF_RET(!hasVcl, -1, "MP4 sample is missing a VCL NAL unit.\n");
+    MP4_FAIL_IF_RET(isFirstSample() && !keyframe, -1, "first MP4 sample must be a random access access unit.\n");
+    MP4_FAIL_IF_RET(sampleSize64 > INT_MAX, -1, "sample payload too large for muxer buffer.\n");
+    int sampleSize = (int)sampleSize64;
+    uint64_t sampleDts = 0;
+    uint64_t sampleCts = 0;
+    if (!scaleSampleTimestamps(pts, dts, sampleDts, sampleCts))
+    {
+        m_fail = true;
         return -1;
+    }
+    MP4_FAIL_IF_RET(!isFirstSample() && sampleDts <= m_prevDts, -1,
+                    "non-increasing DTS detected while writing MP4 sample.\n");
+    MP4_FAIL_IF_RET((m_seiBuffer && !m_seiSize) || (!m_seiBuffer && m_seiSize), -1,
+                    "inconsistent SEI transition state before assembling MP4 sample.\n");
 
-    lsmash_sample_t* outSample = lsmash_create_sample((uint32_t)prep.sampleSize);
+    lsmash_sample_t* outSample = lsmash_create_sample((uint32_t)sampleSize);
     if (!outSample)
     {
         MP4_LOG_ERROR("failed to create video sample data.\n");
@@ -1187,14 +949,14 @@ int MP4Muxer::writeSample(const ContainerSample& sample)
         out += sample.nal[i].sizeBytes;
     }
 
-    outSample->dts = prep.sampleDts;
-    outSample->cts = prep.sampleCts;
+    outSample->dts = sampleDts;
+    outSample->cts = sampleCts;
     outSample->index = m_sampleEntry;
-    outSample->prop.ra_flags = prep.raFlags;
-    outSample->prop.leading = prep.leading;
-    outSample->prop.independent = prep.independent;
-    outSample->prop.disposable = prep.disposable;
-    outSample->prop.redundant = prep.redundant;
+    outSample->prop.ra_flags = raFlags;
+    outSample->prop.leading = leading;
+    outSample->prop.independent = independent;
+    outSample->prop.disposable = ISOM_SAMPLE_IS_NOT_DISPOSABLE;
+    outSample->prop.redundant = ISOM_SAMPLE_HAS_NO_REDUNDANCY;
 
     if (lsmash_append_sample(m_root, m_track, outSample))
     {
@@ -1204,22 +966,22 @@ int MP4Muxer::writeSample(const ContainerSample& sample)
         return -1;
     }
 
-    m_prevDts = prep.sampleDts;
+    m_prevDts = sampleDts;
     if (isFirstSample())
     {
-        m_lastPts = prep.pts;
-        m_secondLastPts = prep.pts;
+        m_lastPts = pts;
+        m_secondLastPts = pts;
     }
-    else if (prep.pts >= m_lastPts)
+    else if (pts >= m_lastPts)
     {
         m_secondLastPts = m_lastPts;
-        m_lastPts = prep.pts;
+        m_lastPts = pts;
     }
-    else if (prep.pts > m_secondLastPts)
-        m_secondLastPts = prep.pts;
+    else if (pts > m_secondLastPts)
+        m_secondLastPts = pts;
     m_numFrames++;
 
-    return prep.sampleSize;
+    return sampleSize;
 }
 
 void MP4Muxer::finalize(int64_t largestPts, int64_t secondLargestPts)
@@ -1230,21 +992,20 @@ void MP4Muxer::finalize(int64_t largestPts, int64_t secondLargestPts)
         m_fail = true;
     }
 
-    bool validTimeline = !m_fail;
-    if (validTimeline)
+    if (!m_fail)
     {
         if (!validateParameterState("MP4 muxer reached finalize with partial parameter state.\n",
                                     "MP4 muxer parameters are incomplete before finalize.\n"))
-            validTimeline = m_fail = true;
+            m_fail = true;
         if ((m_seiBuffer && !m_seiSize) || (!m_seiBuffer && m_seiSize))
         {
             MP4_LOG_ERROR("inconsistent SEI transition state before finalize.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
         if (!isFirstSample() && m_seiBuffer)
         {
             MP4_LOG_ERROR("stale SEI transition buffer remained after writing MP4 samples.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
         if (!(m_track != 0) || !(m_sampleEntry != 0) || isFirstSample())
         {
@@ -1256,38 +1017,38 @@ void MP4Muxer::finalize(int64_t largestPts, int64_t secondLargestPts)
                 MP4_LOG_ERROR("MP4 muxer finalized before headers were configured.\n");
             else if (isFirstSample())
                 MP4_LOG_ERROR("cannot finalize MP4 after headers were written without any samples.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
     }
 
     const bool singleSample = m_numFrames == 1;
-    if (validTimeline)
+    if (!m_fail)
     {
         if ((singleSample && largestPts != m_lastPts)
             || (!singleSample && (largestPts != m_lastPts || secondLargestPts != m_secondLastPts)))
         {
             MP4_LOG_ERROR("finalize PTS inputs do not match the MP4 samples that were written.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
         else if (singleSample && secondLargestPts != largestPts)
         {
             MP4_LOG_ERROR("single-sample finalize must repeat the only PTS value.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
         else if (largestPts < secondLargestPts)
         {
             MP4_LOG_ERROR("largest PTS precedes second largest PTS during finalize.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
         else if (!singleSample && largestPts == secondLargestPts)
         {
             MP4_LOG_ERROR("largest PTS matches second largest PTS during finalize.\n");
-            validTimeline = m_fail = true;
+            m_fail = true;
         }
     }
 
     int64_t lastDelta = 1;
-    if (validTimeline)
+    if (!m_fail)
     {
         if (singleSample)
         {
@@ -1303,7 +1064,7 @@ void MP4Muxer::finalize(int64_t largestPts, int64_t secondLargestPts)
                 || !lastDeltaDenominator)
             {
                 MP4_LOG_ERROR("invalid timing state while deriving single-sample finalize delta.\n");
-                validTimeline = m_fail = true;
+                m_fail = true;
             }
             else
             {
@@ -1311,7 +1072,7 @@ void MP4Muxer::finalize(int64_t largestPts, int64_t secondLargestPts)
                 if (!roundedLastDelta || roundedLastDelta > (uint64_t)INT64_MAX)
                 {
                     MP4_LOG_ERROR("single-sample finalize delta is out of range.\n");
-                    validTimeline = m_fail = true;
+                    m_fail = true;
                 }
                 else
                     lastDelta = (int64_t)roundedLastDelta;
@@ -1322,13 +1083,13 @@ void MP4Muxer::finalize(int64_t largestPts, int64_t secondLargestPts)
             if (!checkedSubInt64(largestPts, secondLargestPts, lastDelta) || lastDelta <= 0)
             {
                 MP4_LOG_ERROR("timestamp overflow while deriving finalize delta.\n");
-                validTimeline = m_fail = true;
+                m_fail = true;
             }
         }
     }
 
-    if (validTimeline && !finalizeTimeline(largestPts, lastDelta))
-        validTimeline = m_fail = true;
+    if (!m_fail && !finalizeTimeline(largestPts, lastDelta))
+        m_fail = true;
 
     if (!m_fail)
     {
@@ -1417,20 +1178,13 @@ void MP4Output::setEncoderParam(x265_param* param)
 
 int MP4Output::writeHeaders(const x265_nal* nal, uint32_t nalcount)
 {
-    if ((m_fail || m_muxer.isFail()) || !m_paramSet || m_headersWritten || m_closed)
+    if (isFail() || !m_paramSet || m_headersWritten || m_closed)
     {
         m_fail = true;
         return -1;
     }
 
-    if (!m_muxer.configureParameterSets(nal, nalcount))
-    {
-        m_muxer.abort();
-        m_fail = true;
-        return -1;
-    }
-
-    int bytes = m_muxer.beginStream(nal, nalcount);
+    int bytes = m_muxer.configureParameterSets(nal, nalcount);
     if (bytes < 0)
     {
         m_muxer.abort();
@@ -1444,7 +1198,7 @@ int MP4Output::writeHeaders(const x265_nal* nal, uint32_t nalcount)
 
 int MP4Output::writeFrame(const x265_nal* nal, uint32_t nalcount, x265_picture& pic)
 {
-    if ((m_fail || m_muxer.isFail()) || !m_paramSet || !m_headersWritten || m_closed)
+    if (isFail() || !m_paramSet || !m_headersWritten || m_closed)
     {
         m_fail = true;
         return -1;
@@ -1474,7 +1228,7 @@ void MP4Output::closeFile(int64_t largest_pts, int64_t second_largest_pts)
     }
     m_closed = true;
 
-    if ((m_fail || m_muxer.isFail()))
+    if (isFail())
     {
         m_muxer.abort();
         m_fail = true;
@@ -1497,7 +1251,5 @@ void MP4Output::closeFile(int64_t largest_pts, int64_t second_largest_pts)
 
     m_muxer.finalize(largest_pts, second_largest_pts);
     if (m_muxer.isFail())
-    {
         m_fail = true;
-    }
 }

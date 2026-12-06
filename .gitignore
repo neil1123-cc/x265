@@ -40,3 +40,4 @@ build/
 !/.github/patches/
 !/.github/patches/*.patch
 Status.md
+AgentState.md
