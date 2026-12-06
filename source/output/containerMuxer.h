@@ -28,8 +28,7 @@ public:
     virtual ~ContainerMuxer() {}
 
     virtual bool init(const char* fname, const InputFileInfo& info) = 0;
-    virtual bool configureParameterSets(const x265_nal* nal, uint32_t nalcount) = 0;
-    virtual int beginStream(const x265_nal* nal, uint32_t nalcount) = 0;
+    virtual int configureParameterSets(const x265_nal* nal, uint32_t nalcount) = 0;
     virtual int writeSample(const ContainerSample& sample) = 0;
     virtual void finalize(int64_t largestPts, int64_t secondLargestPts) = 0;
     virtual void abort() = 0;
