@@ -165,6 +165,8 @@ public:
     pixel*                 m_edgeBitPic;
 
     int                    m_isInsideWindow;
+    int                    m_forwardScenecut;
+    int                    m_backwardScenecut;
 
     /*Frame's temporal layer info*/
     uint8_t                m_tempLayer;

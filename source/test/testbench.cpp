@@ -42,7 +42,9 @@ bool testEncoderSei();
 bool testFrames();
 bool testThreading();
 bool testFileIO();
+bool testRateControlRegressions();
 bool testMotionVectorScaling();
+bool testRingMemory();
 
 const char* lumaPartStr[NUM_PU_SIZES] =
 {
@@ -136,7 +138,7 @@ void do_help()
     std::printf("usage: TestBench [--cpuid CPU] [--testbench BENCH] [--nobench] [--help]\n\n");
     std::printf("       CPU is comma separated SIMD architecture list, for example: SSE4,AVX\n");
     std::printf("       Use `--cpuid list` to print a list of detected SIMD architectures\n\n");
-    std::printf("       BENCH is one of (pixel,transforms,interp,intrapred,param,headers,sei,frame,threading,fileio,motion)\n\n");
+    std::printf("       BENCH is one of (pixel,transforms,interp,intrapred,param,headers,sei,frame,threading,fileio,ratecontrol,motion,ringmem)\n\n");
     std::printf("       `--nobench` disables running benchmarks, only run correctness tests\n\n");
     std::printf("By default, the test bench will test all benches on detected CPU architectures\n");
     std::printf("Options and testbench name may be truncated.\n");
@@ -264,12 +266,23 @@ int main(int argc, char *argv[])
             return 1;
     }
 
+    if (!testname || !std::strncmp(testname, "ratecontrol", std::strlen(testname)))
+    {
+        if (!testRateControlRegressions())
+            return 1;
+    }
     if (!testname || !std::strncmp(testname, "motion", std::strlen(testname)))
     {
         std::memcpy(&primitives, &cprim, sizeof(EncoderPrimitives));
         if (!testMotionVectorScaling())
             return 1;
     }
+    if (!testname || !std::strncmp(testname, "ringmem", std::strlen(testname)))
+    {
+        if (!testRingMemory())
+            return 1;
+    }
+
     for (int i = 0; testArch[i].flag; i++)
     {
         if ((testArch[i].flag & cpuid) != testArch[i].flag)

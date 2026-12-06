@@ -592,6 +592,25 @@ depths.
 Packaging and Distribution
 --------------------------
 
+Shared CU-tree statistics
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``rc.dataShareMode = X265_SHARE_MODE_SHARED_MEM`` maps the published
+``statFileName.cutree`` file read-only. The first pass writes the same text
+stats and CU-tree pair as file mode. It can close before the second pass opens;
+multiple readers keep independent positions. ``rc.sharedMemName`` remains a
+compatibility field and no longer selects a named shared-memory object. If a
+mapping cannot be created, the reader uses the same open file normally.
+
+Regenerate stats produced by older shared-memory builds, which did not publish
+the CU-tree sidecar. A leftover sidecar does not prove that it belongs to that
+text log. Existing matching pairs produced by file mode remain compatible.
+API callers must synchronize publication with readers opening the pair and
+must not modify or truncate published files in place while they are mapped.
+
+Distribution
+~~~~~~~~~~~~
+
 We recommend that packagers distribute a single combined shared/static
 library build which includes all the bit depth libraries linked
 together. See the multilib scripts in our :file:`build/` subdirectories

@@ -28,10 +28,14 @@
 
 #include "common.h"
 #include "sei.h"
-#include "ringmem.h"
+#include "threading.h"
+#include <atomic>
+#include <memory>
 
 namespace X265_NS {
 // encoder namespace
+
+struct RcStats;
 
 class Encoder;
 class Frame;
@@ -64,63 +68,78 @@ struct HRDTiming
     double cpbRemovalTime;
 };
 
+struct RowVbvConfig
+{
+    int totalFrames = 0;
+    double qpMin = 0, qpMax = 0, qpStep = 0;
+    double rateFactorMaxIncrement = 0, rateFactorMaxDecrement = 0;
+    double bufferSize = 0, bitrate = 0;
+    bool constVbv = false, strictCbr = false, cbr = false, singleFrameVbv = false, minCrf = false;
+};
+
 struct RateControlEntry
 {
-    Predictor  rowPreds[3][2];
-    Predictor* rowPred[2];
+    Predictor  rowPreds[3][2] = {};
+    Predictor* rowPred[2] = {};
 
-    int64_t currentSatd;
-    int64_t lastSatd;      /* Contains the picture cost of the previous frame, required for resetAbr and VBV */
-    int64_t leadingNoBSatd;
-    int64_t rowTotalBits;  /* update cplxrsum and totalbits at the end of 2 rows */
-    double  blurredComplexity;
-    double  qpaRc;
-    double  qpAq;
-    double  qRceq;
-    double  qpPrev;
-    double  frameSizePlanned;  /* frame Size decided by RateCotrol before encoding the frame */
-    double  bufferRate;
-    double  movingAvgSum;
-    double  rowCplxrSum;
-    double  qpNoVbv;
-    double  bufferFill;
-    double  bufferFillFinal;
-    double  bufferFillActual;
-    double  targetFill;
-    bool    vbvEndAdj;
-    double  frameDuration;
-    double  clippedDuration;
-    double  frameSizeEstimated; /* hold frameSize, updated from cu level vbv rc */
-    double  frameSizeMaximum;   /* max frame Size according to minCR restrictions and level of the video */
-    int     sliceType;
-    int     bframes;
-    int     poc;
-    int     encodeOrder;
-    bool    bLastMiniGopBFrame;
-    bool    isActive;
-    double  amortizeFrames;
-    double  amortizeFraction;
-    int  remainingVbvEndFrames;
+    int64_t currentSatd = 0;
+    int64_t lastSatd = 0;      /* Contains the picture cost of the previous frame, required for resetAbr and VBV */
+    int64_t leadingNoBSatd = 0;
+    int64_t rowTotalBits = 0;  /* update cplxrsum and totalbits at the end of 2 rows */
+    double  blurredComplexity = 0.0;
+    double  qpaRc = 0.0;
+    double  qpAq = 0.0;
+    double  qRceq = 0.0;
+    double  qpPrev = 0.0;
+    double  frameSizePlanned = 0.0;  /* frame Size decided by RateCotrol before encoding the frame */
+    double  bufferRate = 0.0;
+    RowVbvConfig rowVbv;
+    double  targetBitrate = 0.0;
+    double  reportedCrf = 0.0;
+    bool    usesAq = false;
+    double  movingAvgSum = 0.0;
+    double  rowCplxrSum = 0.0;
+    double  qpNoVbv = 0.0;
+    double  bufferFill = 0.0;
+    double  bufferFillFinal = 0.0;
+    double  bufferFillActual = 0.0;
+    double  targetFill = 0.0;
+    bool    vbvEndAdj = false;
+    double  frameDuration = 0.0;
+    double  clippedDuration = 0.0;
+    AtomicDouble frameSizeEstimated; /* hold frameSize, updated from cu level vbv rc */
+    double  frameSizeMaximum = 0.0;   /* max frame Size according to minCR restrictions and level of the video */
+    int     sliceType = 0;
+    int     bframes = 0;
+    int     poc = 0;
+    int     encodeOrder = 0;
+    int     sbrcSegmentStart = -1;
+    bool    bLastMiniGopBFrame = false;
+    std::atomic<bool> isActive{false};
+    double  amortizeFrames = 0.0;
+    double  amortizeFraction = 0.0;
+    int     remainingVbvEndFrames = 0;
     /* Required in 2-pass rate control */
-    uint64_t expectedBits; /* total expected bits up to the current frame (current one excluded) */
-    double   iCuCount;
-    double   pCuCount;
-    double   skipCuCount;
-    double   expectedVbv;
-    double   qScale;
-    double   newQScale;
-    double   newQp;
-    int      mvBits;
-    int      miscBits;
-    int      coeffBits;
-    bool     keptAsRef;
-    bool     scenecut;
-    bool     isIdr;
-    SEIPictureTiming *picTimingSEI;
-    HRDTiming        *hrdTiming;
-    int      rpsIdx;
-    RPS      rpsData;
-    bool     isFadeEnd;
+    uint64_t expectedBits = 0; /* total expected bits up to the current frame (current one excluded) */
+    double   iCuCount = 0.0;
+    double   pCuCount = 0.0;
+    double   skipCuCount = 0.0;
+    double   expectedVbv = 0.0;
+    double   qScale = 0.0;
+    double   newQScale = 0.0;
+    double   newQp = 0.0;
+    int      mvBits = 0;
+    int      miscBits = 0;
+    int      coeffBits = 0;
+    bool     keptAsRef = false;
+    bool     scenecut = false;
+    bool     isIdr = false;
+    SEIPictureTiming *picTimingSEI = nullptr;
+    HRDTiming        *hrdTiming = nullptr;
+    int      rpsIdx = 0;
+    RPS      rpsData{};
+    bool     isFadeEnd = false;
+    SpinLock m_rateControlEntryLock;
 };
 
 class RateControl
@@ -155,7 +174,7 @@ public:
     double m_bitrate;
     double m_rateFactorConstant;
     double m_bufferSize;
-    double m_bufferFillFinal;  /* real buffer as of the last finished frame */
+    AtomicDouble m_bufferFillFinal;  /* real buffer as of the last finished frame */
     double m_unclippedBufferFillFinal; /* real unclipped buffer as of the last finished frame used to log in CSV*/
     double m_bufferFill;       /* planned buffer, if all in-progress frames hit their bit budget */
     double m_bufferRate;       /* # of bits added to buffer_fill after each frame */
@@ -163,7 +182,7 @@ public:
     double m_rateFactorMaxIncrement; /* Don't allow RF above (CRF + this value). */
     double m_rateFactorMaxDecrement; /* don't allow RF below (this value). */
     double m_avgPFrameQp;
-    double m_bufferFillActual;
+    AtomicDouble m_bufferFillActual;
     double m_bufferExcess;
     double m_minBufferFill;
     double m_maxBufferFill;
@@ -177,10 +196,10 @@ public:
     int64_t m_currentSatd;
     int     m_qpConstant[3];
     int     m_lastNonBPictType;
-    int     m_framesDone;        /* # of frames passed through RateCotrol already */
+    std::atomic<int> m_framesDone; /* # of frames passed through RateControl already */
     int64_t m_iBits;
     double  m_cplxrSum;          /* sum of bits*qscale/rceq */
-    double  m_wantedBitsWindow;  /* target bitrate * window */
+    AtomicDouble m_wantedBitsWindow;  /* target bitrate * window */
     double  m_accumPQp;          /* for determining I-frame quant */
     double  m_accumPNorm;
     double  m_lastQScaleFor[3];  /* last qscale for a specific pict type, used for max_diff & ipb factor stuff */
@@ -191,7 +210,7 @@ public:
     double  m_shortTermCplxCount;
     double  m_lastRceq;
     double  m_qCompress;
-    int64_t m_totalBits;        /* total bits used for already encoded frames (after ammortization) */
+    AtomicInt64 m_totalBits;        /* total bits used for already encoded frames (after ammortization) */
     int64_t m_encodedBits;      /* bits used for encoded frames (without ammortization) */
     int64_t m_encodedSegmentBits;      /* bits used for encoded frames in a segment*/
     double  m_movingSumComplexitySeg[3];
@@ -203,7 +222,6 @@ public:
     int     m_sliderPos;
     int64_t m_lastRemovedSatdCost;
     double  m_movingAvgSum;
-    int     m_totalframesInSegment;
 
     /* To detect a pattern of low detailed static frames in single pass ABR using satdcosts */
     int64_t m_lastBsliceSatdCost;
@@ -225,8 +243,9 @@ public:
      * rceUpdate 12
      * rceEnd    11 */
     ThreadSafeInteger m_startEndOrder;
-    int     m_finalFrameCount;   /* set when encoder begins flushing */
-    bool    m_bTerminated;       /* set true when encoder is closing */
+    ThreadSafeInteger m_finalFrameCount;   /* set when encoder begins flushing */
+    std::atomic<bool> m_bTerminated;       /* set true when encoder is closing */
+    SpinLock m_rateControlLock;
 
     /* hrd stuff */
     SEIBufferingPeriod m_bufPeriodSEI;
@@ -243,10 +262,9 @@ public:
     FILE*   m_statFileOut;
     FILE*   m_cutreeStatFileOut;
     FILE*   m_cutreeStatFileIn;
-    ///< store the cutree data in memory instead of file
-    RingMem *m_cutreeShrMem;
     double  m_lastAccumPNorm;
     double  m_expectedBitsSum;   /* sum of qscale2bits after rceq, ratefactor, and overflow, only includes finished frames */
+    int64_t m_expectedBitsOffset = 0;
     int64_t m_predictedBits;
     int     *m_encOrder;
     RateControlEntry* m_rce2Pass;
@@ -282,9 +300,6 @@ public:
     int writeRateControlFrameStats(Frame* curFrame, RateControlEntry* rce);
     bool   initPass2();
 
-    bool initCUTreeSharedMem();
-    void skipCUTreeSharedMemRead(int32_t cnt);
-
     double forwardMasking(Frame* curFrame, double q);
     double backwardMasking(Frame* curFrame, double q);
 
@@ -299,13 +314,23 @@ protected:
     int    m_partialResidualFrames;
     int    m_residualCost;
     int    m_partialResidualCost;
+    const x265_param* m_baseParam;
+    const int m_frameNumThreads;
+    const bool m_staticZonefile;
+    int    m_zoneResetOrder = 0;
+    int    m_sbrcKeyint;
+    int    m_sbrcZoneCount;
+    std::unique_ptr<int[]> m_sbrcZoneStarts;
+    int    m_sbrcSegmentStart;
+    int    m_sbrcSegmentFrames;
 
     x265_zone* getZone();
     double getQScale(RateControlEntry *rce, double rateFactor);
     double rateEstimateQscale(Frame* pic, RateControlEntry *rce); // main logic for calculating QP based on ABR
     double tuneAbrQScaleFromFeedback(double qScale);
     double tuneQScaleForZone(RateControlEntry *rce, double qScale); // Tune qScale to adhere to zone budget
-    double tuneQscaleForSBRC(Frame* curFrame, double q); // Tune qScale to adhere to segment budget	
+    void startSbrcSegment(const Frame& frame, RateControlEntry& rce);
+    double tuneQscaleForSBRC(Frame* curFrame, double q); // Tune qScale to adhere to segment budget
     void   accumPQpUpdate();
 
     int    getPredictorType(int lowresSliceType, int sliceType);
@@ -317,6 +342,9 @@ protected:
     void   checkAndResetABR(RateControlEntry* rce, bool isFrameDone);
     double predictRowsSizeSum(Frame* pic, RateControlEntry* rce, double qpm, int32_t& encodedBits);
     bool   analyseABR2Pass(uint64_t allAvailableBits);
+    bool   initStats(const SPS& sps);
+    void   reset();
+    void   snapshotAbrState(RcStats& stats) const;
     void   initFramePredictors();
     double getDiffLimitedQScale(RateControlEntry *rce, double q);
     double countExpectedBits(int startPos, int framesCount);
@@ -324,9 +352,17 @@ protected:
     bool   findUnderflow(double *fills, int *t0, int *t1, int over, int framesCount);
     bool   fixUnderflow(int t0, int t1, double adjustment, double qscaleMin, double qscaleMax);
     double tuneQScaleForGrain(double rcOverflow);
-    void   splitdeltaPOC(char deltapoc[], RateControlEntry *rce);
-    void   splitbUsed(char deltapoc[], RateControlEntry *rce);
+    bool   splitdeltaPOC(const char deltapoc[], RateControlEntry *rce);
+    bool   splitbUsed(const char bused[], RateControlEntry *rce);
     void   checkAndResetCRF(RateControlEntry* rce);
+
+private:
+
+    void mapCutreeStats();
+    void unmapCutreeStats();
+    const uint8_t* m_cutreeMapped = nullptr;
+    size_t m_cutreeMappedSize = 0;
+    size_t m_cutreeMappedOffset = 0;
 };
 }
 #endif // ifndef X265_RATECONTROL_H

@@ -339,6 +339,7 @@ void Lowres::destroy(x265_param* param)
 void Lowres::init(PicYuv *origPic, int poc)
 {
     bLastMiniGopBFrame = false;
+    bScenecut = false;
     bKeyframe = false; // Not a keyframe unless identified by lookahead
     bIsFadeEnd = false;
     frameNum = poc;

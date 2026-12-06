@@ -68,6 +68,8 @@ Frame::Frame()
     m_edgeBitPlane = nullptr;
     m_edgeBitPic = nullptr;
     m_isInsideWindow = 0;
+    m_forwardScenecut = -1;
+    m_backwardScenecut = -1;
 
     // mcstf
     m_isSubSampled = NULL;

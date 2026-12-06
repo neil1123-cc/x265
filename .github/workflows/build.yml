@@ -961,9 +961,13 @@ jobs:
         ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x90:rate=24 -frames:v 4 -pix_fmt yuv420p smoke_2pass_stats.y4m
         python x265/.github/scripts/check_cutree_stats_qg.py --encoder build/10b/x265.exe --input smoke_2pass_stats.y4m
 
-    - name: Motion Regressions
+    - name: Rate Control and Motion Regressions
       if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
-      run: build/10b/test/TestBench.exe --testbench motion --nobench
+      run: |
+        build/10b/test/TestBench.exe --testbench ratecontrol --nobench
+        build/10b/test/TestBench.exe --testbench ringmem --nobench
+        build/10b/test/TestBench.exe --testbench motion --nobench
+        python x265/.github/scripts/check_ratecontrol_regressions.py --encoder build/10b/x265.exe
 
     - name: MP4 Regression Test (10-bit)
       if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))

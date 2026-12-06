@@ -1419,7 +1419,6 @@ namespace X265_NS {
             if (!checkStats(name))
                 return false;
             if (param->rc.cuTree && (!param->rc.bStatRead || param->analysisMultiPassRefine) &&
-                param->rc.dataShareMode == X265_SHARE_MODE_FILE &&
                 !checkStats((std::string(name) + ".cutree").c_str()))
                 return false;
             if (param->analysisMultiPassRefine || param->analysisMultiPassDistortion)

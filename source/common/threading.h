@@ -112,6 +112,31 @@ int64_t no_atomic_add64(int64_t* ptr, int64_t val);
 namespace X265_NS {
 // x265 private namespace
 
+template<typename T>
+class Atomic
+{
+public:
+    Atomic() = default;
+    explicit Atomic(T v) : m_val(v) {}
+
+    operator T() const { return m_val.load(); }
+    Atomic& operator=(T v) { m_val.store(v); return *this; }
+    T operator++() { return ++m_val; }
+    T operator++(int) { return m_val++; }
+    T operator--() { return --m_val; }
+    T fetchAdd(T v) { return m_val.fetch_add(v); }
+    T fetchOr(T v) { return m_val.fetch_or(v); }
+    T fetchAnd(T v) { return m_val.fetch_and(v); }
+    void add(T v) { m_val.fetch_add(v); }
+
+private:
+    std::atomic<T> m_val{};
+};
+
+using AtomicInt32 = Atomic<int32_t>;
+using AtomicUInt32 = Atomic<uint32_t>;
+using AtomicInt64 = Atomic<int64_t>;
+using AtomicDouble = std::atomic<double>;
 using AtomicBool = std::atomic<bool>;
 
 #ifdef _WIN32
@@ -315,8 +340,9 @@ public:
 
     void release()
     {
-        CloseHandle(m_sem);
-        m_sem = NULL;
+        if (m_sem)
+            CloseHandle(m_sem);
+        m_sem = nullptr;
     }
 
 private:
@@ -562,16 +588,17 @@ public:
     {
         bool ret = false;
 
-        if (initcnt >= maxcnt)
+        if (initcnt < 0 || maxcnt <= 0 || initcnt > maxcnt)
         {
             return false;
         }
 
 #ifdef __APPLE__
+        // The mutex and condition variable below are process-local.
+        if (name)
+            return false;
         do
         {
-            int32_t pshared = name != NULL ? PTHREAD_PROCESS_SHARED : PTHREAD_PROCESS_PRIVATE;
-
             m_sem = (mac_sem_t *)malloc(sizeof(mac_sem_t));
             if (!m_sem)
             {
@@ -583,7 +610,7 @@ public:
                 break;
             }
 
-            if (pthread_mutexattr_setpshared(&m_sem->mutexAttr, pshared))
+            if (pthread_mutexattr_setpshared(&m_sem->mutexAttr, PTHREAD_PROCESS_PRIVATE))
             {
                 break;
             }
@@ -593,7 +620,7 @@ public:
                 break;
             }
 
-            if (pthread_condattr_setpshared(&m_sem->condAttr, pshared))
+            if (pthread_condattr_setpshared(&m_sem->condAttr, PTHREAD_PROCESS_PRIVATE))
             {
                 break;
             }
@@ -621,22 +648,26 @@ public:
 
 #else  //__APPLE__
         m_sem = sem_open(name, O_CREAT | O_EXCL, 0666, initcnt);
-        if (m_sem != SEM_FAILED) 
+        if (m_sem != SEM_FAILED)
         {
             m_name = strdup(name);
-            ret = true;
-        }
-        else 
-        {
-            if (EEXIST == errno) 
+            if (m_name)
+                ret = true;
+            else
             {
-                m_sem = sem_open(name, 0);
-                if (m_sem != SEM_FAILED) 
-                {
-                    m_name = strdup(name);
-                    ret = true;
-                }
+                sem_unlink(name);
+                sem_close(m_sem);
+                m_sem = nullptr;
             }
+        }
+        else
+        {
+            if (errno == EEXIST)
+                m_sem = sem_open(name, 0);
+            if (m_sem == SEM_FAILED)
+                m_sem = nullptr;
+            else
+                ret = true;
         }
 #endif //__APPLE__
 
@@ -818,6 +849,39 @@ private:
 };
 
 #endif // ifdef _WIN32
+
+class SpinLock
+{
+public:
+    SpinLock() = default;
+    SpinLock(const SpinLock&) {}
+    SpinLock& operator=(const SpinLock&) { return *this; }
+
+    void acquire()
+    {
+        while (m_locked.test_and_set(std::memory_order_acquire))
+            GIVE_UP_TIME();
+    }
+
+    void release()
+    {
+        m_locked.clear(std::memory_order_release);
+    }
+
+private:
+    std::atomic_flag m_locked = ATOMIC_FLAG_INIT;
+};
+
+class ScopedSpinLock
+{
+public:
+    explicit ScopedSpinLock(SpinLock& instance) : inst(instance) { inst.acquire(); }
+    ~ScopedSpinLock() { inst.release(); }
+
+protected:
+    ScopedSpinLock& operator=(const ScopedSpinLock&);
+    SpinLock& inst;
+};
 
 class ScopedLock
 {
