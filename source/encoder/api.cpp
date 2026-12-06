@@ -367,31 +367,60 @@ int x265_encoder_reconfig(x265_encoder* enc, x265_param* param_in)
 {
     if (!enc || !param_in)
         return -1;
-    x265_param save = {};
     Encoder* encoder = static_cast<Encoder*>(enc);
-    if (strlen(encoder->m_param->csvfn) && param_in->csvfpt != NULL)
-         encoder->m_param->csvfpt = param_in->csvfpt;
-    if (encoder->m_latestParam->forceFlush != param_in->forceFlush)
-        return encoder->reconfigureParam(encoder->m_latestParam, param_in);
+    x265_param* const activeParam = encoder->m_param;
+    const int qScaleMode = param_in->rc.qScaleMode;
+    if (qScaleMode < 0 || qScaleMode > 4)
+    {
+        x265_log(activeParam, X265_LOG_ERROR, "Invalid qScale mode. Valid modes 0,1,2,3,4\n");
+        return -1;
+    }
+    const bool changeQScaleMode = encoder->m_latestParam->rc.qScaleMode != qScaleMode;
+    if (changeQScaleMode && (activeParam->rc.zonefileCount || encoder->m_latestParam->rc.zonefileCount ||
+                             param_in->rc.zonefileCount || activeParam->rc.bStatRead || encoder->m_latestParam->rc.bStatRead))
+    {
+        x265_log(activeParam, X265_LOG_ERROR, "Cannot change qscale-mode while using a zonefile or reading multipass stats\n");
+        return -1;
+    }
+    const bool updateCsv = activeParam->csvfn[0] && param_in->csvfpt;
+    if (!changeQScaleMode && encoder->m_latestParam->forceFlush != param_in->forceFlush)
+    {
+        const int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);
+        if (!ret && updateCsv)
+            encoder->m_param->csvfpt = param_in->csvfpt;
+        return ret;
+    }
     bool isReconfigureRc = encoder->isReconfigureRc(encoder->m_latestParam, param_in);
     if ((encoder->m_reconfigure && !isReconfigureRc) || (encoder->m_reconfigureRc && isReconfigureRc)) /* Reconfigure in progress */
         return 1;
+    std::unique_ptr<x265_param, decltype(&PARAM_NS::x265_param_free)> save(PARAM_NS::x265_param_alloc(), PARAM_NS::x265_param_free);
+    if (!save)
+        return -1;
+#ifdef SVT_HEVC
+    if (!save->svtHevcParam)
+        return -1;
+#endif
     if (encoder->m_latestParam->rc.zoneCount || encoder->m_latestParam->rc.zonefileCount)
     {
         int zoneCount = encoder->m_latestParam->rc.zonefileCount ? encoder->m_latestParam->rc.zonefileCount : encoder->m_latestParam->rc.zoneCount;
-        save.rc.zones = x265_zone_alloc(zoneCount, !!encoder->m_latestParam->rc.zonefileCount);
+        save->rc.zones = x265_zone_alloc(zoneCount, !!encoder->m_latestParam->rc.zonefileCount);
+        if (!save->rc.zones)
+            return -1;
     }
-    x265_copy_params(&save, encoder->m_latestParam);
+    x265_copy_params(save.get(), encoder->m_latestParam);
+    FILE* const activeCsv = activeParam->csvfpt;
+    const bool savedReconfigureRc = encoder->m_reconfigureRc;
     int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);
     if (ret)
     {
         /* reconfigure failed, recover saved param set */
-        x265_copy_params(encoder->m_latestParam, &save);
-        x265_zone_free(&save);
+        x265_copy_params(encoder->m_latestParam, save.get());
+        encoder->m_reconfigureRc = savedReconfigureRc;
         ret = -1;
     }
     else
     {
+        encoder->m_latestParam->csvfpt = activeCsv;
         encoder->configure(encoder->m_latestParam);
         if (strlen(encoder->m_latestParam->scalingLists) && strcmp(encoder->m_latestParam->scalingLists, encoder->m_param->scalingLists))
         {
@@ -399,8 +428,9 @@ int x265_encoder_reconfig(x265_encoder* enc, x265_param* param_in)
             {
                 if (encoder->m_scalingList.parseScalingList(encoder->m_latestParam->scalingLists))
                 {
-                    x265_copy_params(encoder->m_latestParam, &save);
-                    x265_zone_free(&save);
+                    x265_copy_params(encoder->m_latestParam, save.get());
+                    encoder->m_reconfigureRc = savedReconfigureRc;
+                    encoder->m_param = activeParam;
                     return -1;
                 }
                 encoder->m_scalingList.setupQuantMatrices(encoder->m_param->internalCsp);
@@ -408,8 +438,9 @@ int x265_encoder_reconfig(x265_encoder* enc, x265_param* param_in)
             else
             {
                 x265_log(encoder->m_param, X265_LOG_ERROR, "Repeat headers is turned OFF, cannot reconfigure scalinglists\n");
-                x265_copy_params(encoder->m_latestParam, &save);
-                x265_zone_free(&save);
+                x265_copy_params(encoder->m_latestParam, save.get());
+                encoder->m_reconfigureRc = savedReconfigureRc;
+                encoder->m_param = activeParam;
                 return -1;
             }
         }
@@ -426,17 +457,23 @@ int x265_encoder_reconfig(x265_encoder* enc, x265_param* param_in)
                 x265_log(encoder->m_param, X265_LOG_WARNING, "Profile/Level/Tier has changed from %d/%d/%s to %d/%d/%s.Cannot reconfigure rate-control.\n",
                          saveVPS.ptl.profileIdc[0], saveVPS.ptl.levelIdc, saveVPS.ptl.tierFlag ? "High" : "Main", encoder->m_vps.ptl.profileIdc[0],
                          encoder->m_vps.ptl.levelIdc, encoder->m_vps.ptl.tierFlag ? "High" : "Main");
-                x265_copy_params(encoder->m_latestParam, &save);
+                x265_copy_params(encoder->m_latestParam, save.get());
                 memcpy(&encoder->m_vps.ptl, &saveVPS.ptl, sizeof(saveVPS.ptl));
-                encoder->m_reconfigureRc = false;
+                encoder->m_reconfigureRc = savedReconfigureRc;
+                if (changeQScaleMode)
+                {
+                    encoder->m_param = activeParam;
+                    return -1;
+                }
             }
         }
+        if (updateCsv)
+            encoder->m_param->csvfpt = param_in->csvfpt;
         encoder->printReconfigureParams();
     }
     /* Zones support modifying num of Refs. Requires determining level at each zone start*/
     if (encoder->m_param->rc.zonefileCount)
         determineLevel(*encoder->m_latestParam, encoder->m_vps);
-    x265_zone_free(&save);
     return ret;
 }
 

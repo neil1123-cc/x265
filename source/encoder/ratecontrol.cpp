@@ -2498,8 +2498,17 @@ double RateControl::tuneQScaleForGrain(double rcOverflow)
     return q;
 }
 
+static int resolveQScaleMode(const x265_param& param, int mode)
+{
+    if (mode >= 1 && mode <= 4)
+        return mode;
+    return (param.rc.cuTree && !param.rc.hevcAq) ? 1 : 2;
+}
+
 double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
 {
+    // Queued pictures keep the mode they received at input, even if a later picture is dispatched first.
+    const int qScaleMode = resolveQScaleMode(*m_param, curFrame->m_targetQScaleMode);
     double q;
     if (m_2pass)
     {
@@ -2603,14 +2612,14 @@ double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
 
         if (m_bRcReConfig && m_param->rc.rateControlMode == X265_RC_CRF)
         {
-            if (!m_2pass && m_param->rc.qScaleMode >= 2 && m_param->rc.qScaleMode <= 4)
+            if (!m_2pass && qScaleMode != 1)
             {
                 // This branch skips the short-term complexity update, and the entry may hold another frame's costs.
                 rce->coeffBits = (int)m_currentSatd;
                 rce->mvBits = 0;
                 rce->blurredComplexity = m_currentSatd / (CLIP_DURATION(m_frameDuration) / BASE_FRAME_DURATION);
             }
-            double qScale = getQScale(rce, m_rateFactorConstant);
+            double qScale = getQScale(rce, m_rateFactorConstant, qScaleMode);
             q = x265_qScale2qp(qScale);
         }
         double qScale = x265_qp2qScale(q);
@@ -2865,7 +2874,7 @@ double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
                         m_frameCountSeg[rce->sliceType]++;
                     }
                 }
-                q = getQScale(rce, m_rateFactorConstant);
+                q = getQScale(rce, m_rateFactorConstant, qScaleMode);
                 x265_zone* zone = getZone();
                 if (zone)
                 {
@@ -2879,7 +2888,7 @@ double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
             {
                 if (!m_param->rc.bStatRead)
                     checkAndResetABR(rce, false);
-                double initialQScale = getQScale(rce, m_wantedBitsWindow / m_cplxrSum);
+                double initialQScale = getQScale(rce, m_wantedBitsWindow / m_cplxrSum, qScaleMode);
                 x265_zone* zone = getZone();
                 if (zone)
                 {
@@ -3626,10 +3635,11 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 /* modify the bitrate curve from pass1 for one frame */
 double RateControl::getQScale(RateControlEntry *rce, double rateFactor)
 {
-    int mode = m_param->rc.qScaleMode;
-    if (mode <= 0 || mode > 4)
-        mode = (m_param->rc.cuTree && !m_param->rc.hevcAq) ? 1 : 2;
+    return getQScale(rce, rateFactor, resolveQScaleMode(*m_param, m_param->rc.qScaleMode));
+}
 
+double RateControl::getQScale(RateControlEntry *rce, double rateFactor, int mode)
+{
     // The estimates use the configured qcomp even when CU-tree sets m_qCompress to 1.
     const double exponent = 1 - m_param->rc.qCompress;
     double q;
