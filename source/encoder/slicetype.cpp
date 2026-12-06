@@ -1366,6 +1366,7 @@ void Lookahead::checkLookaheadQueue(int &frameCnt)
 void Lookahead::flush()
 {
     /* force slicetypeDecide to run until the input queue is empty */
+    ScopedLock lock(m_inputLock);
     m_fullQueueSize = 1;
     m_filled = true;
 }

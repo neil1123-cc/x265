@@ -534,7 +534,7 @@ jobs:
       if: matrix.target_cpu == 'x86-64'
       run: |
         ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x90:rate=24 -frames:v 12 -pix_fmt yuv420p smoke_raw.y4m
-        build/all/x265.exe --input smoke_raw.y4m --input-res 160x90 --fps 24 --frames 12 --output smoke_raw.hevc
+        python x265/.github/scripts/check_lookahead_flush.py --encoder build/all/x265.exe --input smoke_raw.y4m
         test -s smoke_raw.hevc
         ffprobe -v error -show_entries stream=codec_name,codec_type,width,height -select_streams v:0 -of default=noprint_wrappers=1 smoke_raw.hevc > smoke_raw_probe.txt
         grep -q "codec_name=hevc" smoke_raw_probe.txt
@@ -926,6 +926,13 @@ jobs:
       if: matrix.target_cpu == 'x86-64'
       run: |
         set -euo pipefail
+        for height in 64 128; do
+          prefix="smoke_sao_64x${height}"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=size=64x${height}:rate=24" -frames:v 12 -pix_fmt yuv420p "${prefix}.y4m"
+          build/all/x265.exe --input "${prefix}.y4m" --frames 12 --ctu 64 --sao --frame-threads 1 --pools none --no-wpp --no-progress --output "${prefix}.hevc"
+          ffmpeg -v error -xerror -i "${prefix}.hevc" -f null -
+          ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=noprint_wrappers=1 "${prefix}.hevc" | grep -qx 'nb_read_frames=12'
+        done
         for depth in 8 10 12; do
           pix_fmt=yuv420p
           if [ "$depth" != 8 ]; then
