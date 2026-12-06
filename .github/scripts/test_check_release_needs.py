@@ -10,9 +10,11 @@ CHECKER = Path(__file__).with_name('check_release_needs.py')
 BUILD_NEEDS = '''
   publish-release:
     needs:
+      - validate-ci-guardrails
       - cxx20-warning-scan
       - cxx20-gcc-compile-commands
       - cxx20-linux-gcc-compile-commands
+      - linux-clang-sanitizers
       - validate-deps-cache-suffix
       - build
     if: startsWith(github.ref, 'refs/tags/')
@@ -67,6 +69,8 @@ def main():
         build = root / 'build.yml'
         write_workflow(build, BUILD_NEEDS.replace('      - cxx20-linux-gcc-compile-commands\n', ''))
         expect_fail(run(build), 'publish-release missing needs: cxx20-linux-gcc-compile-commands')
+        write_workflow(build, BUILD_NEEDS.replace('      - linux-clang-sanitizers\n', ''))
+        expect_fail(run(build), 'publish-release missing needs: linux-clang-sanitizers')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

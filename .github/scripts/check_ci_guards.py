@@ -448,6 +448,28 @@ def validate_release_needs(repo_root):
     run_guard(repo_root, sys.executable, str(script))
 
 
+def validate_release_peer_gate(parsed, path, peer_workflow, gate_name, upload_name):
+    publish = workflow_jobs(parsed, path)['publish-release']
+    if publish.get('runs-on') != 'ubuntu-latest':
+        fail('publish-release must run on ubuntu-latest', path)
+    if publish.get('permissions') != {'actions': 'read', 'contents': 'write'}:
+        fail('publish-release must have Actions read and Contents write permissions', path)
+    if publish.get('concurrency') != {'group': 'x265-release-${{ github.ref }}', 'queue': 'max'}:
+        fail('publish-release must share a tag-specific release queue', path)
+
+    gate = workflow_step(parsed, path, 'publish-release', gate_name)
+    upload = workflow_step(parsed, path, 'publish-release', upload_name)
+    steps = publish['steps']
+    if steps.index(gate) + 1 != steps.index(upload):
+        fail('publish-release must verify the peer immediately before uploading', path)
+    if gate.get('if') != "github.event_name == 'push' && github.event.created" or gate.get('if') != upload.get('if'):
+        fail('publish-release must verify the peer for every new tag upload', path)
+    if gate.get('continue-on-error', False) is not False or gate.get('env') != {'GH_TOKEN': '${{ github.token }}'}:
+        fail('publish-release peer verification must use the workflow token and block on errors', path)
+    if gate.get('run') != f'python x265/.github/scripts/wait_for_release_peer.py {peer_workflow}':
+        fail('publish-release must verify the other workflow with the shared peer gate', path)
+
+
 def validate_compile_commands(repo_root):
     script = repo_root / Path('.github/scripts/check_compile_commands.py')
     test_script = repo_root / Path('.github/scripts/test_check_compile_commands.py')
@@ -5388,6 +5410,7 @@ def validate_required_snippets(repo_root, bash):
     release_step = workflow_step(build_profiling, build_profiling_path, 'publish-release', 'Release Profiling Artifacts')
     if release_step.get('if') != "github.event_name == 'push' && github.event.created":
         fail('Build Profiling must not overwrite assets when an existing tag moves', build_profiling_path)
+    validate_release_peer_gate(build_profiling, build_profiling_path, 'build.yml', 'Verify Build before release', 'Release Profiling Artifacts')
     profiling_release_asset_lines = shell_active_logical_lines(
         workflow_step_run(build_profiling, build_profiling_path, 'publish-release', 'Validate Profiling Release Assets')
     )
@@ -5879,11 +5902,10 @@ def validate_build_pr_fast_gate(repo_root):
         'Release artifacts require a numeric version tag',
     ):
         require_active_line_contains(validate_release_tag_lines, required, build_path, f'publish-release Validate Release Tag must include: {required}')
-    if 'linux-clang-sanitizers' in needs:
-        fail('publish-release must not depend on PR fast-gate sanitizer job', build_path)
-    for required in ('validate-ci-guardrails', 'cxx20-warning-scan', 'cxx20-gcc-compile-commands', 'cxx20-linux-gcc-compile-commands', 'validate-deps-cache-suffix', 'build'):
+    for required in ('validate-ci-guardrails', 'cxx20-warning-scan', 'cxx20-gcc-compile-commands', 'cxx20-linux-gcc-compile-commands', 'linux-clang-sanitizers', 'validate-deps-cache-suffix', 'build'):
         if required not in needs:
             fail(f'publish-release must depend on full-gate job: {required}', build_path)
+    validate_release_peer_gate(parsed, build_path, 'build-profiling.yml', 'Verify Profiling before release', 'Release Artifacts')
     print('Build PR fast-gate structure validated')
 
 
@@ -6076,7 +6098,11 @@ def validate_checkout_scope(repo_root):
     expect_sparse('cxx20-linux-gcc-compile-commands', common_sparse)
     expect_sparse('linux-clang-sanitizers', common_sparse)
     expect_sparse('build', common_sparse)
-    expect_sparse('publish-release', '.github/scripts/validate_release_assets.sh\n')
+    expect_sparse('publish-release', (
+        '.github/scripts/check_release_needs.py\n'
+        '.github/scripts/validate_release_assets.sh\n'
+        '.github/scripts/wait_for_release_peer.py\n'
+    ))
 
     release_checkout = workflow_step(parsed, path, 'publish-release', 'Checkout X265')
     if release_checkout.get('uses') != 'actions/checkout@v6':

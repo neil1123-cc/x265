@@ -1802,11 +1802,18 @@ jobs:
       - cxx20-warning-scan
       - cxx20-gcc-compile-commands
       - cxx20-linux-gcc-compile-commands
+      - linux-clang-sanitizers
       - validate-deps-cache-suffix
       - build
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: windows-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    concurrency:
+      group: x265-release-${{ github.ref }}
+      queue: max
+    permissions:
+      actions: read
+      contents: write
     steps:
     - name: Validate Release Tag
       shell: bash
@@ -1823,7 +1830,9 @@ jobs:
         fetch-depth: 1
         persist-credentials: false
         sparse-checkout: |
+          .github/scripts/check_release_needs.py
           .github/scripts/validate_release_assets.sh
+          .github/scripts/wait_for_release_peer.py
         sparse-checkout-cone-mode: false
 
     - name: Download Release Artifacts
@@ -1835,6 +1844,12 @@ jobs:
       shell: bash
       run: |
         bash x265/.github/scripts/validate_release_assets.sh release release-assets "${GITHUB_REF_NAME}"
+
+    - name: Verify Profiling before release
+      if: github.event_name == 'push' && github.event.created
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python x265/.github/scripts/wait_for_release_peer.py build-profiling.yml
 
     - name: Release Artifacts
       uses: softprops/action-gh-release@v3

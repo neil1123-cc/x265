@@ -4,7 +4,15 @@ import re
 from pathlib import Path
 
 REQUIRED_RELEASE_NEEDS = {
-    'build.yml': ('cxx20-warning-scan', 'cxx20-gcc-compile-commands', 'cxx20-linux-gcc-compile-commands', 'validate-deps-cache-suffix', 'build'),
+    'build.yml': (
+        'validate-ci-guardrails',
+        'cxx20-warning-scan',
+        'cxx20-gcc-compile-commands',
+        'cxx20-linux-gcc-compile-commands',
+        'linux-clang-sanitizers',
+        'validate-deps-cache-suffix',
+        'build',
+    ),
     'build-profiling.yml': ('build', 'validate-guardrails'),
 }
 REQUIRED_RELEASE_IF = {

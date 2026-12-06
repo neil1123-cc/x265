@@ -327,8 +327,14 @@ jobs:
   publish-release:
     needs: [build, validate-guardrails]
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: windows-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    concurrency:
+      group: x265-release-${{ github.ref }}
+      queue: max
+    permissions:
+      actions: read
+      contents: write
     steps:
     - name: Checkout X265
       uses: actions/checkout@v6
@@ -346,6 +352,12 @@ jobs:
       shell: bash
       run: |
         bash x265/.github/scripts/validate_release_assets.sh profiling release-assets "${GITHUB_REF_NAME}"
+
+    - name: Verify Build before release
+      if: github.event_name == 'push' && github.event.created
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python x265/.github/scripts/wait_for_release_peer.py build.yml
 
     - name: Release Profiling Artifacts
       uses: softprops/action-gh-release@v3
