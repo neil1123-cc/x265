@@ -6079,7 +6079,6 @@ def validate_pgo_fetch_scope(repo_root):
     parsed = load_yaml(repo_root, BUILD_WORKFLOW)
     active_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'build', 'Fetch PGO Profdata'))
     required_lines = (
-        'if [ "${CI_FULL_EVENT}" = \'true\' ]; then',
         'current_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"',
         'fetch_output=$(timeout 180s git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 fetch --quiet origin "$branch" --depth=1 2>&1)',
         'echo "::warning::PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"',
@@ -6127,14 +6126,12 @@ def validate_pgo_fetch_scope(repo_root):
         'if fetch_profdata "$target" "$target_cpu" "$target_branch" "$source_path" false; then',
         'echo "Falling back to x86-64 PGO profdata: target=${target} branch=${baseline_branch}"',
         'fetch_profdata "$target" x86-64 "$baseline_branch" "$source_path"',
-        'fetch_profdata_with_fallback 8b-lib x265.profdata || true',
-        'fetch_profdata_with_fallback 12b-lib x265.profdata || true',
-        'append_pgo_status 8b-lib skipped push "push path only consumes all-target profdata"',
-        'append_pgo_status 12b-lib skipped push "push path only consumes all-target profdata"',
         'fetch_profdata_with_fallback all x265.profdata || true',
     )
     for required in required_lines:
         require_active_line_contains(active_lines, required, path, f'Build workflow Fetch PGO Profdata must include: {required}')
+    if any('8b-lib' in line or '12b-lib' in line for line in active_lines):
+        fail('Build workflow Fetch PGO Profdata must only fetch all-target profdata', path)
     for index, line in enumerate(active_lines):
         if 'summary_note="metadata missing"' in line:
             tail = active_lines[index + 1:index + 10]
@@ -6322,29 +6319,18 @@ def validate_build_compile_scope(repo_root):
         'echo "Disabling Windows dependency features not installed in build-only push path"',
         '-DENABLE_LSMASH="${ENABLE_LSMASH}"',
         '-DUSE_MIMALLOC="${USE_MIMALLOC}"',
-        'build_representative_compile_smoke() {',
-        'run_ninja_retry_verbose 10b build/10b "$NPROC"',
-        'cp build/10b/x265.exe build/all/x265.exe',
-        'build_full_compile_matrix() {',
+        'CXX_FLAGS="${BASE_CXX_FLAGS}"',
+        'CXX_FLAGS_ALL="${BASE_CXX_FLAGS} ${PGO_ALL_FLAG}"',
         'run_ninja_retry_verbose 8b build/8b "$NINJA_JOBS_TRIPLE" &',
-        'run_ninja_retry_verbose 10b build/10b "$NINJA_JOBS_TRIPLE" &',
         'run_ninja_retry_verbose 12b build/12b "$NINJA_JOBS_TRIPLE" &',
-        'run_ninja_retry_verbose 8b-lib build/8b-lib "$NINJA_JOBS_PAIR" &',
-        'run_ninja_retry_verbose 12b-lib build/12b-lib "$NINJA_JOBS_PAIR" &',
         'run_ninja_retry_verbose all-8b-lib build/all-8b-lib "$NINJA_JOBS_PAIR" &',
         'run_ninja_retry_verbose all-12b-lib build/all-12b-lib "$NINJA_JOBS_PAIR" &',
         '"${ALL_BUILD_EXTRA_ARGS[@]}"',
         'run_ninja_retry_verbose all build/all',
-        'build_representative_compile_smoke',
-        'if [ "$FULL_COMPILE" = true ]; then',
-        'require_pgo_flag 8b-lib "$PGO_8B_LIB_FLAG"',
-        'require_pgo_flag 12b-lib "$PGO_12B_LIB_FLAG"',
-        'require_pgo_flag all "$PGO_ALL_FLAG"',
-        'build_full_compile_matrix',
-        'require_pgo_flag() {',
-        'echo "::error::Missing required PGO profdata for $label" >&2',
         ):
         require_active_line_contains(active_lines, required, build_path, f'Build workflow Compile X265 must include: {required}')
+    if any(re.search(r'\bbuild/(?:8b|12b)-lib\b', line) for line in active_lines):
+        fail('Build workflow Compile X265 must skip unshipped standalone PGO libraries', build_path)
 
     full_gate_index = require_single_line_index(
         active_lines,
@@ -6358,27 +6344,30 @@ def validate_build_compile_scope(repo_root):
         build_path,
         'Build workflow Compile X265 full matrix gate must close',
     )
-    full_call_indexes = [index for index, line in enumerate(active_lines) if line == 'build_full_compile_matrix']
-    if len(full_call_indexes) != 1:
-        fail('Build workflow Compile X265 full matrix must be called exactly once', build_path)
-    full_call_index = full_call_indexes[0]
-    if not full_gate_index < full_call_index < full_gate_end:
-        fail('Build workflow Compile X265 full matrix call must be inside FULL_COMPILE gate', build_path)
-    for required in (
-        'require_pgo_flag 8b-lib "$PGO_8B_LIB_FLAG"',
-        'require_pgo_flag 12b-lib "$PGO_12B_LIB_FLAG"',
-        'require_pgo_flag all "$PGO_ALL_FLAG"',
-    ):
-        matches = [index for index, line in enumerate(active_lines) if line == required]
-        if len(matches) != 1 or not full_gate_index < matches[0] < full_call_index:
-            fail(f'Build workflow Compile X265 must require PGO before full matrix: {required}', build_path)
+    expected_compile_gate = [
+        'if [ "$FULL_COMPILE" = true ]; then',
+        'if [ -z "$PGO_ALL_FLAG" ]; then',
+        'echo "::error::Missing required PGO profdata for all" >&2',
+        'exit 1',
+        'fi',
+        'build_full_compile_matrix',
+        'else',
+        'build_representative_compile_smoke',
+        'fi',
+    ]
+    if active_lines[full_gate_index:full_gate_end + 1] != expected_compile_gate:
+        fail('Build workflow Compile X265 must require all-target PGO for the full matrix and build the representative CLI only on the short path', build_path)
+    for entry in ('build_full_compile_matrix', 'build_representative_compile_smoke'):
+        require_single_command_prefix_index(
+            active_lines, (entry,), build_path, f'Build workflow Compile X265 must call {entry} exactly once',
+        )
 
-    representative_call_indexes = [index for index, line in enumerate(active_lines) if line == 'build_representative_compile_smoke']
-    if len(representative_call_indexes) != 1:
-        fail('Build workflow Compile X265 must always run representative compile smoke', build_path)
-    representative_call_index = representative_call_indexes[0]
-    if not representative_call_index < full_gate_index < full_call_index < full_gate_end:
-        fail('Build workflow Compile X265 must run representative compile smoke before gated full matrix', build_path)
+    single_depth_function_index = require_single_line_index(
+        active_lines,
+        'build_10bit_cli() {',
+        build_path,
+        'Build workflow Compile X265 must share the 10-bit CLI build',
+    )
     representative_function_index = require_single_line_index(
         active_lines,
         'build_representative_compile_smoke() {',
@@ -6391,9 +6380,31 @@ def validate_build_compile_scope(repo_root):
         build_path,
         'Build workflow Compile X265 must define full compile matrix',
     )
+    test_gate_index = require_line_containing_in_scope(
+        active_lines, 'if [ "$CPU" = "x86-64" ]; then',
+        single_depth_function_index, representative_function_index, build_path,
+        'Build workflow Compile X265 must build the 10-bit test harnesses only for x86-64',
+    )
+    if active_lines[test_gate_index + 1:test_gate_index + 4] != [
+        'enable_tests=ON',
+        'targets=(cli Mp4Test OutputStagingTest TestBench)',
+        'fi',
+    ]:
+        fail('Build workflow Compile X265 must enable all 10-bit test harnesses on x86-64', build_path)
     for required in (
-        '-DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL"',
-        'check_pgo_consume_commands build/10b "$PGO_ALL_FLAG" 60',
+        'local enable_tests=OFF',
+        '-DENABLE_TESTS="$enable_tests"',
+        '-DCMAKE_CXX_FLAGS="$cxx_flags"',
+        'check_pgo_consume_commands build/10b "$pgo_flag" 60',
+        'run_ninja_retry_verbose 10b build/10b "$jobs" "${targets[@]}"',
+    ):
+        require_line_containing_in_scope(
+            active_lines, required, single_depth_function_index, representative_function_index, build_path,
+            f'Build workflow Compile X265 10-bit CLI must include: {required}',
+        )
+    for required in (
+        'build_10bit_cli "$CXX_FLAGS_ALL" "$NPROC" "$PGO_ALL_FLAG"',
+        'cp build/10b/x265.exe build/all/x265.exe',
     ):
         require_line_containing_in_scope(
             active_lines,
@@ -6403,6 +6414,11 @@ def validate_build_compile_scope(repo_root):
             build_path,
             f'Build workflow Compile X265 representative smoke must include: {required}',
         )
+    require_line_containing_in_scope(
+        active_lines, 'build_10bit_cli "$CXX_FLAGS" "$NINJA_JOBS_TRIPLE" "" &',
+        full_function_index, full_gate_index, build_path,
+        'Build workflow Compile X265 full matrix must build the 10-bit CLI with release flags',
+    )
     print('Build compile scope validated')
 
 

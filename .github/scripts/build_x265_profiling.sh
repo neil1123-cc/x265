@@ -107,7 +107,7 @@ build_8b_lib_profile() {
     build/8b \
     -DENABLE_SHARED=OFF \
     -DCMAKE_CXX_FLAGS="$profiling_cxx_flags_with_cpu" \
-    -DCMAKE_EXE_LINKER_FLAGS=-flto=thin
+    -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
 }
 
 build_12b_lib_profile() {
@@ -118,7 +118,7 @@ build_12b_lib_profile() {
     -DMAIN12=ON \
     -DENABLE_SHARED=OFF \
     -DCMAKE_CXX_FLAGS="$profiling_cxx_flags_with_cpu" \
-    -DCMAKE_EXE_LINKER_FLAGS=-flto=thin
+    -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
 }
 
 build_all_profile() {
@@ -161,7 +161,7 @@ build_all_profile() {
     -DHIGH_BIT_DEPTH=ON \
     -DENABLE_SHARED=OFF \
     -DCMAKE_CXX_FLAGS="$profiling_cxx_flags_with_cpu" \
-    -DCMAKE_EXE_LINKER_FLAGS=-flto=thin
+    -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
   check_cxx20_commands_profiling build/10b "${profiling_check_args[@]}"
   ninja -C build/10b
   mv build/10b/x265.exe "build/10b/${output_name}"

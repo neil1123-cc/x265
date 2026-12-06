@@ -215,6 +215,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
         fi
 
+    - name: Cache Windows compilation
+      id: compiler-cache
+      uses: ./x265/.github/actions/cache-windows-build
+      with:
+        target-cpu: ${{ matrix.target_cpu }}
+        kind: profiling
+
     - name: Build 8b-lib Profiling Binaries
       uses: ./x265/.github/actions/build-x265-profiling
       with:
@@ -250,6 +257,19 @@ jobs:
     - name: Smoke, Package, and Verify All
       run: |
         TARGET_CPU="${{ matrix.target_cpu }}" bash x265/.github/scripts/profiling_smoke_package_verify.sh all
+
+    - name: Compiler cache statistics
+      if: always() && env.CCACHE_DIR != ''
+      run: ccache --show-stats --verbose
+
+    - name: Save compiler cache
+      if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          .ccache
+          .thinlto-cache
+        key: ${{ steps.compiler-cache.outputs.key }}
 
     - name: Set Package Version
       id: package_version

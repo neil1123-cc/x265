@@ -1397,8 +1397,6 @@ def build_step_requirements():
         )),
         ('build', 'Compile X265', (
             'check_cxx20_commands_pgo_consume "$build_dir" "$pgo_flag" --min-cpp-commands="$min_cpp_commands"',
-            'check_pgo_consume_commands build/8b-lib "$PGO_8B_LIB_FLAG" 50',
-            'check_pgo_consume_commands build/12b-lib "$PGO_12B_LIB_FLAG" 50',
             'check_pgo_consume_commands build/all-8b-lib "$PGO_ALL_FLAG" 50',
             'check_pgo_consume_commands build/all-12b-lib "$PGO_ALL_FLAG" 50',
             'check_pgo_consume_commands build/all "$PGO_ALL_FLAG" 60',

@@ -116,7 +116,7 @@ runs:
     - name: Cache FFmpeg
       if: inputs.use-ffmpeg == 'true'
       id: cache-ffmpeg
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
         path: ffmpeg-install
         key: ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }}
@@ -233,6 +233,7 @@ runs:
           mingw-w64-clang-x86_64-python
           mingw-w64-clang-x86_64-cmake
           mingw-w64-clang-x86_64-ninja
+          mingw-w64-clang-x86_64-ccache
           mingw-w64-clang-x86_64-llvm
           ${{ inputs.extra-msys2-packages }}
 
@@ -375,6 +376,13 @@ runs:
         if [ -x /clang64/bin/ffprobe ]; then
           /clang64/bin/ffprobe -hide_banner -version | head -1
         fi
+
+    - name: Save verified FFmpeg cache
+      if: inputs.use-ffmpeg == 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ffmpeg-install
+        key: ${{ steps.cache-ffmpeg.outputs.cache-primary-key }}
 
     - name: Compile mimalloc
       if: inputs.use-mimalloc == 'true'
