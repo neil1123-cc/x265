@@ -1,0 +1,124 @@
+name: PGO Timing Diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Successful PGO run containing the all-bit-depth tool bundle
+        required: true
+        type: string
+      source_attempt:
+        description: Tool bundle generation attempt
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: pgo-timing-diagnostic
+  cancel-in-progress: false
+
+jobs:
+  isolated:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: pgo-tools-${{ inputs.source_run }}-${{ inputs.source_attempt }}
+          path: pgo-tools
+      - name: Verify diagnostic tests and prepare identical clips
+        run: |
+          set -euo pipefail
+          python -B .github/scripts/test_benchmark_pgo.py
+          python -B .github/scripts/benchmark_pgo.py prepare pgo-tools pgo-clips
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pgo-timing-clips
+          path: pgo-clips/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Record runner and process capacity
+        run: |
+          pwsh -NoProfile -Command '
+          @{
+            processors = @(Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed)
+            logical_processors = [Environment]::ProcessorCount
+            affinity = (Get-Process -Id $PID).ProcessorAffinity.ToInt64()
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            processor_identifier = $env:PROCESSOR_IDENTIFIER
+          } | ConvertTo-Json -Depth 4 | Tee-Object -FilePath benchmark-host.json
+          '
+      - name: Measure all depths on one isolated runner
+        run: python -B .github/scripts/benchmark_pgo.py run pgo-tools pgo-clips benchmark-results --order 8,10,12
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pgo-timing-isolated
+          path: |
+            benchmark-results/
+            benchmark-host.json
+          retention-days: 7
+          if-no-files-found: error
+
+  concurrent:
+    needs: isolated
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['8,10,12', '10,12,8', '12,8,10']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: pgo-tools-${{ inputs.source_run }}-${{ inputs.source_attempt }}
+          path: pgo-tools
+      - uses: actions/download-artifact@v7
+        with:
+          name: pgo-timing-clips
+          path: pgo-clips
+      - name: Record runner and process capacity
+        run: |
+          pwsh -NoProfile -Command '
+          @{
+            processors = @(Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed)
+            logical_processors = [Environment]::ProcessorCount
+            affinity = (Get-Process -Id $PID).ProcessorAffinity.ToInt64()
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            processor_identifier = $env:PROCESSOR_IDENTIFIER
+          } | ConvertTo-Json -Depth 4 | Tee-Object -FilePath benchmark-host.json
+          '
+      - name: Measure every depth with concurrent runners
+        env:
+          DEPTH_ORDER: ${{ matrix.order }}
+        run: python -B .github/scripts/benchmark_pgo.py run pgo-tools pgo-clips benchmark-results --order "$DEPTH_ORDER"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pgo-timing-concurrent-${{ matrix.order }}
+          path: |
+            benchmark-results/
+            benchmark-host.json
+          retention-days: 7
+          if-no-files-found: error
