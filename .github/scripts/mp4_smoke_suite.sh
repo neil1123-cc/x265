@@ -122,8 +122,9 @@ smoke_mp4_vui() {
 }
 
 smoke_mp4_conformance_window() {
+  # Keep the default depth: build/all may contain the representative 10-bit-only CLI.
   make_y4m smoke_crop.y4m 24 4 yuv420p 320x180
-  build/all/x265.exe --input smoke_crop.y4m --input-res 320x180 --fps 24 --frames 4 --bframes 0 --min-cu-size 16 --output-depth 8 --sar 4:3 --output smoke_crop.mp4
+  build/all/x265.exe --input smoke_crop.y4m --input-res 320x180 --fps 24 --frames 4 --bframes 0 --min-cu-size 16 --sar 4:3 --output smoke_crop.mp4
   probe_mp4 smoke_crop smoke_crop.mp4 flags
   assert_common_mp4 smoke_crop 320 180 yuv420p 24/1 4 1/24000
   ffprobe -v error -nofind_stream_info -select_streams v:0 -show_entries stream=width,height -of default=noprint_wrappers=1 smoke_crop.mp4 > smoke_crop_dimensions.txt
@@ -135,7 +136,7 @@ smoke_mp4_conformance_window() {
   assert_duration_window smoke_crop 0.16 0.18
 
   make_y4m smoke_crop_both.y4m 24 4 yuv420p 318x178
-  build/all/x265.exe --input smoke_crop_both.y4m --input-res 318x178 --fps 24 --frames 4 --bframes 0 --min-cu-size 16 --output-depth 8 --output smoke_crop_both.mp4
+  build/all/x265.exe --input smoke_crop_both.y4m --input-res 318x178 --fps 24 --frames 4 --bframes 0 --min-cu-size 16 --output smoke_crop_both.mp4
   probe_mp4 smoke_crop_both smoke_crop_both.mp4 flags
   assert_common_mp4 smoke_crop_both 318 178 yuv420p 24/1 4 1/24000
   ffprobe -v error -nofind_stream_info -select_streams v:0 -show_entries stream=width,height -of default=noprint_wrappers=1 smoke_crop_both.mp4 > smoke_crop_both_dimensions.txt
