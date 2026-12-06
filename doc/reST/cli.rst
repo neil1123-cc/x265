@@ -1418,6 +1418,18 @@ if they are not explicitly set.
 
 	**Range of values:** 0 .. 5.0
 
+.. option:: --psy-iscale <integer>
+.. option:: --psy-pscale <integer>
+.. option:: --psy-bscale <integer>
+
+	Scale :option:`--psy-rd` for I, P, and B slices respectively, in units
+	of 1/256. Defaults are 96, 256, and 300. A value of 0 disables the
+	psy-RD term for that slice type. The existing reduction at high QP
+	still applies. These settings are specific to each encoder instance
+	and are selected when the encoder is opened.
+
+	**Range of values:** 0 to 300.
+
 .. option:: --psy-rdoq <float>
 
 	Influence rate distortion optimized quantization by favoring higher
@@ -1755,10 +1767,28 @@ Quality, rate control and rate distortion options
 
 .. option:: --aq-bias-strength <float>
 
-	Adjust the strength of dark scene bias in AQ modes 3 and 5. Setting this
-	to 0 will disable the dark scene bias, meaning modes will be equivalent to
-	their unbiased counterparts (2 and 4).
-	Default 1.0.
+	Scale the dark-scene bias in AQ modes 3 and 5. Default 1.0. Setting
+	this to 0 removes the bias, matching modes 2 and 4 respectively when
+	all other options are equal.
+
+	**Range of values:** 0.0 to 3.0.
+
+.. option:: --aq-fast-edge, --no-aq-fast-edge
+
+	Skip the 5x5 Gaussian blur before edge detection in AQ modes 4 and 5.
+	This reduces edge analysis work and can change AQ offsets and edge-based
+	:option:`--rskip` 2 decisions. It has no effect with :option:`--hevc-aq`.
+	Disabled by default.
+
+.. option:: --limit-aq1, --no-limit-aq1
+.. option:: --limit-aq1-strength <float>
+
+	Limit each block's AQ offset in modes 2 through 5 to the smaller of
+	that mode's offset and the AQ1 offset calculated with
+	``limit-aq1-strength``. This happens before HDR10 adjustments and
+	internal per-block quantization offsets. Disabled by default;
+	limit-aq1-strength defaults to 1.0, with a range of 0.0 to 3.0.
+	Not applicable to HEVC AQ.
 
 .. option:: --sbrc, --no-sbrc
 
@@ -1796,6 +1826,11 @@ Quality, rate control and rate distortion options
 	the inclusive range [maxCUSize, minCUSize].
 	Default: 32
 
+	When upgrading from a build affected by the 8x8 grid bug, rerun the
+	first pass and regenerate saved analysis data containing CU QP offsets
+	for ``--qg-size 8`` encodes if the coded width or height after padding
+	is not a multiple of 16 or if ``--aq-motion`` was enabled.
+
 .. option:: --cutree, --no-cutree
 
 	Enable the use of lookahead's lowres motion vector fields to
@@ -1805,6 +1840,27 @@ Quality, rate control and rate distortion options
 	blocks which are quickly changed and are not referenced are given
 	less bits. This tends to improve detail in the backgrounds of video
 	with less detail in areas of high motion. Default enabled
+
+.. option:: --cutree-minqpoffs <float>
+.. option:: --cutree-maxqpoffs <float>
+
+	Limit the signed QP adjustment added by CU-tree, before it is combined
+	with the AQ offset. Negative values lower QP. Defaults are -69 and 69;
+	the minimum may range from -69 to 0, and the maximum from 0 to 69.
+	For example, a minimum of 0 prevents CU-tree from lowering QP.
+	With ordinary AQ, multi-pass encoding reuses the CU-tree offsets saved
+	in the first pass. Set these limits in the first pass; changing them or correcting
+	offsets saved by older versions requires rerunning that pass.
+
+.. option:: --qscale-mode <0|1|2|3|4>
+
+	Select the base qscale calculation used by rate control. Default 0
+	preserves automatic selection: frame duration with CU-tree unless
+	HEVC AQ is enabled, and blurred complexity otherwise. Mode 1 forces
+	the duration calculation, mode 2 forces complexity, and modes 3 and 4
+	use the smaller and larger result respectively. Both calculations
+	use :option:`--qcomp`. This does not disable CU-tree's block offsets
+	or the subsequent rate-control adjustments, and has no effect in CQP.
 
 .. option:: --pass <integer>
 

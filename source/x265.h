@@ -1789,6 +1789,9 @@ typedef struct x265_param
         /* Sets the bias towards dark scenes in AQ modes 3 and 5. */
         double    aqBiasStrength;
 
+        /* Skip Gaussian blur before edge detection in AQ modes 4 and 5. Default: disabled. */
+        int       aqFastEdge;
+
         /* Sets the aq-strength aq-mode 1 when limit-aq1 is enabled. Valid only if
          * limit-aq1 is enabled. Default value: 1.0. Acceptable values between 0.0 and 3.0 */
         double    limitAq1Strength;

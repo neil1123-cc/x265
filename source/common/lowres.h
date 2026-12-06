@@ -194,7 +194,7 @@ struct Lowres : public ReferencePlanes
     MV*       lowresMcstfMvs[2][4];
     uint32_t  maxBlocksInRow;
     uint32_t  maxBlocksInCol;
-    uint32_t  maxBlocksInRowFullRes;
+    uint32_t  maxBlocksInRowFullRes; // Actual 8x8 grid, excluding lowres padding.
     uint32_t  maxBlocksInColFullRes;
 
     /* Hierarchical Motion Estimation */
@@ -209,8 +209,8 @@ struct Lowres : public ReferencePlanes
     int       bframes;
 
     /* rate control / adaptive quant data */
-    double*   qpAqOffset;      // AQ QP offset values for each 16x16 CU
-    double*   qpCuTreeOffset;  // cuTree QP offset values for each 16x16 CU
+    double*   qpAqOffset;      // AQ offsets on the actual 8x8 or 16x16 block grid.
+    double*   qpCuTreeOffset;  // CU-tree offsets on the same grid as qpAqOffset.
     double*   qpAqMotionOffset;
     int*      invQscaleFactor;    // qScale values for qp Aq Offsets
     int*      invQscaleFactor8x8; // temporary buffer for qg-size 8
@@ -253,6 +253,18 @@ struct Lowres : public ReferencePlanes
     bool create(x265_param* param, PicYuv *origPic, uint32_t qgSize);
     void destroy(x265_param* param);
     void init(PicYuv *origPic, int poc);
+
+    void getQG8x8Indices(int cuX, int cuY, int indices[4]) const
+    {
+        const int stride = maxBlocksInRowFullRes;
+        const int right = cuX * 2 + 1 < stride ? 1 : 0;
+        const int bottom = cuY * 2 + 1 < (int)maxBlocksInColFullRes ? stride : 0;
+        // Repeat edge blocks so a four-term average includes only valid image blocks.
+        indices[0] = cuX * 2 + cuY * 2 * stride;
+        indices[1] = indices[0] + right;
+        indices[2] = indices[0] + bottom;
+        indices[3] = indices[2] + right;
+    }
 };
 }
 

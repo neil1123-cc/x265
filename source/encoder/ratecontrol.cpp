@@ -2031,6 +2031,13 @@ double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
 
         if (m_bRcReConfig && m_param->rc.rateControlMode == X265_RC_CRF)
         {
+            if (!m_2pass && m_param->rc.qScaleMode >= 2 && m_param->rc.qScaleMode <= 4)
+            {
+                // This branch skips the short-term complexity update, and the entry may hold another frame's costs.
+                rce->coeffBits = (int)m_currentSatd;
+                rce->mvBits = 0;
+                rce->blurredComplexity = m_currentSatd / (CLIP_DURATION(m_frameDuration) / BASE_FRAME_DURATION);
+            }
             double qScale = getQScale(rce, m_rateFactorConstant);
             q = x265_qScale2qp(qScale);
         }
@@ -3030,58 +3037,27 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 /* modify the bitrate curve from pass1 for one frame */
 double RateControl::getQScale(RateControlEntry *rce, double rateFactor)
 {
-    /* Kyouko mod: qScaleMode explanation
-     *
-     * qScaleMode controls how rate control estimates the quantizer scale (qScale):
-     *
-     * Mode 0 (default): Respects cuTree and hevcAq interaction
-     *   - cuTree=1 && hevcAq=0: Use frame duration (official cuTree behavior)
-     *   - Otherwise: Use frame complexity
-     *
-     * Mode 1: Force frame duration estimation
-     *   - Always uses frame duration regardless of cuTree/hevcAq
-     *   - Same as official cuTree behavior but explicit
-     *
-     * Mode 2: Force complexity estimation
-     *   - Always uses frame complexity regardless of cuTree/hevcAq
-     *   - WARNING: Overrides cuTree's default behavior!
-     *
-     * Mode 3: min(duration, complexity)
-     *   - Takes the more conservative (lower qScale = higher quality) approach
-     *
-     * Mode 4: max(duration, complexity)
-     *   - Takes the more aggressive (higher qScale = lower quality) approach
-     *
-     * Frame duration estimation:
-     *   q = (base_duration / frame_duration) ^ (1 - qCompress)
-     *   - Better for VBR with variable frame rates
-     *   - Default for cuTree
-     *
-     * Frame complexity estimation:
-     *   q = blurredComplexity ^ (1 - qCompress)
-     *   - Better for consistent quality across content complexity
-     *   - Default for hevcAq and non-cuTree modes
-     */
+    int mode = m_param->rc.qScaleMode;
+    if (mode <= 0 || mode > 4)
+        mode = (m_param->rc.cuTree && !m_param->rc.hevcAq) ? 1 : 2;
+
+    // The estimates use the configured qcomp even when CU-tree sets m_qCompress to 1.
+    const double exponent = 1 - m_param->rc.qCompress;
     double q;
-    if (m_param->rc.qScaleMode == 3 || m_param->rc.qScaleMode == 4)
-    {
-        // Scale and units are obtained from rateNum and rateDenom for videos with fixed frame rates.
-        double timescale = (double)m_param->fpsDenom / (2 * m_param->fpsNum);
-        double q1 = pow(BASE_FRAME_DURATION / CLIP_DURATION(2 * timescale), 1 - m_param->rc.qCompress);
-        double q2 = pow(rce->blurredComplexity, 1 - m_param->rc.qCompress);
-        if (m_param->rc.qScaleMode == 3)
-            q = X265_MIN(q1, q2);
-        else
-            q = X265_MAX(q1, q2);
-    }
-    else if (m_param->rc.qScaleMode == 1 || (m_param->rc.cuTree && !m_param->rc.hevcAq && m_param->rc.qScaleMode == 0))
-    {
-        // Scale and units are obtained from rateNum and rateDenom for videos with fixed frame rates.
-        double timescale = (double)m_param->fpsDenom / (2 * m_param->fpsNum);
-        q = pow(BASE_FRAME_DURATION / CLIP_DURATION(2 * timescale), 1 - m_param->rc.qCompress);
-    }
+
+    if (mode == 2)
+        q = std::pow(rce->blurredComplexity, exponent);
     else
-        q = pow(rce->blurredComplexity, 1 - m_param->rc.qCompress);
+    {
+        // Scale and units are obtained from rateNum and rateDenom for videos with fixed frame rates.
+        double timescale = (double)m_param->fpsDenom / (2.0 * m_param->fpsNum);
+        q = std::pow(BASE_FRAME_DURATION / CLIP_DURATION(2 * timescale), exponent);
+        if (mode == 3 || mode == 4)
+        {
+            const double complexityQScale = std::pow(rce->blurredComplexity, exponent);
+            q = mode == 3 ? X265_MIN(q, complexityQScale) : X265_MAX(q, complexityQScale);
+        }
+    }
 
     // avoid NaN's in the Rceq
     if (rce->coeffBits + rce->mvBits == 0)

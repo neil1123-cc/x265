@@ -36,6 +36,11 @@
 
 using namespace X265_NS;
 
+// Release_4.1 logging expects the executable to supply this counter.
+volatile int numErrorsDuringEncoding;
+
+bool testEncoderParams();
+
 const char* lumaPartStr[NUM_PU_SIZES] =
 {
     "  4x4", "  8x8", "16x16", "32x32", "64x64",
@@ -85,7 +90,7 @@ void do_help()
     printf("x265 optimized primitive testbench\n\n");
     printf("usage: TestBench [--cpuid CPU] [--testbench BENCH] [--nobench] [--help]\n\n");
     printf("       CPU is comma separated SIMD arch list, example: SSE4,AVX\n");
-    printf("       BENCH is one of (pixel,transforms,interp,intrapred)\n\n");
+    printf("       BENCH is one of (pixel,transforms,interp,intrapred,param)\n\n");
     printf("       --nobench disables running benchmarks, only run correctness tests\n\n");
     printf("By default, the test bench will test all benches on detected CPU architectures\n");
     printf("Options and testbench name may be truncated.\n");
@@ -172,6 +177,13 @@ int main(int argc, char *argv[])
     memset(&cprim, 0, sizeof(EncoderPrimitives));
     setupCPrimitives(cprim);
     setupAliasPrimitives(cprim);
+
+    if (!testname || !strncmp(testname, "param", strlen(testname)))
+    {
+        memcpy(&primitives, &cprim, sizeof(EncoderPrimitives));
+        if (!testEncoderParams())
+            return 1;
+    }
 
     struct test_arch_t
     {

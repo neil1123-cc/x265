@@ -1628,6 +1628,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 inFrame[layer]->m_lowres.bScenecut = false;
                 inFrame[layer]->m_lowres.satdCost = (int64_t)-1;
                 inFrame[layer]->m_lowresInit = false;
+                inFrame[layer]->m_gaussianPicValid = false;
                 inFrame[layer]->m_isInsideWindow = 0;
                 inFrame[layer]->m_tempLayer = 0;
                 inFrame[layer]->m_sameLayerRefPic = 0;
@@ -2573,7 +2574,7 @@ int Encoder::reconfigureParam(x265_param* encParam, x265_param* param)
         encParam->rc.aqMode = param->rc.aqMode;
         encParam->rc.aqStrength = param->rc.aqStrength;
         encParam->rc.limitAq1 = param->rc.limitAq1;
-        encParam->rc.aqStrength = param->rc.aqStrength;
+        encParam->rc.aqFastEdge = param->rc.aqFastEdge;
         encParam->rc.aqBiasStrength = param->rc.aqBiasStrength;
         encParam->rc.limitAq1Strength = param->rc.limitAq1Strength;
         encParam->noiseReductionInter = param->noiseReductionInter;
@@ -3763,6 +3764,7 @@ void Encoder::configureZone(x265_param *p, x265_param *zone)
         p->rc.aqStrength = zone->rc.aqStrength;
         p->rc.aqBiasStrength = zone->rc.aqBiasStrength;
         p->rc.limitAq1Strength = zone->rc.limitAq1Strength;
+        p->rc.aqFastEdge = zone->rc.aqFastEdge;
         p->noiseReductionInter = zone->noiseReductionInter;
         p->noiseReductionIntra = zone->noiseReductionIntra;
 

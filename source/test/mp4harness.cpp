@@ -11,6 +11,9 @@
 
 #include <cstdio>
 
+// Release_4.1 logging expects the executable to supply this counter.
+volatile int numErrorsDuringEncoding;
+
 static unsigned flushCalls;
 
 static int recordUnexpectedFlush(lsmash_root_t*, uint32_t, uint32_t)

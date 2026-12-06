@@ -155,6 +155,7 @@ public:
     /* aq-mode 4 : Gaussian, edge and theta frames for edge information */
     pixel*                 m_edgePic;
     pixel*                 m_gaussianPic;
+    bool                   m_gaussianPicValid;
     pixel*                 m_thetaPic;
 
     /* edge bit plane for rskips 2 and 3 */
