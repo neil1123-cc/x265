@@ -470,8 +470,42 @@ namespace X265_NS {
                     result = 3;
         }
         for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+        {
+            PassEncoder* enc = m_passEnc ? m_passEnc[pass] : nullptr;
+            if (isInterrupted())
+                result = 4;
+            if (enc && enc->m_encoder && enc->m_encoder->m_cliFinishStats &&
+                !enc->m_encoder->m_cliFinishStats(enc->m_encoder, result ? x265_encoder::STATS_DISCARD : x265_encoder::STATS_CLOSE) && !result)
+                result = 3;
+        }
+        for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+        {
+            PassEncoder* enc = m_passEnc ? m_passEnc[pass] : nullptr;
+            if (isInterrupted())
+                result = 4;
+            if (enc && enc->m_encoder && enc->m_encoder->m_cliFinishStats)
+            {
+                if (!result && !enc->m_cliopt.stagedStats[0].empty() &&
+                    !enc->m_encoder->m_cliMoveStats(enc->m_encoder, enc->m_cliopt.stagedStats[0].c_str(),
+                                                   enc->m_cliopt.stagedStats[1].c_str()))
+                    result = 3;
+                if (!enc->m_encoder->m_cliFinishStats(enc->m_encoder, x265_encoder::STATS_DISCARD) && !result)
+                    result = 3;
+            }
+        }
+        for (uint8_t pass = 0; pass < m_numEncodes; pass++)
             if (m_passEnc && m_passEnc[pass])
+            {
+                if (x265_encoder* encoder = m_passEnc[pass]->m_encoder)
+                {
+                    if (!result && encoder->m_cliFinishStats &&
+                        !encoder->m_cliFinishStats(encoder, x265_encoder::ANALYSIS_FINISH))
+                        result = 3;
+                    if (result)
+                        encoder->m_cliDiscardAnalysis = true;
+                }
                 m_passEnc[pass]->destroy();
+            }
         x265_cleanup(); /* Free library singletons */
 #if ENABLE_MULTIVIEW
         if(m_numInputViews != 0 && m_inputPicBuffer)
@@ -754,12 +788,15 @@ namespace X265_NS {
             return -1;
         }
 
+        m_encoder->m_cliStatsDeferred = true;
+
         /* get the encoder parameters post-initialization */
         m_cliopt.api->encoder_parameters(m_encoder, m_param);
 
         m_cliopt.output->setEncoderParam(m_param);
         if (m_cliopt.output->isFail())
         {
+            m_encoder->m_cliDiscardAnalysis = true;
             m_cliopt.api->encoder_close(m_encoder);
             m_encoder = nullptr;
             rollbackInputHelper();

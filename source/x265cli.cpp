@@ -29,6 +29,13 @@
 #include "abrEncApp.h"
 #include "svt.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
 #define START_CODE 0x00000001
 #define START_CODE_BYTES 4
 
@@ -36,6 +43,65 @@
 namespace X265_NS {
 #endif
 
+#if _WIN32
+    static bool ordinaryStatsComponent(const std::wstring& name)
+    {
+        if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
+            name.find_first_of(L":<>\"|?*") != std::wstring::npos ||
+            std::any_of(name.begin(), name.end(), [](wchar_t ch) { return ch < L' '; }))
+            return false;
+
+        auto stem = name.substr(0, name.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ')
+            stem.pop_back();
+        for (auto& ch : stem)
+            if (ch >= L'a' && ch <= L'z')
+                ch -= L'a' - L'A';
+        if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" ||
+            stem == L"CONIN$" || stem == L"CONOUT$" || stem == L"CLOCK$")
+            return false;
+        return stem.size() != 4 || (stem.compare(0, 3, L"COM") != 0 && stem.compare(0, 3, L"LPT") != 0) ||
+            std::wcschr(L"0123456789\u00B9\u00B2\u00B3", stem.back()) == nullptr;
+    }
+
+    static std::string relativeStatsPath(const char* filename)
+    {
+        namespace fs = std::filesystem;
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, filename, -1, nullptr, 0))
+            return {};
+        fs::path path = fs::u8path(filename);
+        const auto name = path.native();
+        if (name.compare(0, 8, LR"(\\?\UNC\)") == 0)
+            path = LR"(\\)" + name.substr(8);
+        else if (name.compare(0, 4, LR"(\\?\)") == 0)
+        {
+            if (name.size() < 7 || name[5] != L':' || name[6] != L'\\')
+                return {};
+            path = name.substr(4);
+        }
+        else if (name.compare(0, 4, LR"(\\.\)") == 0)
+            return {};
+        path.make_preferred();
+        if (!path.is_absolute() || path != path.lexically_normal())
+            return {};
+        for (const auto& component : path.relative_path())
+            if (!ordinaryStatsComponent(component.native()))
+                return {};
+
+        std::error_code error;
+        const auto cwd = fs::current_path(error);
+        if (error)
+            return {};
+        const auto relative = path.lexically_relative(cwd);
+        if (relative.empty())
+            return {};
+        // Avoid silently changing the destination when it has special Windows path syntax.
+        const auto resolved = fs::absolute(relative, error);
+        if (error || resolved != path)
+            return {};
+        return relative.u8string();
+    }
+#endif
     static void printVersion(x265_param *param, const x265_api* api)
     {
         x265_log(param, X265_LOG_INFO, "HEVC encoder version %s\n", api->version_str);
@@ -56,6 +122,7 @@ namespace X265_NS {
         H0("\nExecutable Options:\n");
         H0("-h/--help                        Show this help text and exit\n");
         H0("   --fullhelp                    Show all options and exit\n");
+        H0("   --with-output-lock FILE... -- PROGRAM ARGS...  Read transactional outputs while holding their directory locks\n");
         H0("-V/--version                     Show version info and exit\n");
         H0("\nOutput Options:\n");
         H0("-o/--output <filename>           Bitstream output file name\n");
@@ -602,27 +669,29 @@ namespace X265_NS {
         double fps = elapsed > 0 ? frameNum * 1000000. / elapsed : 0;
         float bitrate = 0.008f * totalbytes * (param->fpsNum / param->fpsDenom) / ((float)frameNum);
 
-        int eta, eta_hh = 0, eta_mm = 0, eta_ss = 0, fps_prec, bitrate_prec, file_prec, estsz_prec = 0;
+        int eta = 0, eta_hh = 0, eta_mm = 0, eta_ss = 0, fps_prec, bitrate_prec, file_prec, estsz_prec = 0;
         double percentage = 0., estsz = 0., file_num, estsz_num = 0.;
         const char *file_unit, *estsz_unit = "";
+        const uint32_t progressFrames = param->chunkEnd ? param->chunkEnd : param->totalFrames;
         fps_prec = fps > 999.5 ? 0 : fps > 99.5 ? 1 : fps > 9.95 ? 2 : 3;
         bitrate_prec = bitrate > 9999.5 ? 0 : bitrate > 999.5 ? 1 : 2;
         file_prec = totalbytes < 1048576000 ? 2 : totalbytes < 10485760000 ? 1 : 0;
         file_num = totalbytes < 1048576 ? (double)totalbytes / 1024. : (double)totalbytes / 1048576.;
         file_unit = totalbytes < 1048576 ? "K" : "M";
-        if (framesToBeEncoded)
+        if (expectedFrames)
         {
-            eta = (int)(elapsed * (framesToBeEncoded - frameNum) / ((int64_t)frameNum * 1000000));
-            percentage = 100. * frameNum / (param->chunkEnd ? param->chunkEnd : param->totalFrames);
+            const uint32_t remainingFrames = expectedFrames - X265_MIN(expectedFrames, frameNum);
+            eta = (int)(elapsed * remainingFrames / ((int64_t)frameNum * 1000000));
+            percentage = progressFrames ? 100. * frameNum / progressFrames : 0.;
             eta_hh = eta / 3600;
             eta_mm = (eta / 60) % 60;
             eta_ss = eta % 60;
-            estsz = (double)totalbytes * framesToBeEncoded / (frameNum * 1024.);
+            estsz = (double)totalbytes * expectedFrames / (frameNum * 1024.);
             estsz_prec = estsz < 1024000 ? 2 : estsz < 10240000 ? 1 : 0;
             estsz_num = estsz < 1024 ? estsz : estsz / 1024;
             estsz_unit = estsz < 1024 ? "K" : "M";
             snprintf(buf, sizeof(buf), "x265 [%.1f%%] %d/%d frames, %.*f fps, %.*f kb/s, %.*f %sB, eta %d:%02d:%02d, est.size %.*f %sB",
-                percentage, frameNum, (param->chunkEnd ? param->chunkEnd : param->totalFrames), fps_prec, fps, bitrate_prec, bitrate,
+                percentage, frameNum, progressFrames, fps_prec, fps, bitrate_prec, bitrate,
                 file_prec, file_num, file_unit,
                 eta_hh, eta_mm, eta_ss,
                 estsz_prec, estsz_num, estsz_unit);
@@ -634,9 +703,9 @@ namespace X265_NS {
 
         if (updateConsole)
         {
-            if (param->bStylish && framesToBeEncoded)
-                fprintf(stderr, "\rx265 [%5.1f%%] %d/%d %.*f fps %.*f kb/s eta %d:%02d:%02d   ",
-                    percentage, frameNum, (param->chunkEnd ? param->chunkEnd : param->totalFrames), fps_prec, fps, bitrate_prec, bitrate,
+            if (param->bStylish && expectedFrames)
+                std::fprintf(stderr, "\rx265 [%5.1f%%] %d/%d %.*f fps %.*f kb/s eta %d:%02d:%02d   ",
+                    percentage, frameNum, progressFrames, fps_prec, fps, bitrate_prec, bitrate,
                     eta_hh, eta_mm, eta_ss);
             else
                 fprintf(stderr, "%s       \r", buf + 5);
@@ -652,8 +721,8 @@ namespace X265_NS {
             {
                 fprintf(progressfp,
                     "{\"frame\":%u,\"frames\":%u,\"fps\":%.*f,\"bitrate\":%.*f,\"size_bytes\":%.0f,\"progress\":%.4f,\"eta_seconds\":%d}\n",
-                    frameNum, (param->chunkEnd ? param->chunkEnd : param->totalFrames), fps_prec, fps, bitrate_prec, bitrate,
-                    (double)totalbytes, framesToBeEncoded ? percentage / 100.0 : 0.0, framesToBeEncoded ? eta : 0);
+                    frameNum, progressFrames, fps_prec, fps, bitrate_prec, bitrate,
+                    (double)totalbytes, expectedFrames ? percentage / 100.0 : 0.0, expectedFrames ? eta : 0);
                 fclose(progressfp);
             }
             prevUpdateTimeFile = time;
@@ -1073,15 +1142,40 @@ namespace X265_NS {
                 OPT("no-progress") this->bProgress = false;
                 OPT("stylish") this->param->bStylish = true;
                 OPT("output") outputfn = optarg;
+                OPT("stats")
+                {
+                    const char* value = optarg;
+                    const char* filename = *value == '=' ? value + 1 : value;
+                    size_t length = std::strlen(filename);
+#if _WIN32
+                    std::string relative;
+                    if (length >= sizeof(param->rc.statFileName))
+                    {
+                        relative = relativeStatsPath(filename);
+                        if (!relative.empty())
+                        {
+                            length = relative.size();
+                            // param_parse consumes one leading '=' before copying the filename.
+                            if (relative.front() == '=')
+                                relative.insert(relative.begin(), '=');
+                            value = relative.c_str();
+                        }
+                    }
+#endif
+                    if (length >= sizeof(param->rc.statFileName))
+                    {
+                        x265_log(param, X265_LOG_ERROR, "--stats path exceeds %zu bytes; use a shorter relative path\n",
+                                 sizeof(param->rc.statFileName) - 1);
+                        return true;
+                    }
+                    bError |= api->param_parse(param, "stats", value) != 0;
+                }
                 OPT("log-file")
                 {
                     bError |= api->param_parse(param, "log-file", optarg) != 0;
-                    if (isAbrLadderConfig)
-                    {
-                        std::free(deferredLogFile);
-                        deferredLogFile = param->logfn;
-                        param->logfn = nullptr;
-                    }
+                    std::free(deferredLogFile);
+                    deferredLogFile = param->logfn;
+                    param->logfn = nullptr;
                 }
                 OPT("input")
                 {
@@ -1288,9 +1382,15 @@ namespace X265_NS {
         }
         if (!param->vui.aspectRatioIdc && info[0].sarWidth && info[0].sarHeight)
             setParamAspectRatio(param, info[0].sarWidth, info[0].sarHeight);
-        if (this->framesToBeEncoded == 0 && info[0].frameCount > (int)seek)
-            this->framesToBeEncoded = info[0].frameCount - seek;
-        param->totalFrames = this->framesToBeEncoded;
+        expectedFrames = framesToBeEncoded;
+        if (!expectedFrames && info[0].frameCount > (int)seek)
+        {
+            expectedFrames = info[0].frameCount - seek;
+            // Raw input must read to EOF to detect a partial frame after the estimated count.
+            if (!info[0].frameCountIsEstimate)
+                framesToBeEncoded = expectedFrames;
+        }
+        param->totalFrames = expectedFrames;
 
 #ifdef SVT_HEVC
         if (svtEnabled)
@@ -1332,10 +1432,10 @@ namespace X265_NS {
             if (width && height)
                 p += snprintf(buf + p, sizeof(buf) - p, " sar %d:%d", width, height);
 
-            if (framesToBeEncoded <= 0 || info[0].frameCount <= 0)
-                strcpy(buf + p, " unknown frame count");
+            if (!expectedFrames || info[0].frameCount <= 0)
+                std::snprintf(buf + p, sizeof(buf) - p, " unknown frame count");
             else
-                snprintf(buf + p, sizeof(buf) - p, " frames %u - %d of %d", this->seek, this->seek + this->framesToBeEncoded - 1, info[0].frameCount);
+                std::snprintf(buf + p, sizeof(buf) - p, " frames %u - %u of %d", seek, seek + expectedFrames - 1, info[0].frameCount);
 
             for (int view = 0; view < param->numViews - !!param->format; view++)
                 general_log(param, input[view]->getName(), X265_LOG_INFO, "%s\n", buf);
@@ -1405,12 +1505,24 @@ namespace X265_NS {
         outputInfo = info[0];
         outputFileName = outputfn;
         reconBitDepth = reconFileBitDepth;
-        return isAbrLadderConfig ? false : openOutputs(nullptr);
+        return false;
     }
 
     bool CLIOptions::checkAuxiliaryOutputs(const OutputStaging& staging) const
     {
-        if (!staging.checkAuxiliary(deferredLogFile) || !staging.checkAuxiliary(param->csvfn) ||
+        for (const char* name : inputfn)
+        {
+            if (!name || !*name || !std::strcmp(name, "-"))
+                continue;
+#if _WIN32
+            // An opened pipe can report ERROR_PIPE_BUSY to a disk path query.
+            if (!_strnicmp(name, R"(\\.\pipe\)", 9) || !_strnicmp(name, R"(\\?\pipe\)", 9))
+                continue;
+#endif
+            if (!staging.checkAuxiliary(name))
+                return false;
+        }
+        if (!staging.checkAuxiliary(deferredLogFile) || !staging.checkAuxiliary(param->logfn) || !staging.checkAuxiliary(param->csvfn) ||
             !staging.checkAuxiliary(param->pgfn))
             return false;
         const auto checkStats = [&staging](const char* name) {
@@ -1420,10 +1532,10 @@ namespace X265_NS {
         if (param->rc.bStatWrite)
         {
             const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
-            if (!checkStats(name))
+            if (stagedStats[0].empty() && !staging.checkAuxiliary(name))
                 return false;
             if (param->rc.cuTree && (!param->rc.bStatRead || param->analysisMultiPassRefine) &&
-                !checkStats((std::string(name) + ".cutree").c_str()))
+                stagedStats[1].empty() && !staging.checkAuxiliary((std::string(name) + ".cutree").c_str()))
                 return false;
             if (param->analysisMultiPassRefine || param->analysisMultiPassDistortion)
             {
@@ -1436,6 +1548,30 @@ namespace X265_NS {
         if (*param->analysisSave && param->bUseAnalysisFile && !checkStats(param->analysisSave))
             return false;
         return true;
+    }
+
+    bool CLIOptions::prepareStats()
+    {
+        if (!param->rc.bStatWrite)
+            return true;
+        const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
+        if (!statsStaging || !statsStaging->prepare(name, stagedStats[0]))
+            return false;
+        // configure() can disable CU-tree, so its companion is optional at publication.
+        if (param->rc.cuTree && !param->rc.bStatRead &&
+            !statsStaging->prepare((std::string(name) + ".cutree").c_str(), stagedStats[1], false, true))
+            return false;
+        return true;
+    }
+
+    bool CLIOptions::protectStatsInputs()
+    {
+        if (!param->rc.bStatRead)
+            return true;
+        const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
+        if (!param->rc.bStatWrite && !statsStaging->protectInput(name))
+            return false;
+        return !param->rc.cuTree || statsStaging->protectInput((std::string(name) + ".cutree").c_str());
     }
 
     bool CLIOptions::openOutputs(OutputStaging* staging)
@@ -1472,7 +1608,7 @@ namespace X265_NS {
             {
                 this->recon[i] = ReconFile::open(reconfn[i], param->sourceWidth, param->sourceHeight, reconFileBitDepth,
                     param->fpsNum, param->fpsDenom, param->internalCsp, param->sourceBitDepth);
-                if (this->recon[i]->isFail())
+                if (!this->recon[i] || this->recon[i]->isFail())
                 {
                     x265_log(param, X265_LOG_WARNING, "unable to write reconstructed outputs file\n");
                     if (this->recon[i])
@@ -1515,21 +1651,13 @@ namespace X265_NS {
         }
 #endif
         this->output = OutputFile::open(outputfn, info[0]);
-        if (this->output->isFail())
+        if (!this->output || this->output->isFail())
         {
             x265_log_file(param, X265_LOG_ERROR, "failed to open output file <%s> for writing\n", outputfn);
             return true;
         }
         general_log_file(param, this->output->getName(), X265_LOG_INFO, "output file: %s\n", outputFileName.c_str());
 
-        for (int view = 0; view < MAX_VIEWS; view++)
-        {
-            if (inputfn[view] != NULL)
-            {
-                X265_FREE(inputfn[view]);
-                inputfn[view] = NULL;
-            }
-        }
         return false;
     }
 

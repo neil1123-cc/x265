@@ -29,6 +29,7 @@
 #include "x265cli.h"
 #include "abrEncApp.h"
 #include "param.h"
+#include "svt.h"
 #ifdef ENABLE_VPYSYNTH
 #include "input/vpyprocess.h"
 #endif
@@ -397,6 +398,8 @@ static bool collectAbrOutputPaths(const CLIOptions& cliopt, std::vector<std::str
     std::vector<char*> args(cliopt.argString, cliopt.argString + cliopt.argCnt + 1);
     const char* output = nullptr;
     const char* recon = nullptr;
+    const char* stats = nullptr;
+    int pass = 0;
     bool hasInput = false;
     bool hasViewConfig = false;
     for (optind = 0;;)
@@ -413,6 +416,15 @@ static bool collectAbrOutputPaths(const CLIOptions& cliopt, std::vector<std::str
             recon = optarg;
         else if (index >= 0 && !std::strcmp(long_options[index].name, "input"))
             hasInput = optarg && *optarg;
+        else if (index >= 0 && !std::strcmp(long_options[index].name, "stats"))
+            stats = optarg && *optarg == '=' ? optarg + 1 : optarg;
+        else if (index >= 0 && !std::strcmp(long_options[index].name, "pass"))
+        {
+            bool error = false;
+            pass = x265_atoi(optarg && *optarg == '=' ? optarg + 1 : optarg, error);
+            if (error)
+                return false;
+        }
 #if ENABLE_MULTIVIEW
         else if (index >= 0 && !std::strcmp(long_options[index].name, "multiview-config"))
             hasViewConfig = true;
@@ -426,6 +438,8 @@ static bool collectAbrOutputPaths(const CLIOptions& cliopt, std::vector<std::str
         paths.emplace_back(output);
     if (recon && *recon)
         paths.emplace_back(recon);
+    if (pass > 0)
+        paths.emplace_back(stats && *stats ? stats : "x265_2pass.log");
     return true;
 }
 
@@ -553,8 +567,25 @@ static bool parseAbrConfig(FILE*& abrConfig, CLIOptions cliopt[], uint32_t numEn
                     stagedCliopt[i].encName);
                 return failAbrConfigParse(stagedCliopt, numEncodes);
             }
-            if (i)
-                stagedCliopt[i].enableScaler = shouldEnableAbrScaler(stagedCliopt[i - 1], stagedCliopt[i]);
+            if (i && shouldEnableAbrScaler(stagedCliopt[i - 1], stagedCliopt[i]))
+            {
+                CLIOptions& scaled = stagedCliopt[i];
+                const uint32_t sourceFrames = stagedCliopt[i - 1].expectedFrames;
+                const uint32_t limit = scaled.framesToBeEncoded;
+                // The scaler consumes the previous pass's pictures, independent of its own input estimate.
+                scaled.enableScaler = true;
+                scaled.expectedFrames = sourceFrames;
+                if (limit && (!sourceFrames || limit < sourceFrames))
+                    scaled.expectedFrames = limit;
+                x265_param* scaledParam = scaled.param;
+                scaledParam->totalFrames = scaled.expectedFrames;
+#ifdef SVT_HEVC
+                if (scaledParam->bEnableSvtHevc && scaledParam->svtHevcParam)
+                    static_cast<EB_H265_ENC_CONFIGURATION*>(scaledParam->svtHevcParam)->framesToBeEncoded = scaled.expectedFrames;
+#endif
+                if (scaledParam->bField && scaledParam->interlaceMode)
+                    scaledParam->totalFrames *= 2;
+            }
         }
         for (uint32_t i = 0; i < numEncodes; i++)
             std::swap(cliopt[i], stagedCliopt[i]);
@@ -691,11 +722,39 @@ int main(int argc, char **argv)
 #else
         ret = -1;
 #endif
-        bool isCliExitRequest = ret >= 0 || hasCliExitRequest(argc, argv);
+        bool isLockedReader = argc > 1 && !std::strcmp(argv[1], "--with-output-lock");
+        bool isCliExitRequest = ret >= 0 || isLockedReader || hasCliExitRequest(argc, argv);
         bool isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);
         if (ret >= 0)
             goto cleanup;
         ret = 0;
+        if (isLockedReader)
+        {
+            std::vector<std::string> paths;
+            int command = 2;
+            while (command < argc && std::strcmp(argv[command], "--"))
+                paths.emplace_back(argv[command++]);
+            if (paths.empty() || ++command >= argc)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Usage: x265 --with-output-lock FILE... -- PROGRAM ARGS...\n");
+                ret = 1;
+            }
+            else if (!stagedOutputs.begin(paths))
+                ret = 3;
+            else
+            {
+                for (const auto& path : paths)
+                    if (!stagedOutputs.protectInput(path.c_str()))
+                    {
+                        ret = 3;
+                        break;
+                    }
+                if (!ret)
+                    ret = stagedOutputs.runReader(argv + command, AbrEncoder::isInterrupted);
+            }
+            goto cleanup;
+        }
+
         if (isAbrLadder && !abrConfig)
         {
             ret = 1;
@@ -725,6 +784,23 @@ int main(int argc, char **argv)
         }
         cliopt[0].orgArgv = argv;
         cliopt[0].argString = argv;
+
+        if (!isAbrLadder && !isCliExitRequest)
+        {
+            // Recover before parsing can open an input from an interrupted publication.
+            cliopt[0].argCnt = argc;
+            std::vector<std::string> paths;
+            if (!collectAbrOutputPaths(cliopt[0], paths))
+            {
+                ret = 1;
+                goto cleanup;
+            }
+            if (!stagedOutputs.begin(paths))
+            {
+                ret = 3;
+                goto cleanup;
+            }
+        }
 
         if (isAbrLadder)
         {
@@ -761,7 +837,29 @@ int main(int argc, char **argv)
             }
         }
 
-        if (!ret && isAbrLadder)
+        if (!ret)
+        {
+            std::vector<std::string> paths;
+            for (uint32_t idx = 0; idx < numEncodes; idx++)
+            {
+                const x265_param* param = cliopt[idx].param;
+                if (param->rc.bStatWrite || param->rc.bStatRead)
+                    paths.push_back(*param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log");
+                if (cliopt[idx].outputFileName != "-")
+                    paths.push_back(cliopt[idx].outputFileName);
+                for (const auto& recon : cliopt[idx].reconFileNames)
+                    if (!recon.empty())
+                        paths.push_back(recon);
+                cliopt[idx].statsStaging = &stagedOutputs;
+            }
+            if (!stagedOutputs.begin(paths))
+            {
+                ret = 3;
+                goto cleanup;
+            }
+        }
+
+        if (!ret)
         {
             for (uint32_t idx = 0; idx < numEncodes; idx++)
             {
@@ -781,8 +879,32 @@ int main(int argc, char **argv)
             }
         }
 
-        if (!ret && isAbrLadder)
+        if (!ret)
         {
+            for (uint32_t idx = 0; idx < numEncodes; idx++)
+            {
+                if (!cliopt[idx].prepareStats())
+                {
+                    ret = 3;
+                    goto cleanup;
+                }
+            }
+            for (uint32_t idx = 0; idx < numEncodes; idx++)
+            {
+                if (!cliopt[idx].protectStatsInputs())
+                {
+                    ret = 3;
+                    goto cleanup;
+                }
+            }
+            for (uint32_t idx = 0; idx < numEncodes; idx++)
+            {
+                if (!cliopt[idx].checkAuxiliaryOutputs(stagedOutputs))
+                {
+                    ret = 3;
+                    goto cleanup;
+                }
+            }
             for (uint32_t idx = 0; idx < numEncodes; idx++)
             {
                 cliopt[idx].param->logfn = cliopt[idx].deferredLogFile;

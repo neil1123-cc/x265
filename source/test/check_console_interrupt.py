@@ -96,6 +96,10 @@ def run_case(exe, mock, name, case):
             path.write_bytes(old[path])
     else:
         args = [*options, "--input", clip, "-o", "single.hevc"]
+        if not uses_mock:
+            path = case / "single.hevc"
+            old[path] = b"old single-pass output"
+            path.write_bytes(old[path])
 
     gate = case / "complete.frame"
     report = case / "stderr.log"

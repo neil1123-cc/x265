@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -95,8 +96,10 @@ bool pathError(const char* operation, const fs::path& path, const std::error_cod
 
 bool pathLess(const fs::path& a, const fs::path& b)
 {
-#if _WIN32
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0600
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+#elif defined(_WIN32)
+    return CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, a.c_str(), -1, b.c_str(), -1) == CSTR_LESS_THAN;
 #else
     return a < b;
 #endif
@@ -105,6 +108,25 @@ bool pathLess(const fs::path& a, const fs::path& b)
 bool samePath(const fs::path& a, const fs::path& b)
 {
     return !pathLess(a, b) && !pathLess(b, a);
+}
+
+bool isGopPath(const fs::path& path)
+{
+    return path.extension() == ".gop" || path.filename() == ".gop";
+}
+
+bool streamOutput(const fs::path& path)
+{
+#if _WIN32
+    return samePath(path, L"NUL") || samePath(path, LR"(\\.\NUL)");
+#else
+    // GOP output also creates regular side files.
+    if (isGopPath(path))
+        return false;
+    std::error_code error;
+    const auto status = fs::symlink_status(path, error);
+    return !error && (fs::is_character_file(status) || fs::is_fifo(status));
+#endif
 }
 
 using Paths = std::set<fs::path, decltype(&pathLess)>;
@@ -161,15 +183,15 @@ bool plainName(const fs::path& name)
 bool outputParent(const fs::path& path, fs::path& parent)
 {
     std::error_code error;
-    parent = fs::canonical(ioPath(path.has_parent_path() ? path.parent_path() : fs::path(".")), error);
+    const auto directory = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    const auto absolute = directory.is_absolute() ? directory : fs::absolute(directory, error);
+    if (!error)
+        parent = fs::canonical(ioPath(absolute), error);
     return !error || pathError("could not resolve output directory", path, error);
 }
 
-bool outputPath(const char* filename, fs::path& target)
+bool outputPath(const fs::path& path, fs::path& target)
 {
-    fs::path path;
-    if (!readPath(filename, path))
-        return false;
     const fs::path name = path.filename();
     if (!plainName(name))
         return directoryError("invalid or reserved output path", path);
@@ -202,7 +224,10 @@ bool isGopSideFile(const fs::path& name, const fs::path& manifest)
 bool createStageDirectory(const fs::path& directory, std::error_code& error)
 {
 #if _WIN32
-    return fs::create_directory(ioPath(directory), error);
+    if (CreateDirectoryW(directory.c_str(), nullptr))
+        return true;
+    error = std::error_code(GetLastError(), std::system_category());
+    return false;
 #else
     if (mkdir(directory.c_str(), 0700) == 0)
         return true;
@@ -210,6 +235,63 @@ bool createStageDirectory(const fs::path& directory, std::error_code& error)
     return false;
 #endif
 }
+
+bool clearStageDirectory(const fs::path& directory) noexcept
+{
+    try
+    {
+        std::error_code error;
+        fs::directory_iterator it(directory, error), end;
+        if (error == std::errc::no_such_file_or_directory)
+            return true;
+        for (; !error && it != end; it.increment(error))
+        {
+            // A child filename can cross MAX_PATH even when its directory does not.
+            fs::remove(ioPath(it->path()), error);
+            if (error)
+                break;
+        }
+        if (!error)
+            fs::remove(directory, error);
+        if (!error)
+            return true;
+        x265_log(nullptr, X265_LOG_WARNING, "ABR could not clear staging directory '%s': %s\n",
+            utf8Path(directory).c_str(), error.message().c_str());
+    }
+    catch (...)
+    {
+        x265_log(nullptr, X265_LOG_WARNING, "ABR could not clear staging directory due to an exception\n");
+    }
+    return false;
+}
+
+class UnpublishedDirectories
+{
+    std::vector<fs::path> directories;
+
+public:
+    ~UnpublishedDirectories() { clear(); }
+
+    bool create(const fs::path& directory, std::error_code& error)
+    {
+        directories.push_back(ioPath(directory));
+        if (createStageDirectory(directories.back(), error))
+            return true;
+        directories.pop_back();
+        return false;
+    }
+
+    bool clear() noexcept
+    {
+        bool cleared = true;
+        for (auto it = directories.rbegin(); it != directories.rend(); ++it)
+            cleared &= clearStageDirectory(*it);
+        relinquish();
+        return cleared;
+    }
+
+    void relinquish() noexcept { directories.clear(); }
+};
 
 #if _WIN32
 bool possibleDosAlias(const fs::path& name)
@@ -352,11 +434,11 @@ bool syncFile(const fs::path& path)
 #else
     const char* mode = "rb";
 #endif
-    FILE* stream = x265_fopen(utf8Path(ioPath(path)).c_str(), mode);
+    std::unique_ptr<FILE, decltype(&std::fclose)> stream(x265_fopen(utf8Path(ioPath(path)).c_str(), mode), std::fclose);
     if (!stream)
         return directoryError("could not open file for sync", path);
-    const bool flushed = flushFile(stream);
-    const bool closed = std::fclose(stream) == 0;
+    const bool flushed = flushFile(stream.get());
+    const bool closed = std::fclose(stream.release()) == 0;
     return (flushed && closed) || directoryError("could not sync file", path);
 }
 
@@ -373,18 +455,26 @@ std::string hexEncode(std::string_view bytes)
     return result;
 }
 
-std::string finishDigest(MD5& md5)
+void finishDigest(MD5& md5, std::string& digest)
 {
+    static constexpr char hex[] = "0123456789abcdef";
     unsigned char bytes[16];
     md5.finalize(bytes);
-    return hexEncode({ reinterpret_cast<const char*>(bytes), sizeof(bytes) });
+    digest.resize(sizeof(bytes) * 2);
+    for (size_t i = 0; i < sizeof(bytes); ++i)
+    {
+        digest[i * 2] = hex[bytes[i] >> 4];
+        digest[i * 2 + 1] = hex[bytes[i] & 15];
+    }
 }
 
 std::string recordDigest(std::string& record)
 {
     MD5 md5;
     md5.update(reinterpret_cast<unsigned char*>(record.data()), (unsigned)record.size());
-    return finishDigest(md5);
+    std::string digest;
+    finishDigest(md5, digest);
+    return digest;
 }
 
 bool pathDecode(const std::string& encoded, fs::path& path)
@@ -426,7 +516,7 @@ bool fingerprint(const fs::path& path, std::string& digest)
     const bool failed = std::ferror(stream) != 0;
     if (std::fclose(stream) || failed)
         return directoryError("could not read file for transaction", path);
-    digest = finishDigest(md5);
+    finishDigest(md5, digest);
     return true;
 }
 
@@ -436,29 +526,29 @@ bool recordText(const fs::path& path, std::string& text, bool& present)
         return false;
     if (!present)
         return true;
-    FILE* stream = x265_fopen(utf8Path(ioPath(path)).c_str(), "rb");
+    std::unique_ptr<FILE, decltype(&std::fclose)> stream(x265_fopen(utf8Path(ioPath(path)).c_str(), "rb"), std::fclose);
     if (!stream)
         return directoryError("could not open recovery record", path);
     char buffer[8192];
     size_t read;
-    while (text.size() <= maxRecord && (read = std::fread(buffer, 1, sizeof(buffer), stream)) != 0)
+    while (text.size() <= maxRecord && (read = std::fread(buffer, 1, sizeof(buffer), stream.get())) != 0)
         text.append(buffer, read);
-    const bool failed = std::ferror(stream) != 0 || text.size() > maxRecord;
-    return (!std::fclose(stream) && !failed) || directoryError("unreadable or oversized recovery record", path);
+    const bool failed = std::ferror(stream.get()) != 0 || text.size() > maxRecord;
+    return (!std::fclose(stream.release()) && !failed) || directoryError("unreadable or oversized recovery record", path);
 }
 
 bool writeRecord(const fs::path& temporary, const fs::path& path, const std::string& text)
 {
-    FILE* stream = x265_fopen(utf8Path(ioPath(temporary)).c_str(), "wbx");
+    std::unique_ptr<FILE, decltype(&std::fclose)> stream(x265_fopen(utf8Path(ioPath(temporary)).c_str(), "wbx"), std::fclose);
     if (!stream)
         return directoryError("could not create recovery record", temporary);
     const bool written =
 #if !_WIN32
-        fchmod(fileno(stream), 0600) == 0 &&
+        fchmod(fileno(stream.get()), 0600) == 0 &&
 #endif
-        std::fwrite(text.data(), 1, text.size(), stream) == text.size() &&
-        std::fflush(stream) == 0 && flushFile(stream);
-    if (std::fclose(stream) || !written)
+        std::fwrite(text.data(), 1, text.size(), stream.get()) == text.size() &&
+        std::fflush(stream.get()) == 0 && flushFile(stream.get());
+    if (std::fclose(stream.release()) || !written)
         return directoryError("could not sync recovery record", temporary);
     return publish(temporary, path);
 }
@@ -471,6 +561,8 @@ struct Artifact
     bool manifest;
     std::string oldDigest;
     std::string newDigest;
+    fs::path backup;
+    bool restore = false;
 };
 
 struct Transaction
@@ -493,18 +585,17 @@ struct Transaction
 
 bool checkOutputNames(const Transaction& tx)
 {
-    std::vector<fs::path> directories;
+    UnpublishedDirectories directories;
     bool valid = true;
     for (const auto& parent : tx.parents)
     {
         const auto directory = tx.directory(parent) / "names";
         std::error_code error;
-        if (!createStageDirectory(directory, error))
+        if (!directories.create(directory, error))
         {
             valid = pathError("could not create output name check directory", directory, error);
             break;
         }
-        directories.push_back(directory);
     }
 
     // Test the filesystem's name rules before touching any final output, including absent files.
@@ -529,17 +620,7 @@ bool checkOutputNames(const Transaction& tx)
         }
     }
 
-    for (const auto& directory : directories)
-    {
-        std::error_code error;
-        for (fs::directory_iterator it(ioPath(directory), error), end; !error && it != end; it.increment(error))
-            fs::remove(ioPath(it->path()), error);
-        if (!error)
-            fs::remove(ioPath(directory), error);
-        if (error)
-            valid = pathError("could not clear output name check directory", directory, error);
-    }
-    return valid;
+    return directories.clear() && valid;
 }
 
 bool validDigest(const std::string& digest)
@@ -624,7 +705,7 @@ bool readPlan(Transaction& tx, bool parentsOnly = false)
         if (!checkTarget(target, key) || !samePath(target, key) || !targets.insert(key).second)
             return false;
         used[parent] = true;
-        tx.artifacts.push_back({ tx.parents[parent] / directory / name, target, key, false, oldDigest, newDigest });
+        tx.artifacts.push_back({ tx.parents[parent] / directory / name, target, key, false, oldDigest, newDigest, {} });
     }
     return (data >> token) && token == "end" && !(data >> token) && data.eof() &&
         std::all_of(used.begin(), used.end(), [](bool value) { return value; });
@@ -643,47 +724,53 @@ bool writeState(const Transaction& tx, const char* name)
     return writeRecord(tx.coordinator / (std::string(name) + ".tmp"), tx.coordinator / name, tx.marker());
 }
 
-bool copyDurable(const fs::path& source, const fs::path& target, const std::string& expected)
+void prepareRollback(Transaction& tx)
+{
+    for (size_t i = 0; i < tx.artifacts.size(); ++i)
+    {
+        Artifact& file = tx.artifacts[i];
+        if (file.oldDigest != "-")
+            file.backup = tx.scratch("old.", i);
+    }
+}
+
+bool copyDurable(const fs::path& source, const fs::path& target, const std::string& expected, std::string& actual)
 {
     std::error_code error;
     if (!fs::copy_file(ioPath(source), ioPath(target), fs::copy_options::none, error))
         return pathError("could not copy transaction backup", target, error);
-    std::string copied;
-    return syncFile(target) && fingerprint(target, copied) &&
-        (copied == expected || directoryError("file changed while copying transaction backup", source)) &&
+    return syncFile(target) && fingerprint(target, actual) &&
+        (actual == expected || directoryError("file changed while copying transaction backup", source)) &&
         syncDirectory(target.parent_path());
 }
 
-bool rollback(const Transaction& tx)
+bool rollback(Transaction& tx, std::string& actual)
 {
-    std::vector<bool> restore(tx.artifacts.size());
     for (size_t i = 0; i < tx.artifacts.size(); ++i)
     {
-        const Artifact& file = tx.artifacts[i];
-        std::string actual;
+        Artifact& file = tx.artifacts[i];
+        file.restore = false;
         if (!fingerprint(file.target, actual))
             return false;
+        // A previous rollback attempt may have moved the backup into this target.
         if (actual == file.oldDigest)
             continue;
         if (actual != file.newDigest)
             return directoryError("refusing to overwrite an externally modified output during recovery", file.target);
-        restore[i] = true;
+        file.restore = true;
         if (file.oldDigest != "-")
         {
-            const auto backup = tx.scratch("old.", i);
-            std::string old;
-            if (!fingerprint(backup, old) || old != file.oldDigest)
-                return directoryError("missing or changed recovery backup", backup);
+            if (!fingerprint(file.backup, actual) || actual != file.oldDigest)
+                return directoryError("missing or changed recovery backup", file.backup);
         }
     }
 
     bool restored = true;
     for (size_t i = tx.artifacts.size(); i-- > 0;)
     {
-        if (!restore[i])
-            continue;
         const Artifact& file = tx.artifacts[i];
-        std::string actual;
+        if (!file.restore)
+            continue;
         if (!fingerprint(file.target, actual) || actual != file.newDigest)
         {
             directoryError("output changed or became inaccessible during rollback", file.target);
@@ -696,14 +783,13 @@ bool rollback(const Transaction& tx)
                 restored = false;
             continue;
         }
-        const auto temporary = tx.scratch("restore.", i);
-        if (!removePath(temporary) || !copyDurable(tx.scratch("old.", i), temporary, file.oldDigest) ||
-            !publish(temporary, file.target))
+        // The backup was synced before READY and is on the target filesystem.
+        if (!publish(file.backup, file.target))
             restored = false;
     }
 
     for (const auto& parent : tx.parents)
-        if (!syncDirectory(parent))
+        if (!syncDirectory(parent) || !syncDirectory(tx.directory(parent)))
             restored = false;
     return restored && removePath(tx.coordinator / "ROLLED_BACK.tmp") && writeState(tx, "ROLLED_BACK");
 }
@@ -735,6 +821,7 @@ bool cleanTransaction(const Transaction& tx, const Paths& participants)
         const Artifact& file = tx.artifacts[i];
         if (!participants.count(file.target.parent_path()))
             continue;
+        // A transaction written by an older build can contain restoration copies.
         if (!removePath(file.source) || !removePath(tx.scratch("old.", i)) || !removePath(tx.scratch("restore.", i)))
             return false;
         stages.insert(file.source.parent_path());
@@ -771,7 +858,7 @@ bool cleanTransaction(const Transaction& tx, const Paths& participants)
     return removePath(tx.coordinator, true);
 }
 
-bool recoverTransaction(const Transaction& tx)
+bool recoverTransaction(Transaction& tx)
 {
     bool ready, committed, rolledBack, discarded;
     if (!stateRecord(tx, "READY", ready) || !stateRecord(tx, "COMMITTED", committed) ||
@@ -794,8 +881,16 @@ bool recoverTransaction(const Transaction& tx)
         else if (active || samePath(parent, tx.coordinator.parent_path()))
             return directoryError("missing or inconsistent participant recovery record", marker);
     }
-    if (!verifyScratchDirectories(tx, participants) || (active && !rollback(tx)))
+    if (!verifyScratchDirectories(tx, participants))
         return false;
+    if (active)
+    {
+        std::string actual;
+        actual.reserve(32);
+        prepareRollback(tx);
+        if (!rollback(tx, actual))
+            return false;
+    }
     if (!ready && !discarded)
     {
         for (const auto& file : tx.artifacts)
@@ -815,22 +910,11 @@ bool recoverTransaction(const Transaction& tx)
 
 }
 
-OutputStaging::~OutputStaging()
+OutputStaging::~OutputStaging() noexcept
 {
     if (!m_keepStaging)
-    {
         for (const Output& output : m_outputs)
-        {
-            std::error_code error;
-            for (fs::directory_iterator it(ioPath(output.directory), error), end; !error && it != end; it.increment(error))
-                fs::remove(ioPath(it->path()), error);
-            if (!error)
-                fs::remove(ioPath(output.directory), error);
-            if (error)
-                x265_log(nullptr, X265_LOG_WARNING, "ABR could not remove output staging directory '%s': %s\n",
-                    utf8Path(output.directory).c_str(), error.message().c_str());
-        }
-    }
+            clearStageDirectory(output.nativeDirectory);
     for (const auto& lock : m_locks)
 #if _WIN32
         CloseHandle(reinterpret_cast<HANDLE>(lock.second));
@@ -845,43 +929,59 @@ bool OutputStaging::lockDirectory(const fs::path& directory)
         if (samePath(lock.first, directory))
             return true;
 
-    const auto path = directory / lockName;
+    const auto path = ioPath(directory / lockName);
+    auto& entry = m_locks.emplace_back(directory, 0);
 #if _WIN32
-    HANDLE lock = CreateFileW(ioPath(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+    HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (lock == INVALID_HANDLE_VALUE)
-        return pathError("could not lock output directory", directory, { (int)GetLastError(), std::system_category() });
+    {
+        const DWORD error = GetLastError();
+        m_locks.pop_back();
+        return pathError("could not lock output directory", directory, { (int)error, std::system_category() });
+    }
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(lock, &info) || info.nNumberOfLinks != 1 ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
     {
         CloseHandle(lock);
+        m_locks.pop_back();
         return directoryError("invalid output directory lock", path);
     }
-    m_locks.emplace_back(directory, reinterpret_cast<intptr_t>(lock));
+    entry.second = reinterpret_cast<intptr_t>(lock);
 #else
     const int lock = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
     if (lock < 0)
-        return pathError("could not open output directory lock", path, { errno, std::generic_category() });
+    {
+        const int error = errno;
+        m_locks.pop_back();
+        return pathError("could not open output directory lock", path, { error, std::generic_category() });
+    }
     struct stat status;
     if (fstat(lock, &status) || !S_ISREG(status.st_mode) || status.st_nlink != 1 || flock(lock, LOCK_EX | LOCK_NB))
     {
         const int error = errno;
         close(lock);
+        m_locks.pop_back();
         return pathError("could not lock output directory", directory, { error ? error : EINVAL, std::generic_category() });
     }
-    m_locks.emplace_back(directory, lock);
+    entry.second = lock;
 #endif
     return true;
 }
 
 bool OutputStaging::begin(const std::vector<std::string>& paths)
+try
 {
     Paths directories(pathLess);
     for (const auto& filename : paths)
     {
         fs::path path, parent;
-        if (!readPath(filename.c_str(), path) || !outputParent(path, parent))
+        if (!readPath(filename.c_str(), path))
+            return false;
+        if (streamOutput(path))
+            continue;
+        if (!outputParent(path, parent))
             return false;
         directories.insert(std::move(parent));
     }
@@ -920,8 +1020,14 @@ bool OutputStaging::begin(const std::vector<std::string>& paths)
     }
     return true;
 }
+catch (...)
+{
+    x265_log(nullptr, X265_LOG_ERROR, "ABR output recovery interrupted by an exception\n");
+    return false;
+}
 
-bool OutputStaging::prepare(const char* filename, std::string& staged, bool primary)
+bool OutputStaging::prepare(const char* filename, std::string& staged, bool primary, bool optional)
+try
 {
     if (primary && std::strcmp(filename, "-") == 0)
     {
@@ -930,13 +1036,20 @@ bool OutputStaging::prepare(const char* filename, std::string& staged, bool prim
             x265_log(nullptr, X265_LOG_ERROR, "ABR cannot write more than one output to stdout\n");
             return false;
         }
-        m_stdout = true;
         staged = filename;
+        m_stdout = true;
         return true;
     }
 
-    fs::path target;
-    if (!outputPath(filename, target))
+    fs::path path, target;
+    if (!readPath(filename, path))
+        return false;
+    if (primary && streamOutput(path))
+    {
+        staged = filename;
+        return true;
+    }
+    if (!outputPath(path, target))
         return false;
     const fs::path parent = target.parent_path();
     if (std::none_of(m_locks.begin(), m_locks.end(), [&](const auto& lock) { return samePath(parent, lock.first); }))
@@ -963,24 +1076,37 @@ bool OutputStaging::prepare(const char* filename, std::string& staged, bool prim
 
     std::error_code error;
     const std::string prefix = stagePrefix + std::to_string(x265_mdate()) + "-";
+    const bool gop = primary && isGopPath(name);
     for (unsigned attempt = 0; attempt < 100; ++attempt)
     {
         fs::path directory = parent / (prefix + std::to_string(attempt));
-        if (createStageDirectory(directory, error))
+        auto nativeDirectory = ioPath(directory);
+        std::string stagedName = utf8Path(ioPath(directory / name));
+        m_outputs.push_back({ target, targetKey, std::move(directory), std::move(nativeDirectory), gop, optional });
+        if (createStageDirectory(m_outputs.back().nativeDirectory, error))
         {
-            m_outputs.push_back({ target, targetKey, directory, primary && utf8Path(name.extension()) == ".gop" });
-            staged = utf8Path(ioPath(directory / name));
+            staged = std::move(stagedName);
             return true;
         }
         if (error && error != std::errc::file_exists)
+        {
+            directory = std::move(m_outputs.back().directory);
+            m_outputs.pop_back();
             return pathError("could not create output staging directory", directory, error);
+        }
+        m_outputs.pop_back();
     }
     return pathError("could not create output staging directory", parent, std::make_error_code(std::errc::file_exists));
+}
+catch (...)
+{
+    x265_log(nullptr, X265_LOG_ERROR, "ABR could not prepare staged output due to an exception\n");
+    return false;
 }
 
 bool OutputStaging::checkAuxiliary(const char* filename) const
 {
-    if (!filename || !*filename || m_outputs.empty())
+    if (!filename || !*filename || (m_outputs.empty() && m_inputs.empty()))
         return true;
 
     fs::path path;
@@ -1026,6 +1152,17 @@ bool OutputStaging::checkAuxiliary(const char* filename) const
         x265_log(nullptr, X265_LOG_ERROR, "ABR auxiliary output '%s' conflicts with a protected output\n", filename);
         return false;
     };
+    for (const auto& input : m_inputs)
+    {
+        if (samePath(auxiliary, input))
+            return conflict();
+        if (exists && fs::exists(ioPath(input), error) &&
+            fs::equivalent(ioPath(auxiliary), ioPath(input), error))
+            return conflict();
+        if (error && error != std::errc::no_such_file_or_directory)
+            return pathError("could not compare auxiliary output with", input, error);
+        error.clear();
+    }
     for (const Output& output : m_outputs)
     {
         const fs::path parent = output.target.parent_path();
@@ -1054,7 +1191,25 @@ bool OutputStaging::checkAuxiliary(const char* filename) const
     return true;
 }
 
+bool OutputStaging::protectInput(const char* filename)
+{
+    fs::path path, target, key;
+    if (!readPath(filename, path) || !outputPath(path, target) || !checkTarget(target, key))
+        return false;
+    for (const auto& input : m_inputs)
+    {
+        std::error_code error;
+        if (samePath(input, key) || fs::equivalent(ioPath(input), ioPath(key), error))
+            return true;
+    }
+    if (!checkAuxiliary(filename))
+        return false;
+    m_inputs.push_back(std::move(key));
+    return true;
+}
+
 bool OutputStaging::commit(bool (*isInterrupted)())
+try
 {
     const auto interrupted = [isInterrupted]() {
         if (!isInterrupted || !isInterrupted())
@@ -1071,8 +1226,22 @@ bool OutputStaging::commit(bool (*isInterrupted)())
     for (const Output& output : m_outputs)
     {
         const fs::path name = output.target.filename();
+        if (output.optional)
+        {
+            std::error_code error;
+            const auto state = fs::symlink_status(ioPath(output.directory / name), error);
+            if (state.type() == fs::file_type::not_found)
+            {
+                // This empty directory will not be recorded in the recovery plan.
+                if (!removePath(output.directory, true))
+                    return false;
+                continue;
+            }
+            if (error)
+                return pathError("could not inspect staged output", output.directory / name, error);
+        }
         parents.insert(output.target.parent_path());
-        artifacts.push_back({ output.directory / name, output.target, {}, output.gop, {}, {} });
+        artifacts.push_back({ output.directory / name, output.target, {}, output.gop, {}, {}, {} });
         if (!output.gop)
             continue;
 
@@ -1086,7 +1255,7 @@ bool OutputStaging::commit(bool (*isInterrupted)())
                     return directoryError("unexpected staged GOP file", it->path());
                 if (artifacts.size() >= maxArtifacts)
                     return directoryError("too many files in output transaction at", output.directory);
-                artifacts.push_back({ output.directory / sideFile, output.target.parent_path() / sideFile, {}, false, {}, {} });
+                artifacts.push_back({ output.directory / sideFile, output.target.parent_path() / sideFile, {}, false, {}, {}, {} });
             }
         }
         if (error)
@@ -1133,106 +1302,163 @@ bool OutputStaging::commit(bool (*isInterrupted)())
     }
     std::stable_partition(artifacts.begin(), artifacts.end(), [](const Artifact& file) { return !file.manifest; });
 
-    std::vector<fs::path> created;
-    const auto discardCreated = [&]() {
-        for (auto it = created.rbegin(); it != created.rend(); ++it)
-            removePath(*it, true);
-    };
+    UnpublishedDirectories created;
     const std::string prefix = transactionPrefix + std::to_string(x265_mdate()) + "-";
+    bool coordinatorCreated = false;
     for (unsigned attempt = 0; attempt < 100; ++attempt)
     {
         tx.coordinator = tx.parents.front() / (prefix + std::to_string(attempt));
         std::error_code error;
-        if (createStageDirectory(tx.coordinator, error))
+        if (created.create(tx.coordinator, error))
         {
-            created.push_back(tx.coordinator);
+            coordinatorCreated = true;
             break;
         }
         if (error && error != std::errc::file_exists)
             return pathError("could not create recovery directory", tx.coordinator, error);
     }
-    if (created.empty())
+    if (!coordinatorCreated)
         return directoryError("could not allocate recovery directory", tx.coordinator);
     for (size_t i = 1; i < tx.parents.size(); ++i)
     {
         const auto dir = tx.directory(tx.parents[i]);
         std::error_code error;
-        if (!createStageDirectory(dir, error))
-        {
-            discardCreated();
+        if (!created.create(dir, error))
             return pathError("could not create participant recovery directory", dir, error);
-        }
-        created.push_back(dir);
     }
-    for (const auto& dir : created)
-    {
-        if (!syncDirectory(dir.parent_path()))
+    for (const auto& parent : tx.parents)
+        if (!syncDirectory(parent))
+            return false;
+    std::string actual;
+    actual.reserve(32);
+    prepareRollback(tx);
+    if (!checkOutputNames(tx))
+        return false;
+
+    if (interrupted() || !writePlan(tx))
+        return false;
+
+    // Once a participant can reference the plan, keep its data until recovery finishes.
+    m_keepStaging = true;
+    created.relinquish();
+    const auto failedBeforePublication = [&]() noexcept {
+        try
         {
-            discardCreated();
+            if (!writeState(tx, "DISCARDED") || !cleanTransaction(tx, parents))
+                directoryError("transaction cleanup incomplete; recovery data preserved at", tx.coordinator);
+            else
+                m_keepStaging = false;
+        }
+        catch (...)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "ABR transaction cleanup interrupted; recovery data preserved\n");
+        }
+        return false;
+    };
+    const auto failedPublication = [&]() noexcept {
+        try
+        {
+            if (!rollback(tx, actual) || !cleanTransaction(tx, parents))
+                directoryError("rollback incomplete; recovery data preserved at", tx.coordinator);
+            else
+                m_keepStaging = false;
+        }
+        catch (...)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "ABR output rollback interrupted; recovery data preserved\n");
+        }
+        return false;
+    };
+    const auto cleanupCommitted = [&]() noexcept {
+        try
+        {
+            if (cleanTransaction(tx, parents))
+                m_keepStaging = false;
+            else
+                x265_log(nullptr, X265_LOG_WARNING, "ABR committed output but recovery cleanup is incomplete at '%s'\n",
+                    utf8Path(tx.coordinator).c_str());
+        }
+        catch (...)
+        {
+            x265_log(nullptr, X265_LOG_WARNING, "ABR committed output but an exception interrupted recovery cleanup\n");
+        }
+        return true;
+    };
+    enum class State { Preparing, MakingReady, Publishing, Committing };
+    State state = State::Preparing;
+    try
+    {
+        for (const auto& parent : tx.parents)
+        {
+            if (interrupted() || !writeRecord(tx.directory(parent) / "marker.tmp", parent / markerName, tx.marker()))
+                return failedBeforePublication();
+        }
+        for (const Artifact& file : artifacts)
+        {
+            if (interrupted() || (file.oldDigest != "-" && !copyDurable(file.target, file.backup, file.oldDigest, actual)))
+                return failedBeforePublication();
+        }
+        if (interrupted())
+            return failedBeforePublication();
+        state = State::MakingReady;
+        if (!writeState(tx, "READY"))
+            return directoryError("could not make transaction ready; recovery data preserved at", tx.coordinator);
+
+        state = State::Publishing;
+        for (const Artifact& file : artifacts)
+        {
+            if (interrupted())
+                return failedPublication();
+            if (!fingerprint(file.target, actual) || actual != file.oldDigest)
+            {
+                if (actual != file.oldDigest)
+                    directoryError("output changed before publication at", file.target);
+                return failedPublication();
+            }
+            if (interrupted() || !publish(file.source, file.target))
+                return failedPublication();
+        }
+        if (interrupted())
+            return failedPublication();
+
+        state = State::Committing;
+        if (!writeState(tx, "COMMITTED"))
+        {
+            bool committed;
+            if (!stateRecord(tx, "COMMITTED", committed) || committed)
+                return directoryError("could not confirm transaction outcome; recovery data preserved at", tx.coordinator);
+            return failedPublication();
+        }
+    }
+    catch (...)
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "ABR output publication interrupted by an exception\n");
+        switch (state)
+        {
+        case State::Preparing:
+            return failedBeforePublication();
+        case State::MakingReady:
+            // READY may already exist even though publication has not begun.
+            return false;
+        case State::Publishing:
+            return failedPublication();
+        case State::Committing:
+            // A visible COMMITTED record forbids rollback. Keep it if durability is uncertain.
+            try
+            {
+                bool committed;
+                if (stateRecord(tx, "COMMITTED", committed) && !committed)
+                    return failedPublication();
+            }
+            catch (...)
+            {}
             return false;
         }
     }
-    if (!checkOutputNames(tx))
-    {
-        discardCreated();
-        return false;
-    }
-
-    m_keepStaging = true;
-    const auto failedBeforePublication = [&](bool planWritten) {
-        if ((planWritten && !writeState(tx, "DISCARDED")) || !cleanTransaction(tx, parents))
-            directoryError("transaction cleanup incomplete; recovery data preserved at", tx.coordinator);
-        return false;
-    };
-    if (interrupted() || !writePlan(tx))
-        return failedBeforePublication(false);
-    for (const auto& parent : tx.parents)
-    {
-        if (interrupted() || !writeRecord(tx.directory(parent) / "marker.tmp", parent / markerName, tx.marker()))
-            return failedBeforePublication(true);
-    }
-    for (size_t i = 0; i < artifacts.size(); ++i)
-    {
-        const Artifact& file = artifacts[i];
-        if (interrupted() || (file.oldDigest != "-" && !copyDurable(file.target, tx.scratch("old.", i), file.oldDigest)))
-            return failedBeforePublication(true);
-    }
-    if (interrupted())
-        return failedBeforePublication(true);
-    if (!writeState(tx, "READY"))
-        return directoryError("could not make transaction ready; recovery data preserved at", tx.coordinator);
-
-    const auto failedPublication = [&]() {
-        if (!rollback(tx) || !cleanTransaction(tx, parents))
-            directoryError("rollback incomplete; recovery data preserved at", tx.coordinator);
-        return false;
-    };
-    for (const Artifact& file : artifacts)
-    {
-        if (interrupted())
-            return failedPublication();
-        std::string actual;
-        if (!fingerprint(file.target, actual) || actual != file.oldDigest)
-        {
-            if (actual != file.oldDigest)
-                directoryError("output changed before publication at", file.target);
-            return failedPublication();
-        }
-        if (interrupted() || !publish(file.source, file.target))
-            return failedPublication();
-    }
-
-    if (interrupted())
-        return failedPublication();
-    if (!writeState(tx, "COMMITTED"))
-    {
-        bool committed;
-        if (!stateRecord(tx, "COMMITTED", committed) || committed || !rollback(tx) || !cleanTransaction(tx, parents))
-            directoryError("could not confirm transaction outcome; recovery data preserved at", tx.coordinator);
-        return false;
-    }
-    if (!cleanTransaction(tx, parents))
-        x265_log(nullptr, X265_LOG_WARNING, "ABR committed output but recovery cleanup is incomplete at '%s'\n",
-            utf8Path(tx.coordinator).c_str());
-    return true;
+    return cleanupCommitted();
+}
+catch (...)
+{
+    x265_log(nullptr, X265_LOG_ERROR, "ABR could not prepare output publication due to an exception\n");
+    return false;
 }

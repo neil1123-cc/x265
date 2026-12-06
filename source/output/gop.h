@@ -31,11 +31,12 @@
 
 #include "output.h"
 #include "common.h"
-#include <string>
-// #include <fstream>
-// #include <iostream>
-#include <sstream>
+#include <cstddef>
+#include <cstdio>
 #include <iomanip>
+#include <sstream>
+#include <string>
+
 
 enum
 {
@@ -43,22 +44,23 @@ enum
 };
 
 using namespace X265_NS;
-using namespace std;
 
 class GOPOutput : public OutputFile
 {
 protected:
     bool b_fail;
     int openFile(const char* fname);
-    FILE* open_file_for_write(const string fname, bool retry);
-    void smart_fwrite(const void* data, size_t size, FILE* file);
+    FILE* open_file_for_write(const std::string& fname, bool retry);
+    bool smart_fwrite(const void* data, std::size_t size, FILE* file);
+    bool waitForDiskSpace() const;
     void clean_up();
 
     FILE* gop_file;
     FILE* data_file;
-    size_t data_pos;
-    string filename_prefix;
-    string dir_prefix;
+    std::size_t data_pos;
+    bool options_written;
+    std::string filename_prefix;
+    std::string dir_prefix;
     InputFileInfo info;
     int i_numframe;
 
@@ -67,8 +69,10 @@ public:
     {
         info = inputInfo;
         b_fail = false;
-        gop_file = NULL;
-        data_file = NULL;
+        gop_file = nullptr;
+        data_file = nullptr;
+        data_pos = 0;
+        options_written = false;
         openFile(fname);
     }
     bool isFail() const

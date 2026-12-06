@@ -35,6 +35,26 @@ const x265_api* x265_api_get(int bitDepth);
 #endif
 }
 
+static bool testStatsFilenameCapacity()
+{
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    char name[sizeof(param.rc.statFileName) + 1];
+    std::memset(name, 'a', sizeof(name));
+    name[sizeof(name) - 2] = '\0';
+    const bool fits = PARAM_NS::x265_param_parse(&param, "stats", name) == 0 &&
+                      std::strcmp(param.rc.statFileName, name) == 0;
+    name[sizeof(name) - 2] = 'a';
+    name[sizeof(name) - 1] = '\0';
+    name[0] = 'b';
+    const bool rejects = PARAM_NS::x265_param_parse(&param, "stats", name) == X265_PARAM_BAD_VALUE &&
+                         param.rc.statFileName[0] == 'a' &&
+                         std::strlen(param.rc.statFileName) == sizeof(param.rc.statFileName) - 1;
+    if (!fits || !rejects)
+        std::fprintf(stderr, "Unexpected stats filename capacity or truncation\n");
+    return fits && rejects;
+}
+
 static bool testFiniteAdaptiveQuantAndCuTreeOptions()
 {
     x265_param defaults;
@@ -1442,6 +1462,7 @@ static bool testQG8Grids()
 bool testEncoderParams()
 {
     bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
+    ok = testStatsFilenameCapacity() && ok;
     ok = testCuTreeStrength() && ok;
     ok = testHdr10PresetOrder() && ok;
     ok = testAqBiasPropagation() && ok;

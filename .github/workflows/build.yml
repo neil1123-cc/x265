@@ -973,6 +973,19 @@ jobs:
       if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
       run: build/10b/test/Mp4Test.exe
 
+    - name: CLI Output Failure and Path Regressions
+      if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+      run: |
+        python x265/source/test/check_cli_output.py --encoder build/10b/x265.exe --output-dir .tmp-cli-output
+        python x265/source/test/check_analysis_output.py --encoder build/10b/x265.exe --output-dir .tmp-analysis-output
+        python x265/source/test/check_cli_long_paths.py --encoder build/10b/x265.exe --output-dir .tmp-cli-long-paths
+
+    - name: Transactional Output Reader Regression
+      if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+      run: >-
+        python x265/source/test/check_output_reader.py --encoder build/10b/x265.exe
+        --harness build/10b/test/OutputStagingTest.exe --output-dir .tmp-output-reader
+
     - name: Console Interrupt Regressions
       if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
       run: |

@@ -1370,7 +1370,7 @@ add_compile_definitions(${X265_COMPILE_DEFINITIONS})
 
 if(ENABLE_CLI)
     file(GLOB InputFiles input/input.cpp input/yuv.cpp input/y4m.cpp input/*.h)
-    file(GLOB OutputFiles output/output.cpp output/reconplay.cpp output/staging.cpp output/*.h
+    file(GLOB OutputFiles output/output.cpp output/reconplay.cpp output/staging.cpp output/reader.cpp output/*.h
                           output/yuv.cpp output/y4m.cpp # recon
                           output/raw.cpp)               # muxers
     set(FilterFiles filters/filters.cpp filters/filters.h)
