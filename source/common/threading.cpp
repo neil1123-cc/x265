@@ -115,7 +115,7 @@ bool Thread::start()
 
     thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ThreadShim, this, 0, &threadId);
 
-    return threadId > 0;
+    return thread != nullptr;
 }
 
 void Thread::stop()

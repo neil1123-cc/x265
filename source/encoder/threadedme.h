@@ -40,7 +40,8 @@
 
 namespace X265_NS {
 
-extern int g_puStartIdx[128][8];
+constexpr int TME_PU_START_IDX_SIZE = 2 * MAX_CU_SIZE + 1;
+extern int g_puStartIdx[TME_PU_START_IDX_SIZE][NUM_PART_SIZES];
 
 class Encoder;
 class Analysis;
@@ -167,11 +168,11 @@ public:
     Lock                    m_taskQueueLock;
     Event                   m_taskEvent;
 
-    volatile bool           m_active;
+    std::atomic<bool>       m_active{false};
     unsigned long long      m_enqueueSeq;
 
-    ThreadLocalData*        m_tld;
-    int                     m_tldCount;
+    ThreadLocalData*        m_tld = nullptr;
+    int                     m_tldCount = 0;
 
 #ifdef DETAILED_CU_STATS
     CUStats                 m_cuStats;
@@ -185,7 +186,7 @@ public:
     /**
      * @brief Creates threadpool, thread local data and registers itself as a job provider
      */
-    bool create();
+    bool create(int rows, int cols);
 
     /**
      * @brief Initialize lookup table used to index PU offsets for all valid CTU sizes.

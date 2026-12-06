@@ -55,7 +55,9 @@ bool Filter::parseFilterString(char* paramString, vector<Filter *>* filters)
 
         if (fName[0])
         {
-            Filter* filter = NULL;
+            // Register the filter without allocating after its constructor acquires resources.
+            filters->reserve(filters->size() + 1);
+            Filter* filter = nullptr;
 #ifdef ENABLE_ZIMG
             if (!strcmp(fName, "zimg"))
                 filter = new ZimgFilter(fParams);

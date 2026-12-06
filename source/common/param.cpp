@@ -94,6 +94,8 @@ namespace X265_NS {
 x265_param *x265_param_alloc()
 {
     x265_param* param = (x265_param*)x265_malloc(sizeof(x265_param));
+    if (!param)
+        return nullptr;
     memset(param, 0, sizeof(x265_param));
 #ifdef SVT_HEVC
     param->svtHevcParam = (EB_H265_ENC_CONFIGURATION*)x265_malloc(sizeof(EB_H265_ENC_CONFIGURATION));
@@ -2869,6 +2871,11 @@ bool parseMaskingStrength(x265_param* p, const char* value)
     if (mode != FORWARD && mode != BACKWARD && mode != BI_DIRECTIONAL)
         return false;
 
+    const auto isFiniteOffset = [](double offset)
+    {
+        constexpr uint64_t exponentMask = 0x7ff0000000000000ULL;
+        return (doubleBits(offset) & exponentMask) != exponentMask;
+    };
     const int directions = mode == BI_DIRECTIONAL ? 2 : 1;
     int window[12];
     double refQpDelta[12], nonRefQpDelta[12];
@@ -2883,12 +2890,12 @@ bool parseMaskingStrength(x265_param* p, const char* value)
 
         value = end + 1;
         refQpDelta[count] = strtod(value, &end);
-        if (end == value || *end != ',' || !std::isfinite(refQpDelta[count]))
+        if (end == value || *end != ',' || !isFiniteOffset(refQpDelta[count]))
             break;
 
         value = end + 1;
         nonRefQpDelta[count] = strtod(value, &end);
-        if (end == value || (*end != ',' && *end != '\0') || !std::isfinite(nonRefQpDelta[count]))
+        if (end == value || (*end != ',' && *end != '\0') || !isFiniteOffset(nonRefQpDelta[count]))
             break;
 
         count++;

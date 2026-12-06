@@ -30,13 +30,35 @@
 #include <sstream>
 
 namespace X265_NS {
-int g_puStartIdx[128][8] = {{0}};
+int g_puStartIdx[TME_PU_START_IDX_SIZE][NUM_PART_SIZES] = {{0}};
+static_assert(NUM_PART_SIZES == 8, "update threaded-me PU table when PartSize changes");
+static_assert(sizeof(g_puStartIdx) / sizeof(g_puStartIdx[0]) == TME_PU_START_IDX_SIZE, "threaded-me PU table row count mismatch");
+static_assert(sizeof(g_puStartIdx[0]) / sizeof(g_puStartIdx[0][0]) == NUM_PART_SIZES, "threaded-me PU table PartSize dimension mismatch");
 
-bool ThreadedME::create()
+bool ThreadedME::create(int rows, int cols)
 {
-    m_active = true;
+    const int blockSize = m_param->tmeTaskBlockSize;
+    if (rows <= 0 || cols <= 0 || blockSize <= 0 || m_param->numLayers <= 0 || m_param->frameNumThreads <= 0)
+        return false;
+    const size_t blocksPerRow = 1 + (cols - 1) / blockSize;
+    const size_t activeFrames = size_t(m_param->numLayers) * m_param->frameNumThreads;
+    std::vector<CTUTask> queue;
+    // Each row is queued once per layer; the frame encoder waits for its CTUs before reusing it.
+    if (blocksPerRow > queue.max_size() / rows / activeFrames)
+        return false;
+    const size_t tasksPerLayer = blocksPerRow * rows;
+    queue.reserve(tasksPerLayer * activeFrames);
+    m_taskQueue = decltype(m_taskQueue)(CompareCTUTask{}, std::move(queue));
+    for (int i = 0; i < m_param->frameNumThreads; i++)
+        m_enc.m_frameEncoder[i]->m_tmeTasks.reserve(tasksPerLayer * m_param->numLayers);
+
+    m_tld = new (std::nothrow) ThreadLocalData[m_pool->m_numWorkers];
+    if (!m_tld)
+    {
+        m_tldCount = 0;
+        return false;
+    }
     m_tldCount = m_pool->m_numWorkers;
-    m_tld = new ThreadLocalData[m_tldCount];
     for (int i = 0; i < m_tldCount; i++)
     {
         m_tld[i].analysis.initSearch(*m_param, m_enc.m_scalingList);
@@ -47,6 +69,7 @@ bool ThreadedME::create()
 
     /* start sequence at zero */
     m_enqueueSeq = 0ULL;
+    m_active = true;
 
     return true;
 }
@@ -92,7 +115,8 @@ void ThreadedME::enqueueCTUBlock(int row, int col, int width, int height, int la
     task.frame = frame;
     task.frameEnc = frameEnc;
 
-    frameEnc->m_tmeTasks.push(task);
+    assert(frameEnc->m_tmeTasks.size() < frameEnc->m_tmeTasks.capacity());
+    frameEnc->m_tmeTasks.push_back(task);
     frameEnc->m_tmeTasksLock.release();
 
     m_taskEvent.trigger();
@@ -138,11 +162,8 @@ void ThreadedME::threadMain()
             FrameEncoder* frameEnc = m_enc.m_frameEncoder[i];
             frameEnc->m_tmeTasksLock.acquire();
 
-            while (!frameEnc->m_tmeTasks.empty())
+            for (const CTUTask& task : frameEnc->m_tmeTasks)
             {
-                CTUTask task = frameEnc->m_tmeTasks.front();
-                frameEnc->m_tmeTasks.pop();
-
                 m_taskQueueLock.acquire();
                 m_taskQueue.push(task);
                 m_taskQueueLock.release();
@@ -150,6 +171,7 @@ void ThreadedME::threadMain()
                 newCTUsPushed++;
                 tryWakeOne();
             }
+            frameEnc->m_tmeTasks.clear();
 
             frameEnc->m_tmeTasksLock.release();
         }

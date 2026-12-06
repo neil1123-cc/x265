@@ -124,6 +124,21 @@ static FILE* openCutreeStats(const fs::path& path)
 #endif
 }
 
+static fs::path makeStatsDirectory(const fs::path& parent, const char* type, std::error_code& error)
+{
+    const std::string prefix = std::string(type) + std::to_string(x265_mdate()) + "-";
+    for (int attempt = 0; attempt < 64; attempt++)
+    {
+        fs::path candidate = statsIoPath(parent / (prefix + std::to_string(attempt)));
+        if (fs::create_directory(candidate, error))
+            return candidate;
+        if (error && error != std::errc::file_exists)
+            return {};
+    }
+    error = std::make_error_code(std::errc::file_exists);
+    return {};
+}
+
 static bool parseRateControlIntToken(const char* token, int& value);
 static bool parseRateControlDoubleToken(const char* token, double& value);
 
@@ -1244,12 +1259,20 @@ bool RateControl::initStats(const SPS& sps)
          * and move it to the real name only when it's complete */
         if (m_param->rc.bStatWrite)
         {
-            char *p, *statFileTmpname;
-            statFileTmpname = strcatFilename(fileName, ".temp");
-            if (!statFileTmpname)
+            m_statsPath = statsPath;
+            m_statsTempDirectory = makeStatsDirectory(statsPath.parent_path(), ".x265-stats-", pathError);
+            if (m_statsTempDirectory.empty())
+            {
+                x265_log_file(m_param, X265_LOG_ERROR, "can't create staging directory for stats file \"%s\" (%s)\n",
+                              fileName, pathError.message().c_str());
                 return false;
-            m_statFileOut = x265_fopen(statFileTmpname, "wb");
-            X265_FREE(statFileTmpname);
+            }
+            const auto name = statsPath.filename().u8string();
+            m_statsTempPath = statsIoPath(m_statsTempDirectory / (name + u8".temp"));
+            const auto statsOutput = m_statsTempPath.u8string();
+            const auto* statFileTmpname = reinterpret_cast<const char*>(statsOutput.c_str());
+            m_statFileOut = x265_fopen(statFileTmpname, "wbx");
+            m_statTempOwned = m_statFileOut != nullptr;
             if (!m_statFileOut)
             {
                 x265_log_file(m_param, X265_LOG_ERROR, "can't open stats file %s.temp\n", fileName);
@@ -1266,17 +1289,21 @@ bool RateControl::initStats(const SPS& sps)
                 x265_log_file(m_param, X265_LOG_ERROR, "can't open stats file %s.temp\n", fileName);
                 return false;
             }
-            p = x265_param2string(m_param, sps.conformanceWindow.rightOffset, sps.conformanceWindow.bottomOffset);
-            if (p)
-                fprintf(m_statFileOut, "#options: %s\n", p);
+            char* p = x265_param2string(m_param, sps.conformanceWindow.rightOffset, sps.conformanceWindow.bottomOffset);
+            const bool headerFailed = !p || fprintf(m_statFileOut, "#options: %s\n", p) < 0;
             X265_FREE(p);
+            if (headerFailed)
+            {
+                x265_log_file(m_param, X265_LOG_ERROR, "can't write stats header to \"%s.temp\"\n", fileName);
+                return false;
+            }
             if (m_param->rc.cuTree && !m_param->rc.bStatRead)
             {
-                statFileTmpname = strcatFilename(fileName, ".cutree.temp");
-                if (!statFileTmpname)
-                    return false;
-                m_cutreeStatFileOut = x265_fopen(statFileTmpname, "wb");
-                X265_FREE(statFileTmpname);
+                m_cutreeTempPath = statsIoPath(m_statsTempDirectory / (name + u8".cutree.temp"));
+                const auto cutreeOutput = m_cutreeTempPath.u8string();
+                const auto* cutreeFileTmpname = reinterpret_cast<const char*>(cutreeOutput.c_str());
+                m_cutreeStatFileOut = x265_fopen(cutreeFileTmpname, "wbx");
+                m_cutreeTempOwned = m_cutreeStatFileOut != nullptr;
                 if (!m_cutreeStatFileOut)
                 {
                     x265_log_file(m_param, X265_LOG_ERROR, "can't open mbtree stats file %s.cutree.temp\n", fileName);
@@ -1429,7 +1456,7 @@ bool RateControl::analyseABR2Pass(uint64_t allAvailableBits)
     double cplxBlur = m_param->rc.complexityBlur;
     const int filterSize = (int)(qBlur * 4) | 1;
     double expectedBits;
-    double *qScale, *blurredQscale;
+    double *qScale = nullptr, *blurredQscale;
     double baseCplx = m_ncu * (m_param->bframes ? 120 : 80);
     double clippedDuration = CLIP_DURATION(m_frameDuration) / BASE_FRAME_DURATION;
     /* Blur complexities, to reduce local fluctuation of QP.
@@ -1598,6 +1625,7 @@ bool RateControl::analyseABR2Pass(uint64_t allAvailableBits)
     return true;
 
 fail:
+    X265_FREE(qScale);
     x265_log(m_param, X265_LOG_WARNING, "two-pass ABR initialization failed\n");
     return false;
 }
@@ -3893,6 +3921,12 @@ void RateControl::snapshotAbrState(RcStats& stats) const
 /* called to write out the rate control frame stats info in multipass encodes */
 int RateControl::writeRateControlFrameStats(Frame* curFrame, RateControlEntry* rce)
 {
+    if (m_statsClosed)
+    {
+        x265_log(m_baseParam, X265_LOG_ERROR, "cannot write frame stats after finalizing the stats file\n");
+        return 1;
+    }
+
     auto failStatsWrite = [this](FILE*& file, const char* logName)
     {
         if (file)
@@ -3975,9 +4009,11 @@ int RateControl::writeRateControlFrameStats(Frame* curFrame, RateControlEntry* r
         if (fwrite(m_cuTreeStats.qpBuffer[0], sizeof(uint16_t), ncu, m_cutreeStatFileOut) < (size_t)ncu)
             goto writeFailure;
     }
+    ++m_statsFramesWritten;
     return 0;
 
     writeFailure:
+    m_statsWriteFailed = true;
     x265_log(m_param, X265_LOG_ERROR, "RatecontrolEnd: stats file write failure\n");
     failStatsWrite(m_statFileOut, "output stats file");
     failStatsWrite(m_cutreeStatFileOut, "cutree output stats file");
@@ -4006,66 +4042,205 @@ void RateControl::terminate()
     m_startEndOrder.poke();
 }
 
+bool RateControl::closeStats(bool encodeComplete) noexcept
+{
+    if (m_statsClosed)
+        return m_statsFinishedOk;
+    m_statsClosed = true;
+    if (m_statsPath.empty())
+        return true;
+
+    const char* fileName = *m_baseParam->rc.statFileName ? m_baseParam->rc.statFileName : s_defaultStatFileName;
+    auto closeOutput = [&](FILE*& file, const char* suffix)
+    {
+        if (!file)
+            return true;
+        bool closeFailed = ferror(file) != 0;
+        if (fclose(file))
+            closeFailed = true;
+        file = nullptr;
+        if (closeFailed)
+            x265_log_file(m_baseParam, X265_LOG_ERROR, "failed to close temporary stats file for \"%s%s\"\n", fileName, suffix);
+        return !closeFailed;
+    };
+    const bool paired = m_baseParam->rc.cuTree && !m_baseParam->rc.bStatRead;
+    const bool streamsReady = m_statFileOut && (!paired || m_cutreeStatFileOut);
+    const bool statsClosed = closeOutput(m_statFileOut, "");
+    const bool cutreeClosed = closeOutput(m_cutreeStatFileOut, ".cutree");
+    m_statsFinishedOk = statsClosed && cutreeClosed && !m_statsWriteFailed;
+    if (encodeComplete && m_statsFinishedOk &&
+        (!streamsReady || m_statsFramesWritten <= 0 || m_statsFramesWritten != m_top->m_encodedFrameNum))
+    {
+        x265_log_file(m_baseParam, X265_LOG_ERROR, "incomplete stats output for \"%s\"\n", fileName);
+        m_statsFinishedOk = false;
+    }
+    return m_statsFinishedOk;
+}
+
+bool RateControl::moveStats(const char* statsDestination, const char* cutreeDestination) noexcept
+{
+    if (m_statsFinished || !statsDestination || !*statsDestination || !m_statTempOwned ||
+        (m_cutreeTempOwned && (!cutreeDestination || !*cutreeDestination)) || !closeStats(true))
+        return false;
+
+    auto move = [&](const fs::path& source, const fs::path& target, const char* destination, bool& owned)
+    {
+        std::error_code error;
+        fs::rename(source, target, error);
+        if (error)
+        {
+            x265_log_file(m_baseParam, X265_LOG_ERROR, "failed to stage stats file \"%s\" (error %d)\n",
+                          destination, error.value());
+            return false;
+        }
+        owned = false;
+        return true;
+    };
+
+    try
+    {
+        std::error_code error;
+        const fs::path statsTarget = statsIoPath(statsAbsolutePath(statsDestination, error));
+        fs::path cutreeTarget;
+        if (!error && m_cutreeTempOwned)
+            cutreeTarget = statsIoPath(statsAbsolutePath(cutreeDestination, error));
+        if (error)
+            x265_log_file(m_baseParam, X265_LOG_ERROR, "failed to resolve staged stats destinations (error %d)\n", error.value());
+        else if (move(m_statsTempPath, statsTarget, statsDestination, m_statTempOwned) &&
+                 (!m_cutreeTempOwned || move(m_cutreeTempPath, cutreeTarget, cutreeDestination, m_cutreeTempOwned)))
+            return finishStats(false);
+    }
+    catch (...)
+    {
+        x265_log_file(m_baseParam, X265_LOG_ERROR, "%s", "failed to prepare staged stats destinations\n");
+    }
+    m_statsFinishedOk = false;
+    return false;
+}
+
+bool RateControl::finishStats(bool encodeComplete) noexcept
+{
+    if (m_statsFinished)
+        return m_statsFinishedOk;
+    m_statsFinished = true;
+    if (m_statsPath.empty())
+        return true;
+    // shortcut: direct API callers serialize writers to the same stats path; reuse directory locks if concurrent writers are needed.
+    const bool publish = closeStats(encodeComplete) && encodeComplete;
+
+    const char* fileName = *m_baseParam->rc.statFileName ? m_baseParam->rc.statFileName : s_defaultStatFileName;
+    fs::path backupDirectory;
+    fs::path backup;
+    auto logError = [&](const char* action, const std::error_code& error)
+    {
+        x265_log_file(m_baseParam, X265_LOG_ERROR, "%s for \"%s\" (error %d)\n", action, fileName, error.value());
+    };
+    auto removeOwned = [&](const fs::path& path)
+    {
+        std::error_code error;
+        fs::remove(path, error);
+        if (error)
+            logError("failed to remove stats transaction file", error);
+    };
+
+    bool keepBackup = false;
+    if (publish)
+    {
+        try
+        {
+            const fs::path stats = statsIoPath(m_statsPath);
+            fs::path cutree;
+            std::string backupName;
+            std::error_code error;
+            bool cutreePublished = false;
+            if (m_cutreeTempOwned)
+            {
+                cutree = m_statsPath;
+                cutree += ".cutree";
+                cutree = statsIoPath(cutree);
+                const auto oldCutree = fs::symlink_status(cutree, error);
+                if (oldCutree.type() == fs::file_type::not_found)
+                    error.clear();
+                else if (!error && fs::is_regular_file(oldCutree))
+                {
+                    backupDirectory = makeStatsDirectory(m_statsPath.parent_path(), ".x265-stats-backup-", error);
+                    if (!backupDirectory.empty())
+                    {
+                        backup = statsIoPath(backupDirectory / "cutree");
+                        backupName = backup.u8string();
+                        fs::create_hard_link(cutree, backup, error);
+                        if (error)
+                            fs::copy_file(cutree, backup, error);
+                    }
+                }
+                else if (!error)
+                    error = std::make_error_code(std::errc::invalid_argument);
+
+                // After replacing the sidecar, the text publish and rollback use only prepared paths.
+                if (!error)
+                {
+                    fs::rename(m_cutreeTempPath, cutree, error);
+                    cutreePublished = !error;
+                    if (cutreePublished)
+                        m_cutreeTempOwned = false;
+                }
+                if (error)
+                    logError("failed to publish CU-tree stats", error);
+            }
+            if (!error)
+            {
+                fs::rename(m_statsTempPath, stats, error);
+                if (error)
+                    logError("failed to publish stats", error);
+                else
+                    m_statTempOwned = false;
+            }
+            if (error && cutreePublished)
+            {
+                std::error_code rollbackError;
+                if (!backup.empty())
+                    fs::rename(backup, cutree, rollbackError);
+                else
+                    fs::remove(cutree, rollbackError);
+                if (rollbackError)
+                {
+                    logError("failed to roll back CU-tree stats", rollbackError);
+                    keepBackup = !backup.empty();
+                    if (keepBackup)
+                        x265_log_file(m_baseParam, X265_LOG_ERROR, "previous CU-tree stats retained at \"%s\"\n",
+                                      reinterpret_cast<const char*>(backupName.c_str()));
+                }
+            }
+            m_statsFinishedOk = !error;
+        }
+        catch (...)
+        {
+            m_statsFinishedOk = false;
+            x265_log_file(m_baseParam, X265_LOG_ERROR, "failed to prepare publication of stats for \"%s\"\n", fileName);
+        }
+    }
+    if (!backupDirectory.empty() && !keepBackup)
+    {
+        if (!backup.empty())
+            removeOwned(backup);
+        removeOwned(backupDirectory);
+    }
+    if (m_cutreeTempOwned)
+        removeOwned(m_cutreeTempPath);
+    if (m_statTempOwned)
+        removeOwned(m_statsTempPath);
+    if (!m_statsTempDirectory.empty())
+        removeOwned(m_statsTempDirectory);
+    return m_statsFinishedOk;
+}
+
 void RateControl::destroy()
 {
+    finishStats(false);
     unmapCutreeStats();
     const char *fileName = m_param->rc.statFileName;
     if (!std::strlen(fileName))
         fileName = s_defaultStatFileName;
-
-    if (m_statFileOut)
-    {
-        bool closeFailed = ferror(m_statFileOut) != 0;
-        if (fclose(m_statFileOut))
-            closeFailed = true;
-        if (closeFailed)
-        {
-            x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize output stats file \"%s\"\n", fileName);
-        }
-        else
-        {
-            char *tmpFileName = strcatFilename(fileName, ".temp");
-            int bError = 1;
-            if (tmpFileName)
-            {
-                x265_unlink(fileName);
-                bError = x265_rename(tmpFileName, fileName);
-            }
-            if (bError)
-            {
-                x265_log_file(m_param, X265_LOG_ERROR, "failed to rename output stats file to \"%s\"\n", fileName);
-            }
-            X265_FREE(tmpFileName);
-        }
-    }
-
-    if (m_cutreeStatFileOut)
-    {
-        char *tmpFileName = strcatFilename(fileName, ".cutree.temp");
-        char *newFileName = strcatFilename(fileName, ".cutree");
-        bool closeFailed = ferror(m_cutreeStatFileOut) != 0;
-        if (fclose(m_cutreeStatFileOut))
-            closeFailed = true;
-        if (closeFailed)
-        {
-            x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize cutree output stats file \"%s\"\n", newFileName ? newFileName : fileName);
-        }
-        else
-        {
-            int bError = 1;
-            if (tmpFileName && newFileName)
-            {
-                x265_unlink(newFileName);
-                bError = x265_rename(tmpFileName, newFileName);
-            }
-            if (bError)
-            {
-                x265_log_file(m_param, X265_LOG_ERROR, "failed to rename cutree output stats file to \"%s\"\n", newFileName);
-            }
-        }
-        X265_FREE(tmpFileName);
-        X265_FREE(newFileName);
-    }
 
     if (m_cutreeStatFileIn)
     {

@@ -39,7 +39,15 @@
     #include "dynamicHDR10/hdr10plus.h"
 #endif
 
-struct x265_encoder {};
+struct x265_encoder
+{
+    enum StatsStage { STATS_DISCARD, STATS_CLOSE, ANALYSIS_FINISH };
+    // The CLI waits for output close errors before publishing pass statistics.
+    bool m_cliStatsDeferred = false;
+    bool m_cliDiscardAnalysis = false;
+    bool (*m_cliFinishStats)(x265_encoder*, StatsStage) = nullptr;
+    bool (*m_cliMoveStats)(x265_encoder*, const char*, const char*) = nullptr;
+};
 
 namespace X265_NS {
 // private namespace
@@ -209,8 +217,10 @@ public:
     Frame*             m_exportedPic[MAX_LAYERS];
     FILE*              m_analysisFileIn;
     FILE*              m_analysisFileOut;
+    char*              m_analysisTempPath = nullptr;
+    int                m_analysisRecordsWritten = 0;
     FILE*              m_naluFile;
-    x265_param*        m_paramBase[3];
+    x265_param*        m_paramBase[3]{};
     x265_param*        m_param;
     x265_param*        m_latestParam;     // Holds latest param during a reconfigure
     x265_param*        m_zoneParam;
@@ -219,8 +229,8 @@ public:
     ThreadedME*        m_threadedME;
     AdaptiveFrameDuplication* m_dupBuffer[DUP_BUFFER];      // picture buffer of size 2
     /*Frame duplication: Two pictures used to compute PSNR */
-    pixel*             m_dupPicOne[3];
-    pixel*             m_dupPicTwo[3];
+    pixel*             m_dupPicOne[3]{};
+    pixel*             m_dupPicTwo[3]{};
 
     bool               m_externalFlush;
     /* Collect statistics globally */
@@ -261,7 +271,7 @@ public:
     double             m_cB;
     double             m_cR;
 
-    int                m_bToneMap; // Enables tone-mapping
+    int                m_bToneMap = 0; // Enables tone-mapping
     int                m_enableNal;
 
 #ifdef ENABLE_HDR10_PLUS
@@ -279,17 +289,17 @@ public:
     int                     m_zoneIndex;
 
     /* Collect frame level feature data */
-    uint64_t*               m_rdCost;
-    uint64_t*               m_variance;
-    uint32_t*               m_trainingCount;
+    uint64_t*               m_rdCost = nullptr;
+    uint64_t*               m_variance = nullptr;
+    uint32_t*               m_trainingCount = nullptr;
     int32_t                 m_startPoint;
     Lock                    m_dynamicRefineLock;
 
     bool                    m_saveCTUSize;
 
 
-    ThreadSafeInteger* zoneReadCount;
-    ThreadSafeInteger* zoneWriteCount;
+    ThreadSafeInteger* zoneReadCount = nullptr;
+    ThreadSafeInteger* zoneWriteCount = nullptr;
     /* Film grain model file */
     FILE* m_filmGrainIn;
     /* Aom film grain model file*/
@@ -306,6 +316,7 @@ public:
 
     void create();
     void stopJobs();
+    bool finishAnalysis();
     void destroy();
 
     int encode(const x265_picture* pic, x265_picture *pic_out);

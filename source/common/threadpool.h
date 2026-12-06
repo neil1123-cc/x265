@@ -80,17 +80,17 @@ class ThreadPool
 {
 public:
 
-    sleepbitmap_t m_sleepBitmap;
-    int           m_numProviders;
-    int           m_numWorkers;
-    void*         m_numaMask; // node mask in linux, cpu mask in windows
+    sleepbitmap_t m_sleepBitmap = 0;
+    int           m_numProviders = 0;
+    int           m_numWorkers = 0;
+    void*         m_numaMask = nullptr; // node mask in linux, cpu mask in windows
 #if defined(_WIN32_WINNT) && _WIN32_WINNT >= _WIN32_WINNT_WIN7 
-    GROUP_AFFINITY m_groupAffinity;
+    GROUP_AFFINITY m_groupAffinity{};
 #endif
-    bool          m_isActive;
+    std::atomic<bool> m_isActive{false};
 
-    JobProvider** m_jpTable;
-    WorkerThread* m_workers;
+    JobProvider** m_jpTable = nullptr;
+    WorkerThread* m_workers = nullptr;
 
     ThreadPool();
     ~ThreadPool();
