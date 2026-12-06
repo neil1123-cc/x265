@@ -184,6 +184,7 @@ public:
 
     bool          m_isActive;
     bool          m_sliceTypeBusy;
+    AtomicBool    m_slicetypeError{false};
     bool          m_bAdaptiveQuant;
     bool          m_outputSignalRequired;
     bool          m_bBatchMotionSearch;
@@ -335,6 +336,6 @@ protected:
     CostEstimateGroup& operator=(const CostEstimateGroup&);
 };
 
-bool computeEdge(pixel* edgePic, pixel* refPic, pixel* edgeTheta, intptr_t stride, int height, int width, bool bcalcTheta, pixel whitePixel = EDGE_THRESHOLD);
+bool computeEdge(pixel* edgePic, const pixel* refPic, pixel* edgeTheta, intptr_t stride, int height, int width, bool bcalcTheta, pixel whitePixel = EDGE_THRESHOLD, int32_t* gradMag = nullptr);
 }
 #endif // ifndef X265_SLICETYPE_H

@@ -25,120 +25,157 @@
 #include "output.h"
 #include "y4m.h"
 
-using namespace X265_NS;
-using namespace std;
+#include <new>
 
-Y4MOutput::Y4MOutput(const char* filename, int w, int h, uint32_t bitdepth, uint32_t fpsNum, uint32_t fpsDenom, int csp, int inputdepth)
+using namespace X265_NS;
+
+namespace {
+bool addPlanePixelsToFrameSize(uint64_t& frameSize, int width, int height, int csp)
+{
+    for (int i = 0; i < x265_cli_csps[csp].planes; i++)
+    {
+        uint64_t planeWidth = (uint64_t)(width >> x265_cli_csps[csp].width[i]);
+        uint64_t planeHeight = (uint64_t)(height >> x265_cli_csps[csp].height[i]);
+        uint64_t planeSize = planeWidth * planeHeight;
+        if (planeWidth && planeSize / planeWidth != planeHeight)
+            return false;
+        if (UINT64_MAX - frameSize < planeSize)
+            return false;
+        frameSize += planeSize;
+    }
+    return true;
+}
+}
+
+Y4MOutput::Y4MOutput(const char* filename, int w, int h, uint32_t bitdepth, uint32_t fpsNum, uint32_t fpsDenom, int csp, int)
     : width(w)
     , height(h)
     , bitDepth(bitdepth)
     , colorSpace(csp)
     , frameSize(0)
-    , inputDepth(inputdepth)
+    , ofs(nullptr)
+    , header(0)
+    , buf(nullptr)
+    , finalized(false)
 {
-    ofs.open(filename, ios::binary | ios::out);
-    buf = new char[width];
+    failed = false;
+    if (width <= 0 || height <= 0 || colorSpace < X265_CSP_I400 || colorSpace > X265_CSP_I444 ||
+        (bitDepth != 8 && bitDepth != 10 && bitDepth != 12))
+    {
+        failed = true;
+        return;
+    }
+    ofs = x265_fopen(filename, "wb");
+    failed = !ofs;
+    buf = new (std::nothrow) char[width];
+    if (!buf)
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate Y4M output row buffer\n");
+        failed = true;
+        return;
+    }
 
     const char *cf = (csp >= X265_CSP_I444) ? "444" : (csp >= X265_CSP_I422) ? "422" : "420";
 
     if (ofs)
     {
         if (bitDepth == 10)
-            ofs << "YUV4MPEG2 W" << width << " H" << height << " F" << fpsNum << ":" << fpsDenom << " Ip" << " C" << cf << "p10" << " XYSCSS = " << cf << "P10" << "\n";
+            failed = std::fprintf(ofs, "YUV4MPEG2 W%d H%d F%u:%u Ip C%sp10 XYSCSS = %sP10\n", width, height, fpsNum, fpsDenom, cf, cf) < 0;
         else if (bitDepth == 12)
-            ofs << "YUV4MPEG2 W" << width << " H" << height << " F" << fpsNum << ":" << fpsDenom << " Ip" << " C" << cf << "p12" << " XYSCSS = " << cf << "P12" << "\n";
+            failed = std::fprintf(ofs, "YUV4MPEG2 W%d H%d F%u:%u Ip C%sp12 XYSCSS = %sP12\n", width, height, fpsNum, fpsDenom, cf, cf) < 0;
         else
-            ofs << "YUV4MPEG2 W" << width << " H" << height << " F" << fpsNum << ":" << fpsDenom << " Ip" << " C" << cf << "\n";
+            failed = std::fprintf(ofs, "YUV4MPEG2 W%d H%d F%u:%u Ip C%s\n", width, height, fpsNum, fpsDenom, cf) < 0;
 
-        header = ofs.tellp();
+        if (!failed)
+        {
+            int64_t headerPos = ftello(ofs);
+            failed = headerPos < 0;
+            if (!failed)
+                header = (uint64_t)headerPos;
+        }
     }
 
-    for (int i = 0; i < x265_cli_csps[colorSpace].planes; i++)
-        frameSize += (uint32_t)((width >> x265_cli_csps[colorSpace].width[i]) * (height >> x265_cli_csps[colorSpace].height[i]));
+    if (!addPlanePixelsToFrameSize(frameSize, width, height, colorSpace))
+    {
+        delete [] buf;
+        buf = nullptr;
+        failed = true;
+    }
 }
 
 Y4MOutput::~Y4MOutput()
 {
-    ofs.close();
+    finalize();
     delete [] buf;
+}
+
+bool Y4MOutput::finalize()
+{
+    if (finalized)
+        return !failed;
+
+    finalized = true;
+    if (ofs)
+    {
+        failed |= std::ferror(ofs) != 0;
+        failed |= std::fflush(ofs) != 0;
+        failed |= std::fclose(ofs) != 0;
+        ofs = nullptr;
+    }
+    return !failed;
 }
 
 bool Y4MOutput::writePicture(const x265_picture& pic)
 {
-    std::ofstream::pos_type outPicPos = header;
-    if (pic.bitDepth > 8)
-        outPicPos += (uint64_t)(pic.poc * (6 + frameSize * 2));
-    else
-        outPicPos += (uint64_t)pic.poc * (6 + frameSize);
-    ofs.seekp(outPicPos);
-    ofs << "FRAME\n";
+    if (!buf || !ofs || failed)
+        return false;
 
-    if (inputDepth > 8)
+    const bool downshift = pic.bitDepth > 8 && bitDepth == 8;
+    if (pic.poc < 0 || pic.colorSpace != colorSpace || (pic.bitDepth != (int)bitDepth && !downshift))
     {
-        if (pic.bitDepth == 8 && pic.poc == 0)
-            x265_log(NULL, X265_LOG_WARNING, "y4m: down-shifting reconstructed pixels to 8 bits\n");
+        failed = true;
+        return false;
     }
 
-    X265_CHECK(pic.colorSpace == colorSpace, "invalid chroma subsampling\n");
-
-    if (inputDepth > 8)//if HIGH_BIT_DEPTH
+    const uint64_t bytesPerSample = bitDepth > 8 ? 2 : 1;
+    if (frameSize > (INT64_MAX - 6) / bytesPerSample)
     {
-        if (pic.bitDepth == 8)
-        {
-            // encoder gave us short pixels, downshift, then write
-            X265_CHECK(pic.bitDepth == 8, "invalid bit depth\n");
-            int shift = pic.bitDepth - 8;
-            for (int i = 0; i < x265_cli_csps[colorSpace].planes; i++)
-            {
-                char *src = (char*)pic.planes[i];
-                for (int h = 0; h < height >> x265_cli_csps[colorSpace].height[i]; h++)
-                {
-                    for (int w = 0; w < width >> x265_cli_csps[colorSpace].width[i]; w++)
-                        buf[w] = (char)(src[w] >> shift);
-
-                    ofs.write(buf, width >> x265_cli_csps[colorSpace].width[i]);
-                    src += pic.stride[i] / sizeof(*src);
-                }
-            }
-        }
-        else
-        {
-            X265_CHECK(pic.bitDepth > 8, "invalid bit depth\n");
-            for (int i = 0; i < x265_cli_csps[colorSpace].planes; i++)
-            {
-                uint16_t *src = (uint16_t*)pic.planes[i];
-                for (int h = 0; h < (height * 1) >> x265_cli_csps[colorSpace].height[i]; h++)
-                {
-                    ofs.write((const char*)src, (width * 2) >> x265_cli_csps[colorSpace].width[i]);
-                    src += pic.stride[i] / sizeof(*src);
-                }
-            }
-        }
+        failed = true;
+        return false;
     }
-    else if (inputDepth == 8 && pic.bitDepth > 8)
+    const uint64_t frameBytes = 6 + frameSize * bytesPerSample;
+    if ((uint64_t)pic.poc > (INT64_MAX - header) / frameBytes)
     {
-        X265_CHECK(pic.bitDepth > 8, "invalid bit depth\n");
-        for (int i = 0; i < x265_cli_csps[colorSpace].planes; i++)
-        {
-            uint16_t* src = (uint16_t*)pic.planes[i];
-            for (int h = 0; h < (height * 1) >> x265_cli_csps[colorSpace].height[i]; h++)
-            {
-                ofs.write((const char*)src, (width * 2) >> x265_cli_csps[colorSpace].width[i]);
-                src += pic.stride[i] / sizeof(*src);
-            }
-        }
+        failed = true;
+        return false;
     }
-    else
+    failed = fseeko(ofs, (int64_t)(header + (uint64_t)pic.poc * frameBytes), SEEK_SET) != 0;
+    if (failed)
+        return false;
+    failed = std::fwrite("FRAME\n", 1, 6, ofs) != 6;
+    if (failed)
+        return false;
+
+    for (int i = 0; i < x265_cli_csps[colorSpace].planes; i++)
     {
-        X265_CHECK(pic.bitDepth == 8, "invalid bit depth\n");
-        for (int i = 0; i < x265_cli_csps[colorSpace].planes; i++)
+        const int planeWidth = width >> x265_cli_csps[colorSpace].width[i];
+        const int planeHeight = height >> x265_cli_csps[colorSpace].height[i];
+        const size_t rowBytes = (size_t)planeWidth * bytesPerSample;
+        const char* src = (const char*)pic.planes[i];
+        for (int h = 0; h < planeHeight; h++)
         {
-            char *src = (char*)pic.planes[i];
-            for (int h = 0; h < height >> x265_cli_csps[colorSpace].height[i]; h++)
+            const char* row = src;
+            if (downshift)
             {
-                ofs.write(src, width >> x265_cli_csps[colorSpace].width[i]);
-                src += pic.stride[i] / sizeof(*src);
+                const uint16_t* samples = (const uint16_t*)src;
+                for (int w = 0; w < planeWidth; w++)
+                    buf[w] = (char)(samples[w] >> (pic.bitDepth - 8));
+                row = buf;
             }
+            failed = std::fwrite(row, 1, rowBytes, ofs) != rowBytes;
+            if (failed)
+                return false;
+            src += pic.stride[i];
         }
     }
 

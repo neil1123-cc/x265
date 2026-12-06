@@ -27,6 +27,8 @@
 #include "x265.h"
 
 #if _WIN32
+#include <cerrno>
+#include <memory>
 #include <sys/types.h>
 #include <sys/timeb.h>
 #include <io.h>
@@ -219,38 +221,69 @@ void general_log_file(const x265_param* param, const char* caller, int level, co
         fputs(buffer, stderr);
 }
 
+struct WidePathDeleter
+{
+    void operator()(wchar_t* path) const
+    {
+        const int error = errno;
+        std::free(path);
+        errno = error;
+    }
+};
+
+static std::unique_ptr<wchar_t, WidePathDeleter> utf8ToWidePath(const char* path)
+{
+    if (!path)
+    {
+        errno = EINVAL;
+        return {};
+    }
+
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, nullptr, 0);
+    if (!length)
+    {
+        errno = EILSEQ;
+        return {};
+    }
+    std::unique_ptr<wchar_t, WidePathDeleter> wide(static_cast<wchar_t*>(std::malloc((size_t)length * sizeof(wchar_t))));
+    if (!wide)
+    {
+        errno = ENOMEM;
+        return {};
+    }
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide.get(), length))
+    {
+        errno = EILSEQ;
+        return {};
+    }
+    return wide;
+}
+
 FILE* x265_fopen(const char* fileName, const char* mode)
 {
-    wchar_t buf_utf16[MAX_PATH * 2], mode_utf16[16];
-
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fileName, -1, buf_utf16, sizeof(buf_utf16)/sizeof(wchar_t)) &&
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, mode, -1, mode_utf16, sizeof(mode_utf16)/sizeof(wchar_t)))
+    wchar_t mode_utf16[16];
+    if (!mode || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, mode, -1, mode_utf16, 16))
     {
-        return _wfopen(buf_utf16, mode_utf16);
+        errno = EINVAL;
+        return nullptr;
     }
-    return NULL;
+    const auto path = utf8ToWidePath(fileName);
+    return path ? _wfopen(path.get(), mode_utf16) : nullptr;
 }
 
 int x265_unlink(const char* fileName)
 {
-    wchar_t buf_utf16[MAX_PATH * 2];
-
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fileName, -1, buf_utf16, sizeof(buf_utf16)/sizeof(wchar_t)))
-        return _wunlink(buf_utf16);
-
-    return -1;
+    const auto path = utf8ToWidePath(fileName);
+    return path ? _wunlink(path.get()) : -1;
 }
 
 int x265_rename(const char* oldName, const char* newName)
 {
-    wchar_t old_utf16[MAX_PATH * 2], new_utf16[MAX_PATH * 2];
-
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, oldName, -1, old_utf16, sizeof(old_utf16)/sizeof(wchar_t)) &&
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, newName, -1, new_utf16, sizeof(new_utf16)/sizeof(wchar_t)))
-    {
-        return _wrename(old_utf16, new_utf16);
-    }
-    return -1;
+    const auto oldPath = utf8ToWidePath(oldName);
+    if (!oldPath)
+        return -1;
+    const auto newPath = utf8ToWidePath(newName);
+    return newPath ? _wrename(oldPath.get(), newPath.get()) : -1;
 }
 #endif
 

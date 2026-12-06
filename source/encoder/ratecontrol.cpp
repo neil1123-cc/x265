@@ -38,6 +38,9 @@
 #include "ratecontrol.h"
 #include "sei.h"
 
+#include <cerrno>
+#include <climits>
+
 #define BR_SHIFT  6
 #define CPB_SHIFT 4
 
@@ -53,6 +56,78 @@ const int RateControl::s_slidingWindowFrames = 20;
 const char *RateControl::s_defaultStatFileName = "x265_2pass.log";
 
 namespace {
+static bool parseRateControlIntToken(const char* token, int& value)
+{
+    bool bError = false;
+    int parsedValue = x265_atoi(token, bError);
+    if (bError)
+        return false;
+
+    value = parsedValue;
+    return true;
+}
+
+static bool parseStatsIntValue(const char* p, const char* prefix, int& value)
+{
+    if (!p || !prefix)
+        return false;
+
+    size_t prefixLength = std::strlen(prefix);
+    if (std::strncmp(p, prefix, prefixLength))
+        return false;
+
+    const char* cursor = p + prefixLength;
+    const char* end = cursor;
+    while (*end && *end != ' ')
+        end++;
+
+    size_t tokenLength = (size_t)(end - cursor);
+    if (!tokenLength || tokenLength >= 16)
+        return false;
+
+    char token[16];
+    std::memcpy(token, cursor, tokenLength);
+    token[tokenLength] = '\0';
+    return parseRateControlIntToken(token, value) && (*end == ' ' || *end == '\0');
+}
+
+static bool parseStatsUintPair(const char* p, const char* prefix, char separator, uint32_t& first, uint32_t& second)
+{
+    if (!p || !prefix)
+        return false;
+
+    size_t prefixLength = std::strlen(prefix);
+    if (std::strncmp(p, prefix, prefixLength))
+        return false;
+
+    const char* cursor = p + prefixLength;
+    if (*cursor == '-')
+        return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long parsedFirst = std::strtoul(cursor, &end, 10);
+    if (errno == ERANGE || end == cursor || parsedFirst > UINT_MAX || *end != separator)
+        return false;
+
+    cursor = end + 1;
+    if (*cursor == '-')
+        return false;
+    errno = 0;
+    unsigned long parsedSecond = std::strtoul(cursor, &end, 10);
+    if (errno == ERANGE || end == cursor || parsedSecond > UINT_MAX || (*end != ' ' && *end != '\0'))
+        return false;
+
+    first = (uint32_t)parsedFirst;
+    second = (uint32_t)parsedSecond;
+    return true;
+}
+
+static bool parseStatsOptionalIntValue(const char* opts, const char* prefix, int& value)
+{
+    const char* p = opts ? std::strstr(opts, prefix) : nullptr;
+    return p && parseStatsIntValue(p, prefix, value);
+}
+
 #define CMP_OPT_FIRST_PASS(opt, param_val)\
 {\
     bErr = 0;\
@@ -536,7 +611,7 @@ bool RateControl::init(const SPS& sps)
                     return false;
                 }
                 {
-                    int i, j, m;
+                    int i, m;
                     uint32_t k, l;
                     bool bErr = false;
                     char *opts = statsBuf;
@@ -548,17 +623,43 @@ bool RateControl::init(const SPS& sps)
                     }
                     *statsIn = '\0';
                     statsIn++;
-                    if ((p = strstr(opts, " input-res=")) == 0 || sscanf(p, " input-res=%dx%d", &i, &j) != 2)
+                    if ((p = strstr(opts, " input-res=")) == 0 || !parseStatsUintPair(p, " input-res=", 'x', k, l))
                     {
                         x265_log(m_param, X265_LOG_ERROR, "Resolution specified in stats file not valid\n");
                         return false;
                     }
-                    if ((p = strstr(opts, " fps=")) == 0 || sscanf(p, " fps=%u/%u", &k, &l) != 2)
+                    uint32_t currentSourceWidth = (uint32_t)(m_param->sourceWidth - sps.conformanceWindow.rightOffset);
+                    uint32_t currentSourceHeight = (uint32_t)(m_param->sourceHeight - sps.conformanceWindow.bottomOffset);
+                    if (k != currentSourceWidth || l != currentSourceHeight)
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "input-res mismatch with 1st pass (%u x %u vs %u x %u)\n",
+                            currentSourceWidth, currentSourceHeight, k, l);
+                        return false;
+                    }
+                    if (m_param->rc.cuTree)
+                    {
+                        int firstQG;
+                        if (!parseStatsOptionalIntValue(opts, " qg-size=", firstQG) ||
+                            firstQG < 8 || firstQG > 64)
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "CU-tree qg-size specified in stats file not valid\n");
+                            X265_FREE(statsBuf);
+                            return false;
+                        }
+                        if ((firstQG == 8) != (m_param->rc.qgSize == 8))
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "CU-tree qg-size layout mismatch with 1st pass (%u vs %d)\n",
+                                m_param->rc.qgSize, firstQG);
+                            X265_FREE(statsBuf);
+                            return false;
+                        }
+                    }
+                    if ((p = strstr(opts, " fps=")) == 0 || !parseStatsUintPair(p, " fps=", '/', k, l))
                     {
                         x265_log(m_param, X265_LOG_ERROR, "fps specified in stats file not valid\n");
                         return false;
                     }
-                    if (((p = strstr(opts, " vbv-maxrate=")) == 0 || sscanf(p, " vbv-maxrate=%d", &m) != 1) && m_param->rc.rateControlMode == X265_RC_CRF)
+                    if (((p = strstr(opts, " vbv-maxrate=")) == 0 || !parseStatsIntValue(p, " vbv-maxrate=", m) || m <= 0) && m_param->rc.rateControlMode == X265_RC_CRF)
                     {
                         x265_log(m_param, X265_LOG_ERROR, "Constant rate-factor is incompatible with 2pass without vbv-maxrate in the previous pass\n");
                         return false;

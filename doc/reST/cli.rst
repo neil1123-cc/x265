@@ -1826,6 +1826,10 @@ Quality, rate control and rate distortion options
 	the inclusive range [maxCUSize, minCUSize].
 	Default: 32
 
+	When reading two-pass CU-tree statistics, both passes must use the same
+	CU-tree grid layout: 8 cannot be mixed with 16, 32 or 64. Statistics
+	without a recorded QG size must be regenerated before CU-tree reuse.
+
 	When upgrading from a build affected by the 8x8 grid bug, rerun the
 	first pass and regenerate saved analysis data containing CU QP offsets
 	for ``--qg-size 8`` encodes if the coded width or height after padding
@@ -2847,6 +2851,67 @@ ABR-ladder Options
 	the name of the encode from which analysis info has to be re-used ( set to 'nil'
 	if analysis reuse isn't preferred ), and reuse-level indicates the level ( :option:`--analysis-load-reuse-level`)
 	at which analysis info has to be reused.
+	A reference encode must appear earlier in the file; self-references and
+	cyclic references are invalid. Use a reuse level from 1 to 10 with a
+	reference, or ``0:nil`` for an encode without analysis reuse.
+	A ladder may contain at most 255 encodes. Encode names and reference names
+	must each fit in 255 bytes. All headers and references are validated before
+	parsing the per-encode CLI options. The ladder arguments read at startup
+	identify the output directories. These directories are locked and any
+	interrupted publication is recovered before media and auxiliary inputs are
+	opened. The already-read ladder arguments remain the configuration for this
+	run; recovery requires a valid ladder configuration reaching a participating
+	output directory.
+	All encodes must finish parsing their
+	options and opening their inputs before any encoding output is opened.
+
+	Regular bitstream and :option:`--recon` outputs are written to temporary
+	directories beside their destinations. GOP manifests and their companion
+	files are staged together. Existing files are replaced only after every
+	encode succeeds and all bitstream and reconstruction files close successfully.
+	After any startup recovery, an initialization, encoding, write or close
+	failure leaves those destinations unchanged; temporary files are removed
+	during normal cleanup.
+	Before publication, old destination files are backed up and a recovery plan
+	is saved to disk. If publication fails, replaced files are restored from
+	the backups and newly created destinations are removed. A failed rollback
+	preserves its backups and recovery records and reports their location.
+	Cancellation detected before the final commit step also stops publication
+	and rolls back any replaced files. A file operation already in progress may
+	finish before cancellation is checked.
+	This requires free space for the new outputs and backups alongside the old
+	files.
+
+	A later ABR invocation using any participating output directory checks the
+	recovery records before opening inputs. An unfinished publication is rolled
+	back; a completed publication only needs its recovery files cleaned up.
+	If records are damaged, required backups are missing, or a destination has
+	been changed externally, recovery stops and retains the available files.
+	Do not remove the reported recovery directories until recovery is complete.
+	The ``.x265-abr.lock`` file remains in each output directory; its OS lock
+	is released when the process exits. Concurrent ABR jobs sharing an output
+	directory are rejected while the lock is held.
+
+	Output destinations must be distinct regular files; symbolic links and
+	devices are rejected. On Windows, a not-yet-existing DOS short-name-style
+	destination such as ``VIDEO~1.HEV`` is rejected because publishing another
+	file can create that alias. Existing short names are resolved to their real
+	long names for publication and duplicate checks. Auxiliary log and statistics
+	paths must not conflict with protected output paths. File logging starts after
+	this validation.
+	Auxiliary files and external reconstruction commands are not staged.
+	A single stdout output (``-o -``) is streamed directly and cannot be rolled
+	back. Other programs can still observe a mixture of old and new files
+	during publication or rollback. The directory locks coordinate ABR jobs;
+	they do not prevent unrelated programs from modifying the same files.
+	Use output directories whose permissions prevent untrusted users from
+	altering recovery records or backups. Record checksums detect corruption;
+	they do not authenticate changes by a user who can rewrite those records.
+	Recovery after process termination is supported; power-loss durability
+	depends on the operating system, filesystem and storage device. On Windows,
+	file contents are flushed and renames request write-through, but directory
+	metadata has no equivalent supported directory-sync operation. Forced
+	termination before a recovery plan is installed can leave temporary files.
 	
 	Sample config file::
 

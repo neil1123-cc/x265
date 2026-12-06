@@ -83,6 +83,21 @@ int RAWOutput::writeFrame(const x265_nal* nal, uint32_t nalcount, x265_picture&)
 
 void RAWOutput::closeFile(int64_t, int64_t)
 {
-    if (ofs != stdout)
-        fclose(ofs);
+    if (!ofs)
+    {
+        return;
+    }
+
+    bool closeFailed = false;
+    if (ofs == stdout)
+        closeFailed = std::fflush(ofs) || std::ferror(ofs);
+    else
+    {
+        closeFailed = std::ferror(ofs) != 0;
+        if (std::fclose(ofs))
+            closeFailed = true;
+    }
+    if (closeFailed)
+        b_fail = true;
+    ofs = nullptr;
 }

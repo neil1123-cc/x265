@@ -56,6 +56,11 @@ void MKVOutput::closeFile(int64_t largest_pts, int64_t second_largest_pts)
 {
     int64_t i_last_delta;
 
+    if (!p_mkv || !p_mkv->w)
+    {
+        return;
+    }
+
     i_last_delta = p_mkv->i_timebase_den ? (int64_t)(((largest_pts - second_largest_pts) * p_mkv->i_timebase_num / p_mkv->i_timebase_den) + 0.5) : 0;
     mk_close(p_mkv->w, i_last_delta);
 }

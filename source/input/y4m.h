@@ -59,7 +59,8 @@ protected:
 
     bool alphaAvailable;
 
-    bool threadActive;
+    std::atomic<bool> threadActive;
+    std::atomic<bool> failed{true};
 
     ThreadSafeInteger readCount;
 
@@ -78,7 +79,7 @@ public:
     virtual ~Y4MInput();
     void release();
     bool isEof() const            { return ifs && feof(ifs); }
-    bool isFail()                 { return !(ifs && !ferror(ifs) && threadActive); }
+    bool isFail() { return failed.load(); }
     void startReader();
     bool readPicture(x265_picture&);
 

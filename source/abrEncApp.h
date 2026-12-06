@@ -31,12 +31,16 @@
 #include "threading.h"
 #include "x265cli.h"
 
+#include <atomic>
+#include <queue>
+
 namespace X265_NS {
     // private namespace
 
     class PassEncoder;
     class Scaler;
     class Reader;
+    class ReconPlay;
 
     class AbrEncoder
     {
@@ -44,8 +48,10 @@ namespace X265_NS {
         uint8_t           m_numEncodes;
         int               m_numInputViews; // Number of inputs for multiview-extension
         PassEncoder        **m_passEnc;
+        CLIOptions        *m_clioptArray;
         uint32_t           m_queueSize;
         ThreadSafeInteger  m_numActiveEncodes;
+        std::atomic<bool>  m_abortQueues{false};
         // Temporary duplicated param for free the analysis info, unnecessary free here
         x265_param         *m_param;    //[numEncodes]
 
@@ -63,6 +69,8 @@ namespace X265_NS {
 
         AbrEncoder(CLIOptions cliopt[], uint8_t numEncodes, int& ret);
         bool allocBuffers();
+        void abortQueues();
+        static bool isInterrupted();
         void destroy();
 
     };
@@ -77,9 +85,10 @@ namespace X265_NS {
         x265_encoder *m_encoder;
         Reader *m_reader;
         Scaler *m_scaler;
-        bool m_inputOver;
+        std::atomic<bool> m_inputOver;
+        std::atomic<uint32_t> m_analysisEnd{UINT32_MAX};
 
-        int m_threadActive;
+        std::atomic<bool> m_threadActive;
         int m_lastIdx;
         uint32_t m_outputNalsCount;
 
@@ -96,19 +105,31 @@ namespace X265_NS {
         FILE*    m_dolbyVisionRpu;/* File containing Dolby Vision BL RPU metadata */
         FILE*    m_scenecutAwareQpConfig;
 
-        int m_ret;
+        std::atomic<int> m_ret;
 
         PassEncoder(uint32_t id, CLIOptions cliopt, AbrEncoder *parent);
         int init(int &result);
         void setReuseLevel();
 
-        void startThreads();
+        bool startThreads();
         void copyInfo(x265_analysis_data *src);
+        bool handleEncodedOutput(uint32_t numEncoded, x265_picture* pic_recon, x265_picture pic_out[],
+                                 ReconPlay* reconPlay, x265_analysis_data* analysisInfo,
+                                 x265_nal* p_nal, uint32_t nal, uint32_t& outFrameCount,
+                                 std::priority_queue<int64_t>* pts_queue, bool isAbrSave);
 
         bool readPicture(x265_picture*, int view);
         void destroy();
 
     private:
+        bool prepareAnalysisCopySlot(int index, x265_analysis_data* srcAnalysis, x265_analysis_data*& dstAnalysis);
+        void commitAnalysisCopy(int index);
+        bool copyIntraAnalysis(x265_analysis_data* dstAnalysis, const x265_analysis_data* srcAnalysis);
+        bool copyInterAnalysis(x265_analysis_data* dstAnalysis, const x265_analysis_data* srcAnalysis);
+        void copyInputPictureState(x265_picture* dstPic, const x265_picture* srcPic);
+        bool loadAnalysisData(int ipread, x265_analysis_data*& resultData);
+        int selectAnalysisWriteIndex(uint32_t written);
+        void finishPass(uint32_t analysisEnd = 0);
         void threadMain();
     };
 
@@ -124,7 +145,8 @@ namespace X265_NS {
         ThreadSafeInteger m_scaledWriteCnt;
         VideoDesc* m_srcFormat;
         VideoDesc* m_dstFormat;
-        int m_threadActive;
+        bool m_initOk;
+        std::atomic<bool> m_threadActive;
         ScalerFilterManager* m_filterManager;
 
         Scaler(int threadId, int threadNum, int id, VideoDesc *src, VideoDesc * dst, PassEncoder *parentEnc);
@@ -135,7 +157,17 @@ namespace X265_NS {
             if (m_filterManager)
             {
                 delete m_filterManager;
-                m_filterManager = NULL;
+                m_filterManager = nullptr;
+            }
+            if (m_srcFormat)
+            {
+                delete m_srcFormat;
+                m_srcFormat = nullptr;
+            }
+            if (m_dstFormat)
+            {
+                delete m_dstFormat;
+                m_dstFormat = nullptr;
             }
         }
     };
@@ -146,7 +178,7 @@ namespace X265_NS {
         PassEncoder *m_parentEnc;
         int m_id;
         InputFile* m_input[MAX_VIEWS];
-        int m_threadActive;
+        std::atomic<bool> m_threadActive;
 
         Reader(int id, PassEncoder *parentEnc);
         void threadMain();

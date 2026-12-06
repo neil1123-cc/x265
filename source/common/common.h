@@ -459,6 +459,7 @@ double   x265_qp2qScale(double qp);
 uint32_t x265_picturePlaneSize(int csp, int width, int height, int plane);
 
 void*    x265_malloc(size_t size);
+
 void     x265_free(void *ptr);
 char*    x265_slurp_file(const char *filename);
 
