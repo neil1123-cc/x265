@@ -185,6 +185,9 @@ def private_console(args):
     handler = handler_type(lambda _kind: True)
     if not kernel.SetConsoleCtrlHandler(handler, True):
         raise ctypes.WinError(ctypes.get_last_error())
+    # MSYS2 can pass an inherited Ctrl-C ignore flag into this private console.
+    if not kernel.SetConsoleCtrlHandler(handler_type(), False):
+        raise ctypes.WinError(ctypes.get_last_error())
     run_case(args.exe, args.vpy_mock, args.private_case, args.work_dir)
 
 

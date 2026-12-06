@@ -281,10 +281,10 @@ jobs:
       run: mkdir -p build/8b build/10b build/12b build/8b-lib build/12b-lib build/all-8b-lib build/all-12b-lib build/all
 
     - name: Compile X265
-      env:
-        PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
       run: |
         set -euo pipefail
+
+        export PKG_CONFIG_PATH="$(cygpath -am /usr/local/lib/pkgconfig)"
 
         CPU=${{matrix.target_cpu}}
         FULL_BUILD=false
