@@ -4858,8 +4858,21 @@ def validate_warning_scan_full_gate(repo_root):
         build,
         'C++20 warning scan full-only dependency scans must close their is_full_warning_scan gate',
     )
-    for expected_tokens in (
+    unity_configure_index = require_single_command_prefix_in_scope(
+        cli_lines,
         ('configure_cxx20_scan', 'x265/source', 'build/cxx20-warning-scan-unity'),
+        dependency_gate_start,
+        dependency_gate_end,
+        build,
+        'C++20 warning scan unity configure must be inside is_full_warning_scan gate',
+    )
+    module_scan_options = [
+        arg for arg in shlex.split(cli_lines[unity_configure_index])
+        if arg.startswith('-DCMAKE_CXX_SCAN_FOR_MODULES')
+    ]
+    if module_scan_options != ['-DCMAKE_CXX_SCAN_FOR_MODULES=ON']:
+        fail('C++20 warning scan unity configure must enable module scanning to retain per-source compile commands', build)
+    for expected_tokens in (
         ('configure_cxx20_scan', 'x265/source', 'build/cxx20-warning-scan-shared-deps'),
         ('configure_cxx20_scan', 'x265/source', 'build/cxx20-warning-scan-shared-deps-asm'),
     ):

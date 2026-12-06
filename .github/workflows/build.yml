@@ -264,6 +264,7 @@ jobs:
                 -DENABLE_CLI=ON \
                 -DENABLE_ASSEMBLY=OFF \
                 -DENABLE_UNITY_BUILD=ON \
+                -DCMAKE_CXX_SCAN_FOR_MODULES=ON \
                 -DENABLE_HDR10_PLUS=ON \
                 -DENABLE_MKV=ON
               check_cxx20_commands_clang build/cxx20-warning-scan-unity \
