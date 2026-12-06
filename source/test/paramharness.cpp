@@ -585,8 +585,13 @@ static bool testCuTreeOffsetBounds(int qgSize, bool hevcAq)
     bool ok = true;
     if (hevcAq)
     {
+        const int ctuLog2 = g_log2Size[param.maxCUSize];
+        const int aqDepth = ctuLog2 - g_log2Size[qgSize];
         for (unsigned depth = 0; depth < 4; ++depth)
         {
+            if (!aqLayerDepth[6 - ctuLog2][aqDepth][depth])
+                continue;
+
             const PicQPAdaptationLayer& layer = lowres.pAQLayer[depth];
             for (unsigned i = 0; i < layer.numAQPartInWidth * layer.numAQPartInHeight; ++i)
                 ok &= std::fabs((layer.dCuTreeOffset[i] - layer.dQpOffset[i]) - param.rc.cuTreeMinQpOffset) <= 1e-9;

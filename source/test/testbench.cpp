@@ -40,6 +40,8 @@ using namespace X265_NS;
 volatile int numErrorsDuringEncoding;
 
 bool testEncoderParams();
+bool testEncoderHeaders();
+bool testEncoderSei();
 
 const char* lumaPartStr[NUM_PU_SIZES] =
 {
@@ -90,7 +92,7 @@ void do_help()
     printf("x265 optimized primitive testbench\n\n");
     printf("usage: TestBench [--cpuid CPU] [--testbench BENCH] [--nobench] [--help]\n\n");
     printf("       CPU is comma separated SIMD arch list, example: SSE4,AVX\n");
-    printf("       BENCH is one of (pixel,transforms,interp,intrapred,param)\n\n");
+    printf("       BENCH is one of (pixel,transforms,interp,intrapred,param,headers,sei)\n\n");
     printf("       --nobench disables running benchmarks, only run correctness tests\n\n");
     printf("By default, the test bench will test all benches on detected CPU architectures\n");
     printf("Options and testbench name may be truncated.\n");
@@ -182,6 +184,17 @@ int main(int argc, char *argv[])
     {
         memcpy(&primitives, &cprim, sizeof(EncoderPrimitives));
         if (!testEncoderParams())
+            return 1;
+    }
+
+    if (!testname || !strncmp(testname, "headers", strlen(testname)))
+    {
+        if (!testEncoderHeaders())
+            return 1;
+    }
+    if (!testname || !strncmp(testname, "sei", strlen(testname)))
+    {
+        if (!testEncoderSei())
             return 1;
     }
 
