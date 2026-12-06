@@ -198,6 +198,62 @@ static bool testCuTreeStrength()
     return ok;
 }
 
+#if X265_DEPTH == 10
+static bool testUhdBlurayResolutions()
+{
+#if EXPORT_C_API
+    const x265_api* api = x265_api_get(0);
+#else
+    const x265_api* api = X265_NS::x265_api_get(0);
+#endif
+    if (!api)
+        return false;
+
+    const struct { int width, height, enabled; } cases[] = {
+        { 1920, 1080, 1 },
+        { 3840, 2160, 1 },
+        { 1920, 2160, 0 },
+        { 3840, 1080, 0 },
+        { 1280, 720, 0 },
+    };
+    bool ok = true;
+    for (const auto& test : cases)
+    {
+        x265_param param;
+        if (api->param_default_preset(&param, "ultrafast", nullptr) < 0)
+            return false;
+        param.sourceWidth = test.width;
+        param.sourceHeight = test.height;
+        param.fpsNum = 24;
+        param.fpsDenom = 1;
+        param.uhdBluray = 1;
+        param.vui.colorPrimaries = param.vui.transferCharacteristics = param.vui.matrixCoeffs = 1; // BT.709
+        param.bEnableWavefront = 0;
+        param.frameNumThreads = 1;
+        std::memcpy(param.numaPools, "none", sizeof("none"));
+        param.logLevel = X265_LOG_NONE;
+
+        std::unique_ptr<x265_encoder, decltype(api->encoder_close)> encoder(api->encoder_open(&param), api->encoder_close);
+        if (!encoder)
+        {
+            std::fprintf(stderr, "UHD Blu-ray: setup failed for %dx%d\n", test.width, test.height);
+            ok = false;
+            continue;
+        }
+
+        x265_param actual{};
+        api->encoder_parameters(encoder.get(), &actual);
+        if (actual.uhdBluray != test.enabled)
+        {
+            std::fprintf(stderr, "UHD Blu-ray: %dx%d gave uhd-bd=%d, expected %d\n",
+                         test.width, test.height, actual.uhdBluray, test.enabled);
+            ok = false;
+        }
+    }
+    return ok;
+}
+#endif
+
 static bool testMcstfRangeFour()
 {
 #if EXPORT_C_API
@@ -1231,6 +1287,9 @@ bool testEncoderParams()
 {
     bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
     ok = testCuTreeStrength() && ok;
+#if X265_DEPTH == 10
+    ok = testUhdBlurayResolutions() && ok;
+#endif
     ok = testMcstfRangeFour() && ok;
     ok = testSsimRdParsing() && ok;
     ok = testAqFastEdgeParsing() && ok;
