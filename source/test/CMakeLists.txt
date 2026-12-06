@@ -45,7 +45,10 @@ add_executable(TestBench ${NASM_SRC}
     intrapredharness.cpp intrapredharness.h
     paramharness.cpp
     headersharness.cpp
-    seiharness.cpp)
+    seiharness.cpp
+    frameharness.cpp
+    threadingharness.cpp
+    fileioharness.cpp)
 
 target_link_libraries(TestBench x265-static ${PLATFORM_LIBS})
 if(LINKER_OPTIONS)
@@ -62,5 +65,13 @@ if(ENABLE_CLI AND ENABLE_LSMASH)
     target_link_libraries(Mp4Test x265-static ${PLATFORM_LIBS})
     if(LINKER_OPTIONS)
         set_target_properties(Mp4Test PROPERTIES LINK_FLAGS "${LINKER_OPTION_STR}")
+    endif()
+endif()
+
+if(ENABLE_CLI AND WIN32)
+    add_executable(OutputStagingTest outputstagingharness.cpp)
+    target_link_libraries(OutputStagingTest x265-static ${PLATFORM_LIBS})
+    if(LINKER_OPTIONS)
+        set_target_properties(OutputStagingTest PROPERTIES LINK_FLAGS "${LINKER_OPTION_STR}")
     endif()
 endif()

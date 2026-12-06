@@ -63,9 +63,10 @@ Frame::Frame()
     m_edgePic = NULL;
     m_gaussianPic = NULL;
     m_gaussianPicValid = false;
-    m_thetaPic = NULL;
-    m_edgeBitPlane = NULL;
-    m_edgeBitPic = NULL;
+    m_edgeBitPicValid = false;
+    m_thetaPic = nullptr;
+    m_edgeBitPlane = nullptr;
+    m_edgeBitPic = nullptr;
     m_isInsideWindow = 0;
 
     // mcstf

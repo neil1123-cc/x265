@@ -29,6 +29,8 @@
 #include "common.h"
 #include "x265.h"
 
+#include <atomic>
+
 #ifdef _WIN32
 #include <windows.h>
 #include "winxp.h"  // XP workarounds for CONDITION_VARIABLE and ATOMIC_OR
@@ -109,6 +111,8 @@ int64_t no_atomic_add64(int64_t* ptr, int64_t val);
 
 namespace X265_NS {
 // x265 private namespace
+
+using AtomicBool = std::atomic<bool>;
 
 #ifdef _WIN32
 
@@ -204,6 +208,18 @@ public:
     {
         EnterCriticalSection(&m_cs);
         if (m_val == prev)
+            SleepConditionVariableCS(&m_cv, &m_cs, INFINITE);
+        int ret = m_val;
+        LeaveCriticalSection(&m_cs);
+        return ret;
+    }
+
+    // Publish the stop state before calling poke() on this counter.
+    template<typename StopPredicate>
+    int waitForChange(int prev, const StopPredicate& stopped)
+    {
+        EnterCriticalSection(&m_cs);
+        while (m_val == prev && !stopped())
             SleepConditionVariableCS(&m_cv, &m_cs, INFINITE);
         int ret = m_val;
         LeaveCriticalSection(&m_cs);
@@ -455,6 +471,18 @@ public:
             pthread_cond_wait(&m_cond, &m_mutex);
         pthread_mutex_unlock(&m_mutex);
         return m_val;
+    }
+
+    // Publish the stop state before calling poke() on this counter.
+    template<typename StopPredicate>
+    int waitForChange(int prev, const StopPredicate& stopped)
+    {
+        pthread_mutex_lock(&m_mutex);
+        while (m_val == prev && !stopped())
+            pthread_cond_wait(&m_cond, &m_mutex);
+        int ret = m_val;
+        pthread_mutex_unlock(&m_mutex);
+        return ret;
     }
 
     int get()

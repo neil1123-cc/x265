@@ -459,51 +459,116 @@ namespace X265_NS {
         if (level < X265_LOG_DEBUG)
             printf("\nUse --fullhelp for a full listing (or --log-level full --help)\n");
         printf("\n\nComplete documentation may be found at http://x265.readthedocs.org/en/default/cli.html\n");
-        exit(1);
     }
 
-    void CLIOptions::destroy()
+#if ENABLE_LIBVMAF
+    static bool closeVmafInputFile(x265_param* param, FILE*& file, const char* description, const char* context)
     {
+        if (!file)
+            return false;
+
+        bool closeFailed = std::ferror(file) != 0;
+        if (std::fclose(file))
+            closeFailed = true;
+        if (closeFailed)
+            x265_log(param, X265_LOG_WARNING, "Unable to close VMAF %s file %s\n", description, context);
+        file = nullptr;
+        return closeFailed;
+    }
+#endif
+
+    bool CLIOptions::destroy()
+    {
+        bool closeFailed = false;
         if(argString && argString != orgArgv)
-            free(argString);
+            std::free(argString);
         if (stringPool)
-            free(stringPool);
+            std::free(stringPool);
 
         for (int i = 0; i < MAX_VIEWS; i++)
         {
             if (input[i])
                 input[i]->release();
-            input[i] = NULL;
+            input[i] = nullptr;
         }
         for (int i = 0; i < MAX_LAYERS; i++)
         {
             if (recon[i])
+            {
+                closeFailed |= !recon[i]->finalize();
                 recon[i]->release();
-            recon[i] = NULL;
+            }
+            recon[i] = nullptr;
         }
         if (qpfile)
-            fclose(qpfile);
-        qpfile = NULL;
+        {
+            bool fileCloseFailed = std::ferror(qpfile) != 0;
+            if (std::fclose(qpfile))
+                fileCloseFailed = true;
+            closeFailed |= fileCloseFailed;
+        }
+        qpfile = nullptr;
         if (zoneFile)
-            fclose(zoneFile);
-        zoneFile = NULL;
+        {
+            bool fileCloseFailed = std::ferror(zoneFile) != 0;
+            if (std::fclose(zoneFile))
+                fileCloseFailed = true;
+            closeFailed |= fileCloseFailed;
+        }
+        zoneFile = nullptr;
         if (dolbyVisionRpu)
-            fclose(dolbyVisionRpu);
-        dolbyVisionRpu = NULL;
+        {
+            bool fileCloseFailed = std::ferror(dolbyVisionRpu) != 0;
+            if (std::fclose(dolbyVisionRpu))
+                fileCloseFailed = true;
+            closeFailed |= fileCloseFailed;
+        }
+        dolbyVisionRpu = nullptr;
+        if (scenecutAwareQpConfig)
+        {
+            bool fileCloseFailed = std::ferror(scenecutAwareQpConfig) != 0;
+            if (std::fclose(scenecutAwareQpConfig))
+                fileCloseFailed = true;
+            closeFailed |= fileCloseFailed;
+        }
+        scenecutAwareQpConfig = nullptr;
 #if ENABLE_MULTIVIEW
         if (multiViewConfig)
-            fclose(multiViewConfig);
+        {
+            bool fileCloseFailed = std::ferror(multiViewConfig) != 0;
+            if (std::fclose(multiViewConfig))
+                fileCloseFailed = true;
+            closeFailed |= fileCloseFailed;
+        }
+        multiViewConfig = nullptr;
+#endif
+#if ENABLE_LIBVMAF
+        if (vmafData)
+        {
+            closeFailed |= closeVmafInputFile(param, vmafData->reference_file, "reference", "during CLI cleanup");
+            closeFailed |= closeVmafInputFile(param, vmafData->distorted_file, "distorted", "during CLI cleanup");
+            x265_free(vmafData);
+            vmafData = nullptr;
+        }
 #endif
         if (output)
+        {
+            output->closeFile(0, 0);
+            closeFailed |= output->isFail();
             output->release();
-        output = NULL;
+        }
+        output = nullptr;
         for (size_t i = 0; i < filters.size(); i++)
             filters[i]->release();
         filters.clear();
+        if (closeFailed)
+            x265_log(param, X265_LOG_WARNING, "CLI file handle cleanup reported a close failure\n");
+        std::free(deferredLogFile);
+        deferredLogFile = nullptr;
         if (param && api)
         {
             api->param_free(param);
-            param = NULL;
+            param = nullptr;
         }
         // Free dynamically allocated input filenames
         for (int i = 0; i < MAX_VIEWS; i++)
@@ -511,9 +576,10 @@ namespace X265_NS {
             if (inputfn[i])
             {
                 X265_FREE(inputfn[i]);
-                inputfn[i] = NULL;
+                inputfn[i] = nullptr;
             }
         }
+        return closeFailed;
    }
 
     void CLIOptions::printStatus(uint32_t frameNum)
@@ -634,6 +700,7 @@ namespace X265_NS {
         {
             printVersion(globalParam, api);
             showHelp(globalParam);
+            return true;
         }
 
         if (!globalParam->rc.zones[zonefileCount].zoneParam)
@@ -697,8 +764,159 @@ namespace X265_NS {
         return false;
     }
 
+    static const int CONFIG_LINE_BUFFER_SIZE = 4096;
+
+    static bool copyCLIString(char* dst, size_t dstSize, const char* src, const char* context)
+    {
+        if (!dst || !dstSize || !src)
+            return false;
+
+        size_t length = std::strlen(src);
+        if (length >= dstSize)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "%s exceeds supported length\n", context);
+            return false;
+        }
+
+        std::memcpy(dst, src, length + 1);
+        return true;
+    }
+
+    static bool tokenizeConfigFileArgs(char* start, char** args, int maxArgs, int& argCount, const char* context)
+    {
+        if (!start || !args || maxArgs < 2)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "%s is missing arguments\n", context);
+            return false;
+        }
+
+        return walkConfigTokens(start,
+            [&]() -> bool
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "%s is missing arguments\n", context);
+                return false;
+            },
+            [&](char* token) -> bool
+            {
+                if (argCount + 1 >= maxArgs)
+                {
+                    x265_log(nullptr, X265_LOG_ERROR, "%s exceeds supported argument count\n", context);
+                    return false;
+                }
+                args[argCount] = token;
+                return true;
+            },
+            [&](char* token, char ch, size_t tokenLength) -> bool
+            {
+                token[tokenLength] = ch;
+                return true;
+            },
+            [&](char* token, size_t tokenLength) -> bool
+            {
+                token[tokenLength] = '\0';
+                argCount++;
+                return true;
+            },
+            [&]() -> bool
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "%s has an unterminated quoted argument\n", context);
+                return false;
+            },
+            [&]() -> bool
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "%s has an empty argument\n", context);
+                return false;
+            }) && (args[argCount] = nullptr, true);
+    }
+
+    static bool prepareConfigSubparseArgs(char* start, char** args, int maxArgs, int& argCount, const char* context, int lineNumber)
+    {
+        argCount = 0;
+        // Adding a dummy string to avoid file parsing error
+        args[argCount++] = (char*)"x265";
+        return tokenizeConfigFileArgs(start, args, maxArgs, argCount, context) &&
+            !rejectCliExitRequest(argCount, args, context, lineNumber);
+    }
+
+    static bool rewindConfigFile(FILE* configFile, const char* context)
+    {
+        if (!configFile || !context)
+            return false;
+
+        clearerr(configFile);
+        if (std::fseek(configFile, 0, SEEK_SET))
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to rewind %s\n", context);
+            return false;
+        }
+        return true;
+    }
+
+    static bool parseCliIntOptarg(const char* optarg, int& value)
+    {
+        bool bError = false;
+        int parsedValue = x265_atoi(optarg, bError);
+        if (bError || parsedValue < 0)
+            return false;
+
+        value = parsedValue;
+        return true;
+    }
+
+    static bool isRecognizedOutputBitDepth(int depth)
+    {
+        return depth == 8 || depth == 10 || depth == 12;
+    }
+
+    static bool prepareCliApiFromOptions(int argc, char** argv, const x265_api*& api)
+    {
+        int outputBitDepth = 0;
+        bool explicitOutputDepth = false;
+        const char* profile = nullptr;
+        for (optind = 0;;)
+        {
+            int c = getopt_long(argc, argv, short_options, long_options, nullptr);
+            if (c == -1)
+                break;
+            else if (c == 'D')
+            {
+                int parsedOutputBitDepth = 0;
+                bool bOutputBitDepthError = !parseCliIntOptarg(optarg, parsedOutputBitDepth) ||
+                                            !isRecognizedOutputBitDepth(parsedOutputBitDepth);
+                if (bOutputBitDepthError)
+                    return false;
+                explicitOutputDepth = true;
+                outputBitDepth = parsedOutputBitDepth;
+            }
+            else if (c == 'P')
+                profile = optarg;
+        }
+
+        if (!outputBitDepth && profile)
+        {
+            /* try to derive the output bit depth from the requested profile */
+            if (std::strstr(profile, "10"))
+                outputBitDepth = 10;
+            else if (std::strstr(profile, "12"))
+                outputBitDepth = 12;
+            else
+                outputBitDepth = 8;
+        }
+
+        api = x265_api_get(outputBitDepth);
+        if (!api)
+        {
+            if (explicitOutputDepth)
+                return false;
+            x265_log(nullptr, X265_LOG_WARNING, "falling back to default bit-depth\n");
+            api = x265_api_get(0);
+        }
+        return true;
+    }
+
     bool CLIOptions::parse(int argc, char **argv)
     {
+        parseExitCode = -1;
         if (argc <= 1)
         {
             x265_log(NULL, X265_LOG_ERROR, "No input file. Run x265 --help for a list of options.\n");
@@ -787,6 +1005,8 @@ namespace X265_NS {
         {
             printVersion(param, api);
             showHelp(param);
+            parseExitCode = 1;
+            return false;
         }
 
         //Set enable SVT-HEVC encoder first if found in the command line
@@ -804,12 +1024,14 @@ namespace X265_NS {
             case 'h':
                 printVersion(param, api);
                 showHelp(param);
-                break;
+                parseExitCode = 0;
+                return false;
 
             case 'V':
                 printVersion(param, api);
                 x265_report_simd(param);
-                exit(0);
+                parseExitCode = 0;
+                return false;
 
             default:
                 if (long_options_index < 0 && c > 0)
@@ -848,7 +1070,21 @@ namespace X265_NS {
                 OPT("no-progress") this->bProgress = false;
                 OPT("stylish") this->param->bStylish = true;
                 OPT("output") outputfn = optarg;
-                OPT("input") strncpy(inputfn[0] , optarg, 1024);
+                OPT("log-file")
+                {
+                    bError |= api->param_parse(param, "log-file", optarg) != 0;
+                    if (isAbrLadderConfig)
+                    {
+                        std::free(deferredLogFile);
+                        deferredLogFile = param->logfn;
+                        param->logfn = nullptr;
+                    }
+                }
+                OPT("input")
+                {
+                    if (!copyCLIString(inputfn[0], 1024, optarg, "Input filename"))
+                        return true;
+                }
                 OPT("recon") reconfn[0] = optarg;
                 OPT("input-depth") inputBitDepth = (uint32_t)x265_atoi(optarg, bError);
                 OPT("vf") this->vf = optarg;
@@ -912,7 +1148,8 @@ namespace X265_NS {
                     param->logLevel = X265_LOG_FULL;
                     printVersion(param, api);
                     showHelp(param);
-                    break;
+                    parseExitCode = 0;
+                    return false;
                 }
                 else
                     bError |= !!api->param_parse(param, long_options[long_options_index].name, optarg);
@@ -1105,14 +1342,51 @@ namespace X265_NS {
 
         if (reconfn[0])
         {
+            if (isAbrLadderConfig && !*reconfn[0])
+            {
+                x265_log(param, X265_LOG_ERROR, "ABR recon filename must not be empty\n");
+                return true;
+            }
             if (reconFileBitDepth == 0)
                 reconFileBitDepth = param->internalBitDepth;
 #if ENABLE_ALPHA || ENABLE_MULTIVIEW
             if (param->bEnableAlpha || param->numViews > 1)
             {
-                char* temp = new char[strlen(reconfn[0])];
-                strcpy(temp, reconfn[0]);
-                const char* token = strtok(temp, ".");
+                std::string temp = reconfn[0];
+                const size_t separator = temp.find_last_of("/\\");
+                const size_t basename = separator == std::string::npos ? 0 : separator + 1;
+                size_t extensionPos = temp.find_last_of('.');
+                if (extensionPos != std::string::npos && extensionPos < basename)
+                    extensionPos = std::string::npos;
+                if (extensionPos == basename)
+                {
+                    x265_log(param, X265_LOG_ERROR, "recon file name must include a non-empty base name for alpha or multiview output\n");
+                    for (int releaseIdx = 0; releaseIdx < viewCount; releaseIdx++)
+                    {
+                        if (this->input[releaseIdx])
+                        {
+                            this->input[releaseIdx]->release();
+                            this->input[releaseIdx] = nullptr;
+                        }
+                    }
+                    return true;
+                }
+                if (extensionPos != std::string::npos)
+                    temp.erase(extensionPos);
+                if (temp.empty())
+                {
+                    x265_log(param, X265_LOG_ERROR, "recon file name must include a non-empty base name for alpha or multiview output\n");
+                    for (int releaseIdx = 0; releaseIdx < viewCount; releaseIdx++)
+                    {
+                        if (this->input[releaseIdx])
+                        {
+                            this->input[releaseIdx]->release();
+                            this->input[releaseIdx] = nullptr;
+                        }
+                    }
+                    return true;
+                }
+                derivedReconNames.reserve(param->numLayers);
                 for (int view = 0; view < param->numLayers; view++)
                 {
                     char* buf = new char[strlen(temp) + 7];
@@ -1122,14 +1396,89 @@ namespace X265_NS {
             }
 #endif
             for (int i = 0; i < param->numLayers; i++)
+                reconFileNames[i] = reconfn[i];
+        }
+        outputInfo = info[0];
+        outputFileName = outputfn;
+        reconBitDepth = reconFileBitDepth;
+        return isAbrLadderConfig ? false : openOutputs(nullptr);
+    }
+
+    bool CLIOptions::checkAuxiliaryOutputs(const OutputStaging& staging) const
+    {
+        if (!staging.checkAuxiliary(deferredLogFile) || !staging.checkAuxiliary(param->csvfn) ||
+            !staging.checkAuxiliary(param->pgfn))
+            return false;
+        const auto checkStats = [&staging](const char* name) {
+            return staging.checkAuxiliary(name) &&
+                staging.checkAuxiliary((std::string(name) + ".temp").c_str());
+        };
+        if (param->rc.bStatWrite)
+        {
+            const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
+            if (!checkStats(name))
+                return false;
+            if (param->rc.cuTree && (!param->rc.bStatRead || param->analysisMultiPassRefine) &&
+                param->rc.dataShareMode == X265_SHARE_MODE_FILE &&
+                !checkStats((std::string(name) + ".cutree").c_str()))
+                return false;
+            if (param->analysisMultiPassRefine || param->analysisMultiPassDistortion)
+            {
+                name = *param->analysisReuseFileName ? param->analysisReuseFileName : "x265_analysis.dat";
+                if (!checkStats(name))
+                    return false;
+            }
+        }
+        // Multi-encode ladders exchange analysis in memory.
+        if (*param->analysisSave && param->bUseAnalysisFile && !checkStats(param->analysisSave))
+            return false;
+        return true;
+    }
+
+    bool CLIOptions::openOutputs(OutputStaging* staging)
+    {
+        InputFileInfo info[MAX_VIEWS] = {};
+        info[0] = outputInfo;
+#if ENABLE_MULTIVIEW
+        const int viewCount = param->format != 0 ? 1 : param->numViews;
+#endif
+        const int reconFileBitDepth = reconBitDepth;
+        std::string stagedOutput;
+        std::string stagedRecon[MAX_LAYERS];
+        const char* outputfn = outputFileName.c_str();
+        const char* reconfn[MAX_LAYERS] = { nullptr };
+        if (staging && !staging->prepare(outputfn, stagedOutput, true))
+            return true;
+        if (staging)
+            outputfn = stagedOutput.c_str();
+        for (int i = 0; i < param->numLayers; i++)
+        {
+            if (reconFileNames[i].empty())
+                continue;
+            reconfn[i] = reconFileNames[i].c_str();
+            if (staging)
+            {
+                if (!staging->prepare(reconfn[i], stagedRecon[i]))
+                    return true;
+                reconfn[i] = stagedRecon[i].c_str();
+            }
+        }
+        if (reconfn[0])
+        {
+            for (int i = 0; i < param->numLayers; i++)
             {
                 this->recon[i] = ReconFile::open(reconfn[i], param->sourceWidth, param->sourceHeight, reconFileBitDepth,
                     param->fpsNum, param->fpsDenom, param->internalCsp, param->sourceBitDepth);
                 if (this->recon[i]->isFail())
                 {
                     x265_log(param, X265_LOG_WARNING, "unable to write reconstructed outputs file\n");
-                    this->recon[i]->release();
-                    this->recon[i] = 0;
+                    if (this->recon[i])
+                    {
+                        this->recon[i]->release();
+                        this->recon[i] = 0;
+                    }
+                    if (staging)
+                        return true;
                 }
                 else
                     general_log(param, this->recon[i]->getName(), X265_LOG_INFO,
@@ -1168,7 +1517,7 @@ namespace X265_NS {
             x265_log_file(param, X265_LOG_ERROR, "failed to open output file <%s> for writing\n", outputfn);
             return true;
         }
-        general_log_file(param, this->output->getName(), X265_LOG_INFO, "output file: %s\n", outputfn);
+        general_log_file(param, this->output->getName(), X265_LOG_INFO, "output file: %s\n", outputFileName.c_str());
 
         for (int view = 0; view < MAX_VIEWS; view++)
         {
@@ -1323,80 +1672,75 @@ namespace X265_NS {
 
     bool CLIOptions::parseScenecutAwareQpConfig()
     {
-        char line[256];
+        char line[CONFIG_LINE_BUFFER_SIZE];
         char* argLine;
-        rewind(scenecutAwareQpConfig);
-        while (fgets(line, sizeof(line), scenecutAwareQpConfig))
+        x265_param stagedParam = *param;
+        int lineNumber = 0;
+        bool foundConfig = false;
+        if (!rewindConfigFile(scenecutAwareQpConfig, "Scenecut-aware QP config"))
+            return false;
+        while (std::fgets(line, sizeof(line), scenecutAwareQpConfig))
         {
-            if (*line == '#' || (strcmp(line, "\r\n") == 0))
+            lineNumber++;
+            if (!validateConfigFileLine(scenecutAwareQpConfig, "Scenecut-aware QP config", lineNumber, line, sizeof(line)))
+                return false;
+            char* entry = line;
+            while (std::isspace((unsigned char)*entry)) entry++;
+            if (*entry == '#' || *entry == '\0' || (std::strcmp(entry, "\r\n") == 0) || (std::strcmp(entry, "\n") == 0))
                 continue;
-            int index = (int)strcspn(line, "\r\n");
+            if (foundConfig)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Scenecut-aware QP config supports only one entry (extra entry at line %d)\n", lineNumber);
+                return false;
+            }
+            int index = (int)std::strcspn(line, "\r\n");
             line[index] = '\0';
             argLine = line;
-            while (isspace((unsigned char)*argLine)) argLine++;
-            char* start = strchr(argLine, '-');
+            while (std::isspace((unsigned char)*argLine)) argLine++;
+            char* start = std::strchr(argLine, '-');
+            if (!start)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Missing scenecut-aware QP config arguments at line %d\n", lineNumber);
+                return false;
+            }
+            foundConfig = true;
+            char **args = (char**)std::malloc(256 * sizeof(char *));
+            if (!args)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate scenecut-aware QP config arguments\n");
+                return false;
+            }
             int argCount = 0;
-            char **args = (char**)malloc(256 * sizeof(char *));
-            //Adding a dummy string to avoid file parsing error
-            args[argCount++] = (char *)"x265";
-            char* token = strtok(start, " ");
-            while (token)
+            if (!prepareConfigSubparseArgs(start, args, 256, argCount, "Scenecut-aware QP config", lineNumber))
             {
-                args[argCount++] = token;
-                token = strtok(NULL, " ");
+                std::free(args);
+                return false;
             }
-            args[argCount] = NULL;
             CLIOptions cliopt;
-            if (cliopt.parseScenecutAwareQpParam(argCount, args, param))
+            if (cliopt.parseScenecutAwareQpParam(argCount, args, &stagedParam))
             {
+                std::free(args);
                 cliopt.destroy();
-                if (cliopt.api)
-                    cliopt.api->param_free(cliopt.param);
-                exit(1);
+                x265_log(nullptr, X265_LOG_ERROR, "Invalid scenecut-aware QP config arguments at line %d\n", lineNumber);
+                return false;
             }
-            break;
+            std::free(args);
         }
-        return 1;
+        if (!foundConfig)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "Scenecut-aware QP config contains no valid entries\n");
+            return false;
+        }
+        *param = stagedParam;
+        return true;
     }
     bool CLIOptions::parseScenecutAwareQpParam(int argc, char **argv, x265_param* globalParam)
     {
         bool bError = false;
-        int bShowHelp = false;
-        int outputBitDepth = 0;
-        const char *profile = NULL;
-        /* Presets are applied before all other options. */
-        for (optind = 0;;)
+        if (!prepareCliApiFromOptions(argc, argv, api))
         {
-            int c = getopt_long(argc, argv, short_options, long_options, NULL);
-            if (c == -1)
-                break;
-            else if (c == 'D')
-                outputBitDepth = atoi(optarg);
-            else if (c == 'P')
-                profile = optarg;
-            else if (c == '?')
-                bShowHelp = true;
-        }
-        if (!outputBitDepth && profile)
-        {
-            /*try to derive the output bit depth from the requested profile*/
-            if (strstr(profile, "10"))
-                outputBitDepth = 10;
-            else if (strstr(profile, "12"))
-                outputBitDepth = 12;
-            else
-                outputBitDepth = 8;
-        }
-        api = x265_api_get(outputBitDepth);
-        if (!api)
-        {
-            x265_log(NULL, X265_LOG_WARNING, "falling back to default bit-depth\n");
-            api = x265_api_get(0);
-        }
-        if (bShowHelp)
-        {
-            printVersion(globalParam, api);
-            showHelp(globalParam);
+            x265_log(nullptr, X265_LOG_ERROR, "invalid argument: %s = %s\n", "output-depth", optarg);
+            return true;
         }
         for (optind = 0;;)
         {
@@ -1404,6 +1748,8 @@ namespace X265_NS {
             int c = getopt_long(argc, argv, short_options, long_options, &long_options_index);
             if (c == -1)
                 break;
+            if (c == '?')
+                return true;
             if (long_options_index < 0 && c > 0)
             {
                 for (size_t i = 0; i < sizeof(long_options) / sizeof(long_options[0]); i++)
@@ -1418,26 +1764,26 @@ namespace X265_NS {
                 {
                     /* getopt_long might have already printed an error message */
                     if (c != 63)
-                        x265_log(NULL, X265_LOG_WARNING, "internal error: short option '%c' has no long option\n", c);
+                        x265_log(nullptr, X265_LOG_WARNING, "internal error: short option '%c' has no long option\n", c);
                     return true;
                 }
             }
             if (long_options_index < 0)
             {
-                x265_log(NULL, X265_LOG_WARNING, "short option '%c' unrecognized\n", c);
+                x265_log(nullptr, X265_LOG_WARNING, "short option '%c' unrecognized\n", c);
                 return true;
             }
-            bError |= !!api->scenecut_aware_qp_param_parse(globalParam, long_options[long_options_index].name, optarg);
+            bError |= api->scenecut_aware_qp_param_parse(globalParam, long_options[long_options_index].name, optarg) != 0;
             if (bError)
             {
                 const char *name = long_options_index > 0 ? long_options[long_options_index].name : argv[optind - 2];
-                x265_log(NULL, X265_LOG_ERROR, "invalid argument: %s = %s\n", name, optarg);
+                x265_log(nullptr, X265_LOG_ERROR, "invalid argument: %s = %s\n", name, optarg);
                 return true;
             }
         }
         if (optind < argc)
         {
-            x265_log(param, X265_LOG_WARNING, "extra unused command arguments given <%s>\n", argv[optind]);
+            x265_log(nullptr, X265_LOG_ERROR, "extra unused scenecut-aware QP config arguments given <%s>\n", argv[optind]);
             return true;
         }
         return false;

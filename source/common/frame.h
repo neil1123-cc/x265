@@ -157,6 +157,7 @@ public:
     pixel*                 m_edgePic;
     pixel*                 m_gaussianPic;
     bool                   m_gaussianPicValid;
+    bool                   m_edgeBitPicValid;
     pixel*                 m_thetaPic;
 
     /* edge bit plane for rskips 2 and 3 */
@@ -190,6 +191,7 @@ public:
     bool createSubSample();
     bool allocEncodeData(x265_param *param, const SPS& sps);
     void reinit(const SPS& sps);
+    bool ensureEdgeBitPic();
     void destroy();
 };
 }

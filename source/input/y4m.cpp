@@ -79,6 +79,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
             framesize += (stride * ((height * (format == 2 ? 2 : 1)) >> x265_cli_csps[colorSpace].height[i]));
         }
 
+        failed.store(false);
         threadActive = true;
         for (int q = 0; q < QUEUE_SIZE; q++)
         {
@@ -86,6 +87,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
             if (!buf[q])
             {
                 x265_log(NULL, X265_LOG_ERROR, "y4m: buffer allocation failure, aborting");
+                failed.store(true);
                 threadActive = false;
                 break;
             }
@@ -323,58 +325,77 @@ bool Y4MInput::parseHeader()
 void Y4MInput::startReader()
 {
 #if ENABLE_THREADING
-    if (threadActive)
-        start();
+    if (threadActive.load() && !start())
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "y4m: unable to start reader thread\n");
+        failed.store(true);
+        threadActive.store(false);
+        writeCount.poke();
+    }
 #endif
 }
 
 void Y4MInput::threadMain()
 {
     THREAD_NAME("Y4MRead", 0);
-    do
+    while (threadActive.load())
     {
         if (!populateFrameQueue())
             break;
     }
-    while (threadActive);
 
-    threadActive = false;
+    threadActive.store(false);
     writeCount.poke();
 }
 bool Y4MInput::populateFrameQueue()
 {
-    if (!ifs || ferror(ifs))
+    if (!ifs || std::ferror(ifs))
+    {
+        failed.store(true);
         return false;
+    }
+    /* wait for room in the ring buffer before starting the next read */
+    int written = writeCount.get();
+    int read = readCount.get();
+    while (threadActive.load() && written - read > QUEUE_SIZE - 2)
+        read = readCount.waitForChange(read, [this] { return !threadActive.load(); });
+    if (!threadActive.load())
+        return false;
+
     /* strip off the FRAME\n header */
     char hbuf[sizeof(header) + 1];
-    if (fread(hbuf, sizeof(hbuf), 1, ifs) != 1 || memcmp(hbuf, header, sizeof(header)))
+    size_t headerBytes = std::fread(hbuf, 1, sizeof(hbuf), ifs);
+    if (!headerBytes && std::feof(ifs))
+        return false;
+    if (headerBytes != sizeof(hbuf) || std::memcmp(hbuf, header, sizeof(header)))
     {
-        if (!feof(ifs))
-            x265_log(NULL, X265_LOG_ERROR, "y4m: frame header missing\n");
+        x265_log(nullptr, X265_LOG_ERROR, "y4m: frame header missing\n");
+        failed.store(true);
         return false;
     }
     /* consume bytes up to line feed */
     int c = hbuf[sizeof(header)];
     while (c != '\n')
-        if ((c = fgetc(ifs)) == EOF)
-            break;
-    /* wait for room in the ring buffer */
-    int written = writeCount.get();
-    int read = readCount.get();
-    while (written - read > QUEUE_SIZE - 2)
     {
-        read = readCount.waitForChange(read);
-        if (!threadActive)
+        if ((c = std::fgetc(ifs)) == EOF)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "y4m: frame header truncated\n");
+            failed.store(true);
             return false;
+        }
     }
     ProfileScopeEvent(frameRead);
-    if (fread(buf[written % QUEUE_SIZE], framesize, 1, ifs) == 1)
+    if (std::fread(buf[written % QUEUE_SIZE], framesize, 1, ifs) == 1)
     {
         writeCount.incr();
         return true;
     }
     else
+    {
+        x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "y4m: frame payload truncated\n" : "y4m: frame payload read failed\n");
+        failed.store(true);
         return false;
+    }
 }
 
 bool Y4MInput::readPicture(x265_picture& pic)
@@ -384,13 +405,13 @@ bool Y4MInput::readPicture(x265_picture& pic)
 
 #if ENABLE_THREADING
 
-    /* only wait if the read thread is still active */
-    while (threadActive && read == written)
-        written = writeCount.waitForChange(written);
+    if (read == written)
+        written = writeCount.waitForChange(written, [this] { return !threadActive.load(); });
 
 #else
 
-    populateFrameQueue();
+    if (read == written && populateFrameQueue())
+        written = writeCount.get();
 
 #endif // if ENABLE_THREADING
 

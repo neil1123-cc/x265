@@ -54,7 +54,7 @@ public:
     sleepbitmap_t m_ownerBitmap;
     int           m_jpId;
     int           m_sliceType;
-    bool          m_helpWanted;
+    AtomicBool    m_helpWanted;
     bool          m_isFrameEncoder; /* rather ugly hack, but nothing better presents itself */
 
     JobProvider()

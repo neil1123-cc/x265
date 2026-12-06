@@ -952,6 +952,15 @@ jobs:
         test "$status" -eq 3
         grep -F 'display width exceeds MP4 fixed-point range after SAR scaling' smoke_mp4_overflow.log
 
+    - name: ABR and CU-tree Regression Tests
+      if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+      run: |
+        ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=64x36:rate=24 -frames:v 4 -pix_fmt yuv420p10le -f rawvideo smoke_abr.yuv
+        python x265/.github/scripts/check_abr_queue_shutdown.py --encoder build/10b/x265.exe --input smoke_abr.yuv --output-dir .tmp-abr-queue
+        python x265/.github/scripts/check_abr_output_transaction.py --encoder build/10b/x265.exe --harness build/10b/test/OutputStagingTest.exe --output-dir .tmp-abr-transaction
+        ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x90:rate=24 -frames:v 4 -pix_fmt yuv420p smoke_2pass_stats.y4m
+        python x265/.github/scripts/check_cutree_stats_qg.py --encoder build/10b/x265.exe --input smoke_2pass_stats.y4m
+
     - name: MP4 Regression Test (10-bit)
       if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
       run: build/10b/test/Mp4Test.exe

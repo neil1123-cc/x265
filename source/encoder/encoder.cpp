@@ -1723,6 +1723,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 inFrame[layer]->m_lowres.satdCost = (int64_t)-1;
                 inFrame[layer]->m_lowresInit = false;
                 inFrame[layer]->m_gaussianPicValid = false;
+                inFrame[layer]->m_edgeBitPicValid = false;
                 inFrame[layer]->m_isInsideWindow = 0;
                 inFrame[layer]->m_tempLayer = 0;
                 inFrame[layer]->m_sameLayerRefPic = 0;
@@ -2280,6 +2281,11 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
          * curEncoder is guaranteed to be idle at this point */
         if (!pass)
             frameEnc[0] = m_lookahead->getDecidedPicture();
+        if (!frameEnc[0] && !pass && m_lookahead->m_slicetypeError.load())
+        {
+            m_aborted = true;
+            return -1;
+        }
         if (frameEnc[0] && !pass && (!m_param->chunkEnd || (m_encodedFrameNum < m_param->chunkEnd)))
         {
 
@@ -2669,6 +2675,7 @@ int Encoder::reconfigureParam(x265_param* encParam, x265_param* param)
 
         encParam->rc.aqMode = param->rc.aqMode;
         encParam->rc.aqStrength = param->rc.aqStrength;
+        encParam->rc.aqBiasStrength = param->rc.aqBiasStrength;
         encParam->rc.aqFastEdge = param->rc.aqFastEdge;
         encParam->noiseReductionInter = param->noiseReductionInter;
         encParam->noiseReductionIntra = param->noiseReductionIntra;
@@ -3859,6 +3866,7 @@ void Encoder::configureZone(x265_param *p, x265_param *zone)
 
         p->rc.aqMode = zone->rc.aqMode;
         p->rc.aqStrength = zone->rc.aqStrength;
+        p->rc.aqBiasStrength = zone->rc.aqBiasStrength;
         p->rc.aqFastEdge = zone->rc.aqFastEdge;
         p->noiseReductionInter = zone->noiseReductionInter;
         p->noiseReductionIntra = zone->noiseReductionIntra;
@@ -4703,6 +4711,11 @@ void Encoder::configure(x265_param *p)
         x265_log(p, X265_LOG_WARNING, "maxSlices can not be more than min(rows, MAX_NAL_UNITS-1), force set to %d\n", slicesLimit);
         p->maxSlices = slicesLimit;
     }
+    if (std::strlen(p->videoSignalTypePreset))     // Default disabled.
+        configureVideoSignalTypePreset(p);
+    if (p->dolbyProfile)     // Default disabled.
+        configureDolbyVisionParams(p);
+
     if (p->bHDR10Opt)
     {
         if (p->internalCsp != X265_CSP_I420 || p->internalBitDepth != 10 || p->vui.colorPrimaries != 9 ||
@@ -4751,9 +4764,6 @@ void Encoder::configure(x265_param *p)
         p->chunkStart = p->chunkEnd = 0;
         x265_log(p, X265_LOG_WARNING, "chunk-end cannot be less than chunk-start. Disabling chunking.\n");
     }
-
-    if (p->dolbyProfile)     // Default disabled.
-        configureDolbyVisionParams(p);
 
     if (p->rc.zonefileCount && p->rc.zoneCount)
     {

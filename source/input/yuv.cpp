@@ -83,7 +83,10 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
     else
         ifs = x265_fopen(info.filename, "rb");
     if (ifs && !ferror(ifs))
+    {
+        failed.store(false);
         threadActive = true;
+    }
     else
     {
         if (ifs && ifs != stdin)
@@ -98,6 +101,7 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
         if (buf[i] == NULL)
         {
             x265_log(NULL, X265_LOG_ERROR, "yuv: buffer allocation failure, aborting\n");
+            failed.store(true);
             threadActive = false;
             return;
         }
@@ -154,45 +158,57 @@ void YUVInput::release()
 void YUVInput::startReader()
 {
 #if ENABLE_THREADING
-    if (threadActive)
-        start();
+    if (threadActive.load() && !start())
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "yuv: unable to start reader thread\n");
+        failed.store(true);
+        threadActive.store(false);
+        writeCount.poke();
+    }
 #endif
 }
 
 void YUVInput::threadMain()
 {
     THREAD_NAME("YUVRead", 0);
-    while (threadActive)
+    while (threadActive.load())
     {
         if (!populateFrameQueue())
             break;
     }
 
-    threadActive = false;
+    threadActive.store(false);
     writeCount.poke();
 }
 bool YUVInput::populateFrameQueue()
 {
-    if (!ifs || ferror(ifs))
+    if (!ifs || std::ferror(ifs))
+    {
+        failed.store(true);
         return false;
+    }
     /* wait for room in the ring buffer */
     int written = writeCount.get();
     int read = readCount.get();
-    while (written - read > QUEUE_SIZE - 2)
-    {
-        read = readCount.waitForChange(read);
-        if (!threadActive)
-            // release() has been called
-            return false;
-    }
+    while (threadActive.load() && written - read > QUEUE_SIZE - 2)
+        read = readCount.waitForChange(read, [this] { return !threadActive.load(); });
+    if (!threadActive.load())
+        return false;
     ProfileScopeEvent(frameRead);
-    if (fread(buf[written % QUEUE_SIZE], framesize, 1, ifs) == 1)
+    size_t frameBytes = std::fread(buf[written % QUEUE_SIZE], 1, framesize, ifs);
+    if (!frameBytes && std::feof(ifs))
+        return false;
+    if (frameBytes == framesize)
     {
         writeCount.incr();
         return true;
     }
     else
+    {
+        x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "yuv: frame payload truncated\n" : "yuv: frame payload read failed\n");
+        failed.store(true);
         return false;
+    }
 }
 
 bool YUVInput::readPicture(x265_picture& pic)
@@ -202,13 +218,13 @@ bool YUVInput::readPicture(x265_picture& pic)
 
 #if ENABLE_THREADING
 
-    /* only wait if the read thread is still active */
-    while (threadActive && read == written)
-        written = writeCount.waitForChange(written);
+    if (read == written)
+        written = writeCount.waitForChange(written, [this] { return !threadActive.load(); });
 
 #else
 
-    populateFrameQueue();
+    if (read == written && populateFrameQueue())
+        written = writeCount.get();
 
 #endif // if ENABLE_THREADING
 

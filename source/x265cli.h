@@ -29,9 +29,13 @@
 #include "param.h"
 #include "input/input.h"
 #include "output/output.h"
+#include "output/staging.h"
 #include "output/reconplay.h"
 #include "filters/filters.h"
 
+#include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <getopt.h>
 
 #ifdef _WIN32
@@ -46,6 +50,78 @@
 #ifdef __cplusplus
 namespace X265_NS {
 #endif
+
+template <typename Char, typename MissingToken, typename BeginToken, typename EmitChar, typename EndToken, typename UnterminatedToken, typename EmptyToken>
+static inline bool walkConfigTokens(Char* start, MissingToken&& missingToken, BeginToken&& beginToken, EmitChar&& emitChar, EndToken&& endToken, UnterminatedToken&& unterminatedToken, EmptyToken&& emptyToken)
+{
+    while (start && std::isspace((unsigned char)*start))
+        start++;
+
+    if (!start || !*start)
+        return missingToken();
+
+    while (*start)
+    {
+        if (*start == '#')
+            break;
+
+        Char* tokenStart = start;
+        Char* cursor = start;
+        if (!beginToken(tokenStart))
+            return false;
+
+        bool inQuotes = false;
+        size_t tokenLength = 0;
+        while (*cursor)
+        {
+            if (*cursor == '"')
+            {
+                inQuotes = !inQuotes;
+                cursor++;
+                continue;
+            }
+            if (!inQuotes && std::isspace((unsigned char)*cursor))
+                break;
+            if (!emitChar(tokenStart, *cursor, tokenLength))
+                return false;
+            tokenLength++;
+            cursor++;
+        }
+
+        if (inQuotes)
+            return unterminatedToken();
+        if (!tokenLength)
+            return emptyToken();
+        Char* next = cursor;
+        bool endedOnWhitespace = *cursor && std::isspace((unsigned char)*cursor);
+        if (!endToken(tokenStart, tokenLength))
+            return false;
+
+        if (endedOnWhitespace)
+            next++;
+        while (*next && std::isspace((unsigned char)*next))
+            next++;
+        start = next;
+    }
+
+    return true;
+}
+
+static inline bool validateConfigFileLine(FILE* file, const char* context, int lineNumber, const char* line, size_t lineCapacity)
+{
+    if (!file || !context || !line || lineCapacity < 2)
+        return false;
+
+    size_t length = std::strlen(line);
+    if (length + 1 < lineCapacity || (length && line[length - 1] == '\n') || std::feof(file))
+        return true;
+
+    if (lineNumber > 0)
+        x265_log(nullptr, X265_LOG_ERROR, "%s line %d exceeds supported length\n", context, lineNumber);
+    else
+        x265_log(nullptr, X265_LOG_ERROR, "%s contains a line exceeding supported length\n", context);
+    return false;
+}
 
 static const char short_options[] = "o:D:P:p:f:F:r:I:i:b:s:t:q:m:hwV?";
 static const struct option long_options[] =
@@ -414,6 +490,40 @@ static const struct option long_options[] =
     { 0, 0, 0, 0 }
 };
 
+static inline bool hasCliExitRequest(int argc, char** argv)
+{
+    const int savedOpterr = opterr;
+    opterr = 0;
+    for (optind = 0;;)
+    {
+        int long_options_index = -1;
+        int c = getopt_long(argc, argv, short_options, long_options, &long_options_index);
+        if (c == -1)
+            break;
+        if (c == 'h' || c == 'V')
+        {
+            opterr = savedOpterr;
+            return true;
+        }
+        if (long_options_index >= 0 && !std::strcmp(long_options[long_options_index].name, "fullhelp"))
+        {
+            opterr = savedOpterr;
+            return true;
+        }
+    }
+    opterr = savedOpterr;
+    return false;
+}
+
+static inline bool rejectCliExitRequest(int argc, char** argv, const char* context, int lineNumber)
+{
+    if (!hasCliExitRequest(argc, argv))
+        return false;
+
+    x265_log(nullptr, X265_LOG_ERROR, "%s at line %d cannot request CLI help or version output\n", context, lineNumber);
+    return true;
+}
+
     struct CLIOptions
     {
         InputFile* input[MAX_VIEWS];
@@ -441,12 +551,18 @@ static const struct option long_options[] =
         int64_t prevUpdateTimeFile;
 
         int argCnt;
+        int parseExitCode;
         char** orgArgv;
         char** argString;
         char *stringPool;
         char* inputfn[MAX_VIEWS];
         char* vf;
-        vector<Filter*> filters;
+        std::vector<Filter*> filters;
+        InputFileInfo outputInfo;
+        std::string outputFileName;
+        std::string reconFileNames[MAX_LAYERS];
+        int reconBitDepth;
+        char* deferredLogFile;
 
         /* ABR ladder settings */
         bool isAbrLadderConfig;
@@ -500,15 +616,21 @@ static const struct option long_options[] =
             saveLevel = 0;
             numRefs = 0;
             argCnt = 0;
-            orgArgv = NULL;
-            argString = NULL;
-            stringPool = NULL;
-            vf = NULL;
+            parseExitCode = -1;
+            orgArgv = nullptr;
+            argString = nullptr;
+            stringPool = nullptr;
+            vf = nullptr;
+            outputInfo = InputFileInfo{};
+            reconBitDepth = 0;
+            deferredLogFile = nullptr;
         }
 
-        void destroy();
+        bool destroy();
         void printStatus(uint32_t frameNum);
         bool parse(int argc, char **argv);
+        bool openOutputs(OutputStaging* staging);
+        bool checkAuxiliaryOutputs(const OutputStaging& staging) const;
         bool parseZoneParam(int argc, char **argv, x265_param* globalParam, int zonefileCount);
         bool parseQPFile(x265_picture &pic_org);
         bool parseZoneFile();
