@@ -382,6 +382,9 @@ x265_encoder *x265_encoder_open(x265_param *p)
     {
         encoder->configureZone(zoneParam, param->rc.zones[i].zoneParam);
     }
+    // Keep the configured static zone schedule outside the active parameter slot.
+    if (param->bResetZoneConfig && param->rc.zonefileCount)
+        x265_copy_params(zoneParam, param);
 
     /* Try to open CSV file handle */
     if (strlen(encoder->m_param->csvfn))

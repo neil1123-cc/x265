@@ -55,7 +55,9 @@ add_executable(TestBench ${NASM_SRC}
     headersharness.cpp
     seiharness.cpp
     frameharness.cpp
+    ratecontrolharness.cpp
     motionharness.cpp
+    ringmemharness.cpp
     threadingharness.cpp
     fileioharness.cpp)
 

@@ -23,9 +23,9 @@ def check_repo(repo_root):
     ringmem_required = (
         'bool formatRingMemName(char *buffer, size_t capacity, const char *prefix, const char *name, const char *label)',
         'if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SHARED_MEM_NAME, name, "shared memory object name"))',
-        'm_filepath = strdup(nameBuf);',
-        'if (!m_filepath)',
-        'if (newCreated)\n                    unlink(nameBuf);',
+        'if (newCreated)\n        {\n            m_filepath = strdup(nameBuf);',
+        'if (!m_filepath || ftruncate(shrfd, off_t(mappingSize)) != 0)',
+        'unlink(nameBuf);',
         'if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SEMAPHORE_RINGMEM_WRITER_NAME, name, "ringmem writer semaphore name"))',
         'if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SEMAPHORE_RINGMEM_READER_NAME, name, "ringmem reader semaphore name"))',
         'if (m_filepath)',
@@ -39,17 +39,16 @@ def check_repo(repo_root):
         'std::snprintf(nameBuf, sizeof(nameBuf) - 1, "%s%s", X265_SHARED_MEM_NAME, name);',
         'std::snprintf(nameBuf, sizeof(nameBuf) - 1, "%s%s", X265_SEMAPHORE_RINGMEM_WRITER_NAME, name);',
         'std::snprintf(nameBuf, sizeof(nameBuf) - 1, "%s%s", X265_SEMAPHORE_RINGMEM_READER_NAME, name);',
-        'unlink(m_filepath);\n                std::free(m_filepath);',
     )
     for snippet in ringmem_forbidden:
         if snippet in ringmem:
             failures.append((RINGMEM_CPP.as_posix(), 0, f'forbidden cutree shared-memory name regression: {snippet}'))
 
     threading_required = (
-        'bool created = false;',
-        'created = true;',
+        'm_sem = sem_open(name, O_CREAT | O_EXCL, 0666, initcnt);',
+        'if (m_sem != SEM_FAILED)\n        {\n            m_name = strdup(name);',
         'if (m_name)\n                ret = true;',
-        'if (created)\n                    sem_unlink(name);',
+        'sem_unlink(name);\n                sem_close(m_sem);',
         'if (m_name)\n                sem_unlink(m_name);',
     )
     for snippet in threading_required:
@@ -59,6 +58,7 @@ def check_repo(repo_root):
     threading_forbidden = (
         'm_name = strdup(name);\n            ret = true;',
         'm_name = strdup(name);\n                    ret = true;',
+        'm_sem = sem_open(name, 0);\n                m_name = strdup(name);',
         '#else //__APPLE__\n            sem_close(m_sem);\n            sem_unlink(m_name);\n            m_sem = nullptr;',
     )
     for snippet in threading_forbidden:

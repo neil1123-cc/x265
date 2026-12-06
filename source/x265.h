@@ -1884,16 +1884,13 @@ typedef struct x265_param
         /* if only the focused frames would be re-encode or not */
         int       bEncFocusedFramesOnly;
 
-        /* Share the data with stats file or shared memory.
-        It must be one of the X265_DATA_SHARE_MODES enum values
-        Available if the bStatWrite or bStatRead is true.
-        Use stats file by default.
-        The stats file mode would be used among the encoders running in sequence.
-        The shared memory mode could only be used among the encoders running in parallel.
-        Now only the cutree data could be shared among shared memory. More data would be support in the future.*/
+        /* One of X265_DATA_SHARE_MODES, used with bStatWrite/bStatRead; defaults to file.
+         * Both modes publish text stats and, when enabled, the CU-tree sidecar.
+         * Shared mode reads that sidecar through a read-only file mapping when available.
+         * Publish stats before opening readers. Keep the published files immutable while read. */
         int       dataShareMode;
 
-        /* Unique shared memory name. Required if the shared memory mode enabled. NULL by default */
+        /* Reserved for compatibility. File-backed sharing does not use a caller-supplied name. */
         char sharedMemName[X265_MAX_STRING_SIZE];
 
     } rc;

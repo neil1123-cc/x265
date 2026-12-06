@@ -23,12 +23,15 @@
 
 #include "ringmem.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <thread>
 
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -36,19 +39,22 @@
 #endif ////< _WIN32
 
 #ifdef _WIN32
-#define X265_SHARED_MEM_NAME                    "Local\\_x265_shr_mem_"
-#define X265_SEMAPHORE_RINGMEM_WRITER_NAME	    "_x265_semW_"
-#define X265_SEMAPHORE_RINGMEM_READER_NAME	    "_x265_semR_"
+#define X265_SHARED_MEM_NAME                    "Local\\_x265_shr_mem_v2_"
+#define X265_SEMAPHORE_RINGMEM_WRITER_NAME       "_x265_semW_v2_"
+#define X265_SEMAPHORE_RINGMEM_READER_NAME       "_x265_semR_v2_"
 #else /* POSIX / pthreads */
-#define X265_SHARED_MEM_NAME                    "/tmp/_x265_shr_mem_"
-#define X265_SEMAPHORE_RINGMEM_WRITER_NAME	    "/tmp/_x265_semW_"
-#define X265_SEMAPHORE_RINGMEM_READER_NAME	    "/tmp/_x265_semR_"
+#define X265_SHARED_MEM_NAME                    "/tmp/_x265_shr_mem_v2_"
+#define X265_SEMAPHORE_RINGMEM_WRITER_NAME       "/_x265_semW_v2_"
+#define X265_SEMAPHORE_RINGMEM_READER_NAME       "/_x265_semR_v2_"
 #endif
-
-#define RINGMEM_ALLIGNMENT                       64
 
 namespace X265_NS {
     namespace {
+        using Clock = std::chrono::steady_clock;
+
+        static_assert(std::atomic_ref<uint32_t>::is_always_lock_free,
+                      "shared CU-tree cursors require lock-free atomics");
+
         bool formatRingMemName(char *buffer, size_t capacity, const char *prefix, const char *name, const char *label)
         {
             int written = std::snprintf(buffer, capacity, "%s%s", prefix, name);
@@ -63,10 +69,9 @@ namespace X265_NS {
 
     RingMem::RingMem() 
         : m_initialized(false)
-        , m_protectRW(false)
         , m_itemSize(0)
         , m_itemCnt(0)
-        , m_dataPool(nullptr)
+        , m_mappingSize(0)
         , m_shrMem(nullptr)
 #ifdef _WIN32
         , m_handle(nullptr)
@@ -81,317 +86,260 @@ namespace X265_NS {
 
     RingMem::~RingMem()
     {
+        release();
     }
 
-    bool RingMem::skipRead(int32_t cnt) {
-        if (!m_initialized)
-        {
-            return false;
-        }
-
-        if (m_protectRW)
-        {
-            for (int i = 0; i < cnt; i++)
-            {
-                m_readSem->take();
-            }
-        }
-        
-        ATOMIC_ADD(&m_shrMem->m_read, cnt);
-
-        if (m_protectRW)
-        {
-            m_writeSem->give(cnt);
-        }
-
-        return true;
+    bool RingMem::skipRead(int32_t cnt)
+    {
+        return cnt >= 0 && transfer(cnt, true, nullptr, nullptr);
     }
 
-    bool RingMem::skipWrite(int32_t cnt) {
-        if (!m_initialized)
-        {
-            return false;
-        }
-
-        if (m_protectRW)
-        {
-            for (int i = 0; i < cnt; i++)
-            {
-                m_writeSem->take();
-            }
-        }
-
-        ATOMIC_ADD(&m_shrMem->m_write, cnt);
-
-        if (m_protectRW)
-        {
-            m_readSem->give(cnt);
-        }
-
-        return true;
+    bool RingMem::skipWrite(int32_t cnt)
+    {
+        return cnt >= 0 && transfer(cnt, false, nullptr, nullptr);
     }
 
     ///< initialize
     bool RingMem::init(int32_t itemSize, int32_t itemCnt, const char *name, bool protectRW)
     {
-        ///< check parameters
-        if (itemSize <= 0 || itemCnt <= 0 || nullptr == name)
+        if (itemSize <= 0 || itemCnt <= 0 || !name)
+            return false;
+
+        const uint64_t mappingSize = sizeof(ShrMemCtrl) + uint64_t(itemSize) * itemCnt;
+        if (mappingSize > INT32_MAX)
+            return false;
+        const uint32_t capacityAndMode = uint32_t(itemCnt) | (protectRW ? 0x80000000u : 0u);
+        if (m_initialized)
+            return m_itemSize == itemSize && m_itemCnt == itemCnt && (m_writeSem != nullptr) == protectRW;
+
+        char nameBuf[MAX_SHR_NAME_LEN] = { 0 };
+        if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SHARED_MEM_NAME, name, "shared memory object name"))
+            return false;
+
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+#ifdef _WIN32
+        HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(mappingSize), nameBuf);
+        if (!h)
+            return false;
+        const bool newCreated = GetLastError() != ERROR_ALREADY_EXISTS;
+        void* pool = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size_t(mappingSize));
+        if (!pool)
         {
-            ///< invalid parameters 
+            CloseHandle(h);
             return false;
         }
+        m_handle = h;
+#else
+        const int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        int shrfd = open(nameBuf, flags | O_CREAT | O_EXCL, 0666);
+        const bool newCreated = shrfd >= 0;
+        if (!newCreated && errno == EEXIST)
+            shrfd = open(nameBuf, flags);
+        if (shrfd < 0)
+            return false;
 
-        if (!m_initialized)
+        if (newCreated)
         {
-            ///< formating names
-            char nameBuf[MAX_SHR_NAME_LEN] = { 0 };
-
-            ///< shared memory name
-            if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SHARED_MEM_NAME, name, "shared memory object name"))
-                return false;
-
-            ///< create or open shared memory
-            bool newCreated = false;
-
-            ///< calculate the size of the shared memory
-            int32_t shrMemSize = (itemSize * itemCnt + sizeof(ShrMemCtrl) + RINGMEM_ALLIGNMENT - 1) & ~(RINGMEM_ALLIGNMENT - 1);
-
-#ifdef _WIN32
-            HANDLE h = OpenFileMappingA(FILE_MAP_WRITE | FILE_MAP_READ, FALSE, nameBuf);
-            if (!h)
-            {
-                h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, shrMemSize, nameBuf);
-
-                if (!h)
-                {
-                    return false;
-                }
-
-                newCreated = true;
-            }
-
-            void *pool = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-
-            ///< should not close the handle here, otherwise the OpenFileMapping would fail
-            //CloseHandle(h);
-            m_handle = h;
-
-            if (!pool)
-            {
-                return false;
-            }
-
-#else /* POSIX / pthreads */
-            mode_t mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
-            int flag = O_RDWR;
-            int shrfd = -1;
-            if ((shrfd = open(nameBuf, flag, mode)) < 0)
-            {
-                flag |= O_CREAT;
-                
-                shrfd = open(nameBuf, flag, mode);
-                if (shrfd < 0)
-                {
-                    return false;
-                }
-                newCreated = true;
-
-                lseek(shrfd, shrMemSize - 1, SEEK_SET);
-
-                if (-1 == write(shrfd, "\0", 1))
-                {
-                    close(shrfd);
-                    return false;
-                }
-
-                if (lseek(shrfd, 0, SEEK_END) < shrMemSize)
-                {
-                    close(shrfd);
-                    return false;
-                }
-            }
-
-            void *pool = mmap(0,
-                shrMemSize,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                shrfd,
-                0);
-
-            close(shrfd);
-            if (pool == MAP_FAILED)
-            {               
-                return false;
-            }
-
             m_filepath = strdup(nameBuf);
-            if (!m_filepath)
+            if (!m_filepath || ftruncate(shrfd, off_t(mappingSize)) != 0)
             {
-                munmap(pool, shrMemSize);
-                if (newCreated)
-                    unlink(nameBuf);
+                close(shrfd);
+                unlink(nameBuf);
+                std::free(m_filepath);
+                m_filepath = nullptr;
                 return false;
             }
-#endif ///< _WIN32
-
-            if (newCreated)
+        }
+        else
+        {
+            // An attaching process can open the file before its creator sets the size.
+            struct stat status;
+            while (true)
             {
-                std::fill_n(reinterpret_cast<uint8_t*>(pool), shrMemSize, uint8_t(0));
-            }
-            
-            m_shrMem = reinterpret_cast<ShrMemCtrl *>(pool);
-            m_dataPool = reinterpret_cast<uint8_t *>(pool) + sizeof(ShrMemCtrl);
-            m_itemSize = itemSize;
-            m_itemCnt = itemCnt;
-            m_initialized = true;
-
-            if (protectRW)
-            {
-                m_protectRW = true;
-                m_writeSem = new (std::nothrow) NamedSemaphore;
-                if (!m_writeSem)
+                if (fstat(shrfd, &status) != 0 || !S_ISREG(status.st_mode) ||
+                    (status.st_size != off_t(mappingSize) && (status.st_size || Clock::now() >= deadline)))
                 {
-                    release();
+                    close(shrfd);
                     return false;
                 }
-
-                ///< shared memory name
-                if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SEMAPHORE_RINGMEM_WRITER_NAME, name, "ringmem writer semaphore name"))
-                {
-                    release();
-                    return false;
-                }
-                if (!m_writeSem->create(nameBuf, m_itemCnt, m_itemCnt))
-                {
-                    release();
-                    return false;
-                }
-
-                m_readSem = new (std::nothrow) NamedSemaphore;
-                if (!m_readSem)
-                {
-                    release();
-                    return false;
-                }
-
-                ///< shared memory name
-                if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SEMAPHORE_RINGMEM_READER_NAME, name, "ringmem reader semaphore name"))
-                {
-                    release();
-                    return false;
-                }
-                if (!m_readSem->create(nameBuf, 0, m_itemCnt))
-                {
-                    release();
-                    return false;
-                }
+                if (status.st_size)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
 
+        void* pool = mmap(nullptr, size_t(mappingSize), PROT_READ | PROT_WRITE, MAP_SHARED, shrfd, 0);
+        close(shrfd);
+        if (pool == MAP_FAILED)
+        {
+            release();
+            return false;
+        }
+#endif
+
+        m_shrMem = static_cast<ShrMemCtrl*>(pool);
+        m_mappingSize = size_t(mappingSize);
+        m_itemSize = itemSize;
+        m_itemCnt = itemCnt;
+
+        std::atomic_ref<uint32_t> publishedCapacity(m_shrMem->capacityAndMode);
+        if (!newCreated)
+        {
+            uint32_t actual = publishedCapacity.load(std::memory_order_acquire);
+            while (!actual && Clock::now() < deadline)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                actual = publishedCapacity.load(std::memory_order_acquire);
+            }
+            if (actual != capacityAndMode || m_shrMem->itemSize != uint32_t(itemSize))
+            {
+                release();
+                return false;
+            }
+        }
+
+        if (protectRW)
+        {
+            m_writeSem = new (std::nothrow) NamedSemaphore;
+            if (!m_writeSem)
+            {
+                release();
+                return false;
+            }
+            if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SEMAPHORE_RINGMEM_WRITER_NAME, name, "ringmem writer semaphore name"))
+            {
+                release();
+                return false;
+            }
+            if (!m_writeSem->create(nameBuf, itemCnt, itemCnt))
+            {
+                release();
+                return false;
+            }
+
+            m_readSem = new (std::nothrow) NamedSemaphore;
+            if (!m_readSem)
+            {
+                release();
+                return false;
+            }
+            if (!formatRingMemName(nameBuf, sizeof(nameBuf), X265_SEMAPHORE_RINGMEM_READER_NAME, name, "ringmem reader semaphore name"))
+            {
+                release();
+                return false;
+            }
+            if (!m_readSem->create(nameBuf, 0, itemCnt))
+            {
+                release();
+                return false;
+            }
+        }
+
+        if (newCreated)
+        {
+            m_shrMem->itemSize = uint32_t(itemSize);
+            publishedCapacity.store(capacityAndMode, std::memory_order_release);
+        }
+        m_initialized = true;
         return true;
     }
-    ///< finalize
+
     void RingMem::release()
     {
-        if (m_initialized)
+        m_initialized = false;
+        if (m_readSem)
         {
-            m_initialized = false;
-
-            if (m_shrMem)
-            {
-#ifdef _WIN32
-                UnmapViewOfFile(m_shrMem);
-                CloseHandle(m_handle);
-                m_handle = nullptr;
-#else /* POSIX / pthreads */
-                int32_t shrMemSize = (m_itemSize * m_itemCnt + sizeof(ShrMemCtrl) + RINGMEM_ALLIGNMENT - 1) & (~RINGMEM_ALLIGNMENT - 1);
-                munmap(m_shrMem, shrMemSize);
-                if (m_filepath)
-                {
-                    unlink(m_filepath);
-                    std::free(m_filepath);
-                    m_filepath = nullptr;
-                }
-#endif ///< _WIN32
-                m_shrMem = nullptr;
-                m_dataPool = nullptr;
-                m_itemSize = 0;
-                m_itemCnt = 0;
-            }
-            
-            if (m_protectRW)
-            {
-                m_protectRW = false;
-                if (m_writeSem)
-                {
-                    m_writeSem->release();
-
-                    delete m_writeSem;
-                    m_writeSem = nullptr;
-                }
-
-                if (m_readSem)
-                {
-                    m_readSem->release();
-
-                    delete m_readSem;
-                    m_readSem = nullptr;
-                }
-            }
-
+            m_readSem->release();
+            delete m_readSem;
+            m_readSem = nullptr;
         }
+        if (m_writeSem)
+        {
+            m_writeSem->release();
+            delete m_writeSem;
+            m_writeSem = nullptr;
+        }
+#ifdef _WIN32
+        if (m_shrMem)
+        {
+            UnmapViewOfFile(m_shrMem);
+            CloseHandle(m_handle);
+            m_handle = nullptr;
+        }
+#else
+        if (m_shrMem)
+            munmap(m_shrMem, m_mappingSize);
+        if (m_filepath)
+        {
+            unlink(m_filepath);
+            std::free(m_filepath);
+            m_filepath = nullptr;
+        }
+#endif
+        m_shrMem = nullptr;
     }
 
-    ///< data read
     bool RingMem::readNext(void* dst, fnRWSharedData callback)
     {
-        if (!m_initialized || !callback || !dst)
-        {
-            return false;
-        }
-
-        if (m_protectRW)
-        {
-            if (!m_readSem->take())
-            {
-                return false;
-            }
-        }
-
-        int32_t index = ATOMIC_ADD(&m_shrMem->m_read, 1) % m_itemCnt;
-        (*callback)(dst, reinterpret_cast<uint8_t *>(m_dataPool) + index * m_itemSize, m_itemSize);
-
-        if (m_protectRW)
-        {
-            m_writeSem->give(1);
-        }
-
-        return true;
+        return dst && callback && transfer(1, true, dst, callback);
     }
-    ///< data write
-    bool RingMem::writeData(void *data, fnRWSharedData callback)
-    {
-        if (!m_initialized || !data || !callback)
-        {
-            return false;
-        }
 
-        if (m_protectRW)
+    bool RingMem::writeData(void* data, fnRWSharedData callback)
+    {
+        return data && callback && transfer(1, false, data, callback);
+    }
+
+    bool RingMem::transfer(uint32_t count, bool reading, void* data, fnRWSharedData callback)
+    {
+        const uint32_t capacity = uint32_t(m_itemCnt);
+        if (!m_initialized || count > capacity)
+            return false;
+        if (!count)
+            return true;
+
+        NamedSemaphore* takeSem = reading ? m_readSem : m_writeSem;
+        NamedSemaphore* giveSem = reading ? m_writeSem : m_readSem;
+        uint32_t taken = 0;
+        if (takeSem)
         {
-            if (!m_writeSem->take())
+            while (taken < count && takeSem->take())
+                ++taken;
+            if (taken != count)
             {
+                if (taken)
+                    takeSem->give(taken);
                 return false;
             }
         }
 
-        int32_t index = ATOMIC_ADD(&m_shrMem->m_write, 1) % m_itemCnt;
-        (*callback)(reinterpret_cast<uint8_t *>(m_dataPool) + index * m_itemSize, data, m_itemSize);
-
-        if (m_protectRW)
+        std::atomic_ref<uint32_t> local(reading ? m_shrMem->read : m_shrMem->write);
+        std::atomic_ref<uint32_t> peer(reading ? m_shrMem->write : m_shrMem->read);
+        const uint32_t position = local.load(std::memory_order_relaxed);
+        const uint32_t peerPosition = peer.load(std::memory_order_acquire);
+        // Wrap at a multiple of capacity to keep the slot sequence contiguous.
+        const uint32_t period = (UINT32_MAX / capacity) * capacity;
+        const uint32_t read = reading ? position : peerPosition;
+        const uint32_t write = reading ? peerPosition : position;
+        const uint32_t used = write >= read ? write - read : period - read + write;
+        if (position >= period || peerPosition >= period || used > capacity ||
+            count > (reading ? used : capacity - used))
         {
-            m_readSem->give(1);
+            if (taken)
+                takeSem->give(taken);
+            return false;
         }
 
-        return true;
+        if (callback)
+        {
+            auto* slot = reinterpret_cast<uint8_t*>(m_shrMem + 1) + size_t(position % capacity) * m_itemSize;
+            if (reading)
+                callback(data, slot, m_itemSize);
+            else
+                callback(slot, data, m_itemSize);
+        }
+        // Each side publishes its cursor after completing the slot access.
+        const uint32_t next = position >= period - count ? position - (period - count) : position + count;
+        local.store(next, std::memory_order_release);
+        return !giveSem || giveSem->give(count);
     }
 }

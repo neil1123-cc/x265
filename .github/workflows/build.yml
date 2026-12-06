@@ -1707,10 +1707,13 @@ jobs:
           --harness build/10b/test/OutputStagingTest.exe --encoder build/10b/x265.exe
           --output-dir .tmp-abr-transaction
 
-      - name: Motion Regressions
+      - name: Rate Control and Motion Regressions
         if: matrix.target_cpu == 'x86-64'
         run: |
+          build/10b/test/TestBench.exe --testbench ratecontrol --nobench
+          build/10b/test/TestBench.exe --testbench ringmem --nobench
           build/10b/test/TestBench.exe --testbench motion --nobench
+          python x265/.github/scripts/check_ratecontrol_regressions.py --encoder build/10b/x265.exe
 
       - name: Package
         if: env.CI_FULL_EVENT == 'true' || matrix.target_cpu == 'x86-64'

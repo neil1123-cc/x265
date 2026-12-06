@@ -5,7 +5,7 @@ from pathlib import Path
 
 TARGET = Path('source/encoder/ratecontrol.cpp')
 REQUIRED_SNIPPETS = (
-    'm_cutreeStatFileIn = x265_fopen(tmpFile, "rb");',
+    'm_cutreeStatFileIn = openCutreeStats(cutreePath);',
     'else if (ferror(m_cutreeStatFileIn))',
     'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
     'if (fclose(m_cutreeStatFileIn))',

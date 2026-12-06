@@ -3,7 +3,6 @@ import argparse
 from pathlib import Path
 
 
-RATECONTROL_TARGET = Path('source/encoder/ratecontrol.cpp')
 RINGMEM_TARGET = Path('source/common/ringmem.cpp')
 
 
@@ -26,38 +25,6 @@ def forbid_snippets(text, target, snippets, label):
 def check_repo(repo_root):
     repo_root = Path(repo_root)
     failures = []
-
-    ratecontrol_path = repo_root / RATECONTROL_TARGET
-    if not ratecontrol_path.is_file():
-        failures.append((RATECONTROL_TARGET.as_posix(), 0, 'missing file'))
-    else:
-        text = ratecontrol_path.read_text(encoding='utf-8', errors='ignore')
-        failures.extend(require_snippets(
-            text,
-            RATECONTROL_TARGET,
-            (
-                '#include <new>',
-                'm_cutreeShrMem = new (std::nothrow) RingMem;',
-                'if (!m_cutreeShrMem)',
-                'delete m_cutreeShrMem;',
-                'm_cutreeShrMem = nullptr;',
-            ),
-            'CUTree shared-memory allocation guardrail',
-        ))
-        failures.extend(forbid_snippets(
-            text,
-            RATECONTROL_TARGET,
-            ('m_cutreeShrMem = new RingMem();',),
-            'CUTree shared-memory allocation regression',
-        ))
-
-        alloc_pos = text.find('m_cutreeShrMem = new (std::nothrow) RingMem;')
-        guard_pos = text.find('if (!m_cutreeShrMem)', alloc_pos if alloc_pos != -1 else 0)
-        init_pos = text.find('if (!m_cutreeShrMem->init(itemSize, itemCnt, shrname))', guard_pos if guard_pos != -1 else 0)
-        delete_pos = text.find('delete m_cutreeShrMem;', init_pos if init_pos != -1 else 0)
-        clear_pos = text.find('m_cutreeShrMem = nullptr;', delete_pos if delete_pos != -1 else 0)
-        if -1 in (alloc_pos, guard_pos, init_pos, delete_pos, clear_pos) or not (alloc_pos < guard_pos < init_pos < delete_pos < clear_pos):
-            failures.append((RATECONTROL_TARGET.as_posix(), 0, 'RateControl::initCUTreeSharedMem must clear a partially initialized RingMem after init failure'))
 
     ringmem_path = repo_root / RINGMEM_TARGET
     if not ringmem_path.is_file():

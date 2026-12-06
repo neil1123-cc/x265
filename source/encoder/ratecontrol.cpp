@@ -34,21 +34,30 @@
 #include "picyuv.h"
 
 #include "encoder.h"
+#include "frameencoder.h"
 #include "slicetype.h"
 #include "ratecontrol.h"
 #include "sei.h"
+#include <algorithm>
 #include <cerrno>
 #include <new>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <memory>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define BR_SHIFT  6
 #define CPB_SHIFT 4
-
-#define SHARED_DATA_ALIGNMENT      4 ///< 4btye, 32bit
-#define CUTREE_SHARED_MEM_NAME     "cutree"
-#define GOP_CNT_CU_TREE            3
 
 using namespace X265_NS;
 
@@ -58,6 +67,63 @@ const int RateControl::s_slidingWindowFrames = 20;
 const char *RateControl::s_defaultStatFileName = "x265_2pass.log";
 
 namespace {
+namespace fs = std::filesystem;
+
+static fs::path statsAbsolutePath(const char* filename, std::error_code& error)
+{
+#ifdef _WIN32
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, filename, -1, nullptr, 0))
+    {
+        error = std::make_error_code(std::errc::illegal_byte_sequence);
+        return {};
+    }
+#endif
+    const fs::path path = std::u8string(filename, filename + std::strlen(filename));
+    return path.is_absolute() ? path : fs::absolute(path, error);
+}
+
+#ifdef _WIN32
+static fs::path statsIoPath(const fs::path& path)
+{
+    const auto& name = path.native();
+    if (name.size() < MAX_PATH - 12 || !path.is_absolute() ||
+        name.starts_with(LR"(\\?\)") || name.starts_with(LR"(\\.\)"))
+        return path;
+    const auto full = path.lexically_normal().make_preferred().native();
+    if (full.starts_with(LR"(\\)"))
+        return LR"(\\?\UNC\)" + full.substr(2);
+    return LR"(\\?\)" + full;
+}
+#else
+static const fs::path& statsIoPath(const fs::path& path)
+{
+    return path;
+}
+#endif
+
+static FILE* openCutreeStats(const fs::path& path)
+{
+#ifdef _WIN32
+    std::error_code error;
+    if (!fs::is_regular_file(statsIoPath(path), error))
+        return nullptr;
+    const auto name = statsIoPath(path).u8string();
+    return x265_fopen(reinterpret_cast<const char*>(name.c_str()), "rb");
+#else
+    // A special file substituted for the sidecar must not block opening pass 2.
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return nullptr;
+    struct stat status;
+    FILE* file = nullptr;
+    if (fstat(fd, &status) == 0 && S_ISREG(status.st_mode))
+        file = fdopen(fd, "rb");
+    if (!file)
+        close(fd);
+    return file;
+#endif
+}
+
 static bool parseRateControlIntToken(const char* token, int& value);
 static bool parseRateControlDoubleToken(const char* token, double& value);
 
@@ -444,37 +510,6 @@ inline int calcAmortizedResidualCost(int64_t bits, double fraction, int frames)
     return (int)((bits * fraction) / frames);
 }
 
-typedef struct CUTreeSharedDataItem
-{
-    uint8_t  *type;
-    uint16_t *stats;
-}CUTreeSharedDataItem;
-
-void static ReadSharedCUTreeData(void *dst, void *src, int32_t size)
-{
-    CUTreeSharedDataItem *statsDst = reinterpret_cast<CUTreeSharedDataItem *>(dst);
-    uint8_t *typeSrc = reinterpret_cast<uint8_t *>(src);
-    *statsDst->type = *typeSrc;
-
-    ///< for memory alignment, the type will take 32bit in the shared memory
-    int32_t offset = (sizeof(*statsDst->type) + SHARED_DATA_ALIGNMENT - 1) & ~(SHARED_DATA_ALIGNMENT - 1);
-    uint16_t *statsSrc = reinterpret_cast<uint16_t *>(typeSrc + offset);
-    std::memcpy(statsDst->stats, statsSrc, size - offset);
-}
-
-void static WriteSharedCUTreeData(void *dst, void *src, int32_t size)
-{
-    CUTreeSharedDataItem *statsSrc = reinterpret_cast<CUTreeSharedDataItem *>(src);
-    uint8_t *typeDst = reinterpret_cast<uint8_t *>(dst);
-    *typeDst = *statsSrc->type;
-
-    ///< for memory alignment, the type will take 32bit in the shared memory
-    int32_t offset = (sizeof(*statsSrc->type) + SHARED_DATA_ALIGNMENT - 1) & ~(SHARED_DATA_ALIGNMENT - 1);
-    uint16_t *statsDst = reinterpret_cast<uint16_t *>(typeDst + offset);
-    std::memcpy(statsDst, statsSrc->stats, size - offset);
-}
-
-
 inline double qScale2bits(RateControlEntry *rce, double qScale)
 {
     if (qScale < 0.1)
@@ -518,6 +553,9 @@ x265_zone* RateControl::getZone()
 }
 
 RateControl::RateControl(x265_param& p, Encoder *top)
+    : m_baseParam(&p)
+    , m_frameNumThreads(p.frameNumThreads)
+    , m_staticZonefile(p.bResetZoneConfig && p.rc.zonefileCount)
 {
     m_param = &p;
     m_top = top;
@@ -581,7 +619,6 @@ RateControl::RateControl(x265_param& p, Encoder *top)
     m_lastAbrResetPoc = -1;
     m_statFileOut = nullptr;
     m_cutreeStatFileOut = m_cutreeStatFileIn = nullptr;
-    m_cutreeShrMem = nullptr;
     m_rce2Pass = nullptr;
     m_encOrder = nullptr;
     m_lastBsliceSatdCost = 0;
@@ -599,7 +636,10 @@ RateControl::RateControl(x265_param& p, Encoder *top)
     m_rateTolerance = 1.0;
     m_encodedSegmentBits = 0;
     m_segDur = 0;
-    m_totalframesInSegment = 0;
+    m_sbrcKeyint = m_param->keyframeMax;
+    m_sbrcZoneCount = m_param->bEnableSBRC && m_param->bResetZoneConfig ? m_param->rc.zonefileCount : 0;
+    m_sbrcSegmentStart = -1;
+    m_sbrcSegmentFrames = 0;
 
     if (m_param->rc.vbvBufferSize)
     {
@@ -701,46 +741,49 @@ RateControl::RateControl(x265_param& p, Encoder *top)
         m_cuTreeStats.qpBuffer[i] = nullptr;
 }
 
-bool RateControl::initCUTreeSharedMem()
+void RateControl::mapCutreeStats()
 {
-    if (!m_cutreeShrMem) {
-        m_cutreeShrMem = new (std::nothrow) RingMem;
-        if (!m_cutreeShrMem)
-        {
-            return false;
-        }
+    // The completed sidecar identifies the generation and keeps the file fallback on the same handle.
+#ifdef _WIN32
+    const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(m_cutreeStatFileIn)));
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || uint64_t(size.QuadPart) > PTRDIFF_MAX)
+        return;
+    const size_t bytes = size_t(size.QuadPart);
+    const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping)
+        return;
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, bytes);
+    CloseHandle(mapping);
+    if (!view)
+        return;
+#else
+    const int file = fileno(m_cutreeStatFileIn);
+    struct stat status;
+    if (fstat(file, &status) != 0 || status.st_size <= 0 || uint64_t(status.st_size) > PTRDIFF_MAX)
+        return;
+    const size_t bytes = size_t(status.st_size);
+    const void* view = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, file, 0);
+    if (view == MAP_FAILED)
+        return;
+#endif
+    m_cutreeMapped = static_cast<const uint8_t*>(view);
+    m_cutreeMappedSize = bytes;
+    m_cutreeMappedOffset = 0;
+}
 
-        ///< now cutree data form at most 3 gops would be stored in the shared memory at the same time
-        int32_t itemSize = (sizeof(uint8_t) + SHARED_DATA_ALIGNMENT - 1) & ~(SHARED_DATA_ALIGNMENT - 1);
-        if (m_param->rc.qgSize == 8)
-        {
-            itemSize += sizeof(uint16_t) * m_ncu * 4;
-        }
-        else
-        {
-            itemSize += sizeof(uint16_t) * m_ncu;
-        }
-
-        int32_t itemCnt = X265_MIN(m_param->keyframeMax, (int)(m_fps + 0.5));
-        itemCnt *= GOP_CNT_CU_TREE;
-
-        char shrname[MAX_SHR_NAME_LEN] = { 0 };
-        int written = std::snprintf(shrname, sizeof(shrname), "%s%s", m_param->rc.sharedMemName, CUTREE_SHARED_MEM_NAME);
-        if (written < 0 || written >= (int)sizeof(shrname))
-        {
-            x265_log(m_param, X265_LOG_ERROR, "shared memory name exceeds supported length\n");
-            return false;
-        }
-
-        if (!m_cutreeShrMem->init(itemSize, itemCnt, shrname))
-        {
-            delete m_cutreeShrMem;
-            m_cutreeShrMem = nullptr;
-            return false;
-        }
-    }
-
-    return true;
+void RateControl::unmapCutreeStats()
+{
+    if (!m_cutreeMapped)
+        return;
+#ifdef _WIN32
+    UnmapViewOfFile(m_cutreeMapped);
+#else
+    munmap(const_cast<uint8_t*>(m_cutreeMapped), m_cutreeMappedSize);
+#endif
+    m_cutreeMapped = nullptr;
+    m_cutreeMappedSize = 0;
+    m_cutreeMappedOffset = 0;
 }
 
 void RateControl::initVBV(const SPS& sps)
@@ -784,6 +827,22 @@ void RateControl::initVBV(const SPS& sps)
 
 bool RateControl::init(const SPS& sps)
 {
+    if (m_sbrcZoneCount && !m_sbrcZoneStarts)
+    {
+        m_sbrcZoneStarts.reset(new (std::nothrow) int[m_sbrcZoneCount]);
+        if (!m_sbrcZoneStarts)
+        {
+            x265_log(m_param, X265_LOG_ERROR, "failed to allocate SBRC zone boundaries\n");
+            return false;
+        }
+        for (int i = 0; i < m_sbrcZoneCount; i++)
+        {
+            const x265_zone& zone = m_param->rc.zones[i];
+            const int64_t effectiveStart = int64_t(zone.startFrame) + (zone.startFrame ? zone.zoneParam->radl : 0);
+            m_sbrcZoneStarts[i] = int(X265_MIN(effectiveStart, INT_MAX));
+        }
+    }
+
     if (m_isVbv && !m_initVbv)
         initVBV(sps);
 
@@ -799,9 +858,19 @@ bool RateControl::init(const SPS& sps)
 
     m_totalBits = 0;
     m_encodedBits = 0;
-    m_encodedSegmentBits = 0;
     m_framesDone = 0;
-    m_segDur = 0;
+    reset();
+    return initStats(sps);
+}
+
+void RateControl::reset()
+{
+    if (!m_2pass)
+    {
+        m_totalBits = 0;
+        m_encodedBits = 0;
+        m_framesDone = 0;
+    }
     m_residualCost = 0;
     m_partialResidualCost = 0;
     m_amortizeFraction = 0.85;
@@ -838,37 +907,45 @@ bool RateControl::init(const SPS& sps)
     m_accumPNorm = .01;
     m_accumPQp = (m_param->rc.rateControlMode == X265_RC_CRF ? CRF_INIT_QP : ABR_INIT_QP_MIN) * m_accumPNorm;
 
-    for (int i = 0; i < 3; i++)
-    {
-        m_frameCountSeg[i] = 0;
-        m_movingSumComplexitySeg[i] = 0;
-    }
     /* Frame Predictors used in vbv */
     initFramePredictors();
-    if (!m_statFileOut && (m_param->rc.bStatWrite || m_param->rc.bStatRead))
+}
+
+bool RateControl::initStats(const SPS& sps)
+{
+    if (m_param->rc.bStatWrite || m_param->rc.bStatRead)
     {
         /* If the user hasn't defined the stat filename, use the default value */
         const char *fileName = m_param->rc.statFileName;
         if (!std::strlen(fileName))
             fileName = s_defaultStatFileName;
+        std::error_code pathError;
+        const auto statsPath = statsAbsolutePath(fileName, pathError);
+        if (pathError)
+        {
+            x265_log_file(m_param, X265_LOG_ERROR, "can't resolve stats file \"%s\" (%s)\n",
+                          fileName, pathError.message().c_str());
+            return false;
+        }
         /* Load stat file and init 2pass algo */
         if (m_param->rc.bStatRead)
         {
-            if (X265_SHARE_MODE_FILE == m_param->rc.dataShareMode)
             {
                 m_expectedBitsSum = 0;
-                char *p, *statsIn, *statsBuf;
                 /* read 1st pass stats */
-                statsIn = statsBuf = x265_slurp_file(fileName);
+                const auto statsInput = statsIoPath(statsPath).u8string();
+                std::unique_ptr<char, decltype(&x265_free)> statsOwner(
+                    x265_slurp_file(reinterpret_cast<const char*>(statsInput.c_str())), &x265_free);
+                char* statsBuf = statsOwner.get();
+                char* statsIn = statsBuf;
+                char* p;
                 if (!statsBuf)
                     return false;
                 if (m_param->rc.cuTree)
                 {
-                    char *tmpFile = strcatFilename(fileName, ".cutree");
-                    if (!tmpFile)
-                        return false;
-                    m_cutreeStatFileIn = x265_fopen(tmpFile, "rb");
-                    X265_FREE(tmpFile);
+                    auto cutreePath = statsPath;
+                    cutreePath += ".cutree";
+                    m_cutreeStatFileIn = openCutreeStats(cutreePath);
                     if (!m_cutreeStatFileIn)
                     {
                         x265_log_file(m_param, X265_LOG_ERROR, "can't open stats file %s.cutree\n", fileName);
@@ -885,6 +962,8 @@ bool RateControl::init(const SPS& sps)
                         x265_log_file(m_param, X265_LOG_ERROR, "can't open stats file %s.cutree\n", fileName);
                         return false;
                     }
+                    if (m_param->rc.dataShareMode == X265_SHARE_MODE_SHAREDMEM)
+                        mapCutreeStats();
                 }
 
                 /* check whether 1st pass options were compatible with current options */
@@ -926,14 +1005,12 @@ bool RateControl::init(const SPS& sps)
                             firstQG < 8 || firstQG > 64)
                         {
                             x265_log(m_param, X265_LOG_ERROR, "CU-tree qg-size specified in stats file not valid\n");
-                            X265_FREE(statsBuf);
                             return false;
                         }
                         if ((firstQG == 8) != (m_param->rc.qgSize == 8))
                         {
                             x265_log(m_param, X265_LOG_ERROR, "CU-tree qg-size layout mismatch with 1st pass (%u vs %d)\n",
                                 m_param->rc.qgSize, firstQG);
-                            X265_FREE(statsBuf);
                             return false;
                         }
                     }
@@ -1060,6 +1137,8 @@ bool RateControl::init(const SPS& sps)
                 for (int i = 0; i < m_numEntries; i++)
                 {
                     RateControlEntry *rce = &m_rce2Pass[i];
+                    m_encOrder[i] = -1;
+                    rce->encodeOrder = -1;
                     rce->sliceType = P_SLICE;
                     rce->qScale = rce->newQScale = x265_qp2qScale(20);
                     rce->miscBits = m_ncu + 10;
@@ -1072,7 +1151,7 @@ bool RateControl::init(const SPS& sps)
                     RateControlEntry *rce, *rcePocOrder;
                     int frameNumber = -1;
                     int encodeOrder = -1;
-                    char picType;
+                    char picType = '\0';
                     int e = -1;
                     int consumedPrefix = 0;
                     char *next;
@@ -1095,6 +1174,17 @@ bool RateControl::init(const SPS& sps)
                         return false;
                     }
                     rce = &m_rce2Pass[encodeOrder];
+                    if (m_encOrder[frameNumber] >= 0)
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "duplicate frame number (%d) at stats line %d\n", frameNumber, i);
+                        return false;
+                    }
+                    if (rce->encodeOrder >= 0)
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "duplicate encode order (%d) at stats line %d\n", encodeOrder, i);
+                        return false;
+                    }
+                    rce->encodeOrder = encodeOrder;
                     rcePocOrder = &m_rce2Pass[frameNumber];
                     m_encOrder[frameNumber] = encodeOrder;
                     if (!m_param->bMultiPassOptRPS)
@@ -1144,24 +1234,9 @@ bool RateControl::init(const SPS& sps)
                     rce->qRceq = qRceq;
                     p = next;
                 }
-                X265_FREE(statsBuf);
-                if (m_param->rc.rateControlMode != X265_RC_CQP)
-                {
-                    m_start = 0;
-                    m_isQpModified = true;
-                    if (!initPass2())
-                        return false;
-                } /* else we're using constant quant, so no need to run the bitrate allocation */
-            }
-            else // X265_SHARE_MODE_SHAREDMEM == m_param->rc.dataShareMode
-            {
-                if (m_param->rc.cuTree)
-                {
-                    if (!initCUTreeSharedMem())
-                    {
-                        return false;
-                    }
-                }
+                statsOwner.reset();
+                if (m_param->rc.rateControlMode != X265_RC_CQP && !initPass2())
+                    return false;
             }
         }
         /* Open output file */
@@ -1197,52 +1272,41 @@ bool RateControl::init(const SPS& sps)
             X265_FREE(p);
             if (m_param->rc.cuTree && !m_param->rc.bStatRead)
             {
-                if (X265_SHARE_MODE_FILE == m_param->rc.dataShareMode)
+                statFileTmpname = strcatFilename(fileName, ".cutree.temp");
+                if (!statFileTmpname)
+                    return false;
+                m_cutreeStatFileOut = x265_fopen(statFileTmpname, "wb");
+                X265_FREE(statFileTmpname);
+                if (!m_cutreeStatFileOut)
                 {
-                    statFileTmpname = strcatFilename(fileName, ".cutree.temp");
-                    if (!statFileTmpname)
-                        return false;
-                    m_cutreeStatFileOut = x265_fopen(statFileTmpname, "wb");
-                    X265_FREE(statFileTmpname);
-                    if (!m_cutreeStatFileOut)
-                    {
-                        x265_log_file(m_param, X265_LOG_ERROR, "can't open mbtree stats file %s.cutree.temp\n", fileName);
-                        return false;
-                    }
-                    else if (ferror(m_cutreeStatFileOut))
-                    {
-                        bool closeFailed = ferror(m_cutreeStatFileOut) != 0;
-                        if (fclose(m_cutreeStatFileOut))
-                            closeFailed = true;
-                        if (closeFailed)
-                            x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree output stats file \"%s.cutree.temp\" after open failure\n", fileName);
-                        m_cutreeStatFileOut = nullptr;
-                        x265_log_file(m_param, X265_LOG_ERROR, "can't open mbtree stats file %s.cutree.temp\n", fileName);
-                        return false;
-                    }
+                    x265_log_file(m_param, X265_LOG_ERROR, "can't open mbtree stats file %s.cutree.temp\n", fileName);
+                    return false;
                 }
-                else // X265_SHARE_MODE_SHAREDMEM == m_param->rc.dataShareMode
+                else if (ferror(m_cutreeStatFileOut))
                 {
-                    if (!initCUTreeSharedMem())
-                    {
-                        return false;
-                    }
+                    bool closeFailed = ferror(m_cutreeStatFileOut) != 0;
+                    if (fclose(m_cutreeStatFileOut))
+                        closeFailed = true;
+                    if (closeFailed)
+                        x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree output stats file \"%s.cutree.temp\" after open failure\n", fileName);
+                    m_cutreeStatFileOut = nullptr;
+                    x265_log_file(m_param, X265_LOG_ERROR, "can't open mbtree stats file %s.cutree.temp\n", fileName);
+                    return false;
                 }
             }
         }
         if (m_param->rc.cuTree && !m_cuTreeStats.qpBuffer[0])
         {
-            if (m_param->rc.qgSize == 8)
+            const int count = m_param->rc.qgSize == 8 ? m_ncu * 4 : m_ncu;
+            const int buffers = m_param->bBPyramid && m_param->rc.bStatRead ? 2 : 1;
+            for (int i = 0; i < buffers; i++)
             {
-                m_cuTreeStats.qpBuffer[0] = X265_MALLOC(uint16_t, m_ncu * 4);
-                if (m_param->bBPyramid && m_param->rc.bStatRead)
-                    m_cuTreeStats.qpBuffer[1] = X265_MALLOC(uint16_t, m_ncu * 4);
-            }
-            else
-            {
-                m_cuTreeStats.qpBuffer[0] = X265_MALLOC(uint16_t, m_ncu);
-                if (m_param->bBPyramid && m_param->rc.bStatRead)
-                    m_cuTreeStats.qpBuffer[1] = X265_MALLOC(uint16_t, m_ncu);
+                m_cuTreeStats.qpBuffer[i] = X265_MALLOC(uint16_t, count);
+                if (!m_cuTreeStats.qpBuffer[i])
+                {
+                    x265_log(m_param, X265_LOG_ERROR, "unable to allocate CU-tree stats buffer\n");
+                    return false;
+                }
             }
             m_cuTreeStats.qpBufPos = -1;
         }
@@ -1250,10 +1314,6 @@ bool RateControl::init(const SPS& sps)
     return true;
 }
 
-void RateControl::skipCUTreeSharedMemRead(int32_t cnt)
-{
-    m_cutreeShrMem->skipRead(cnt);
-}
 void RateControl::reconfigureRC()
 {
     if (m_isVbv)
@@ -1544,6 +1604,8 @@ fail:
 
 bool RateControl::initPass2()
 {
+    m_start = 0;
+    m_isQpModified = true;
     uint64_t allConstBits = 0;
     uint64_t allAvailableBits = uint64_t(m_param->rc.bitrate * 1000. * m_numEntries * m_frameDuration);
     int startIndex, endIndex;
@@ -1708,7 +1770,7 @@ fail:
 /* In 2pass, force the same frame types as in the 1st pass */
 int RateControl::rateControlSliceType(int frameNum)
 {
-    if (m_param->rc.bStatRead)
+    if (m_baseParam->rc.bStatRead)
     {
         if (frameNum >= m_numEntries)
         {
@@ -1792,28 +1854,10 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
         m_sliceType = m_curSlice->m_origSliceType;
 #endif
     rce->sliceType = m_sliceType;
+    rce->poc = m_curSlice->m_poc;
     if (!m_2pass)
         rce->keptAsRef = IS_REFERENCED(curFrame);
     m_predType = getPredictorType(curFrame->m_lowres.sliceType, m_sliceType);
-    rce->poc = m_curSlice->m_poc;
-
-    if (m_param->bEnableSBRC)
-    {
-        if (rce->poc == 0 || (m_framesDone % m_param->keyframeMax == 0))
-        {
-            //Reset SBRC buffer
-            m_encodedSegmentBits = 0;
-            m_segDur = 0;
-            m_iBits = 0;
-            m_totalframesInSegment = m_param->totalFrames - m_framesDone;
-
-            for (int i = 0; i < 3; i++)
-            {
-                m_frameCountSeg[i] = 0;
-                m_movingSumComplexitySeg[i] = 0;
-            }
-        }
-    }
 
     if (!m_param->bResetZoneConfig && (rce->encodeOrder % m_param->reconfigWindowSize == 0))
     {
@@ -1839,20 +1883,49 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
     }
     
     
-    if (m_param->bResetZoneConfig)
+    if (m_staticZonefile)
     {
-        /* change ratecontrol stats for next zone if specified */
-        for (int i = 0; i < m_param->rc.zonefileCount; i++)
+        const x265_param* zoneSchedule = enc->m_zoneParam;
+        for (int i = 0; i < zoneSchedule->rc.zonefileCount; i++)
         {
-            if (m_param->rc.zones[i].startFrame == curFrame->m_encodeOrder)
+            const x265_zone& zone = zoneSchedule->rc.zones[i];
+            if (zone.startFrame == rce->encodeOrder)
             {
-                m_param = m_param->rc.zones[i].zoneParam;
+                const double previousBitrate = m_bitrate;
+                m_param = zone.zoneParam;
                 reconfigureRC();
-                if (!m_param->bNoResetZoneConfig)
-                    init(*m_curSlice->m_sps);
+                const bool resetHistory = !m_param->bNoResetZoneConfig;
+                if (resetHistory)
+                {
+                    reset();
+                    if (!m_2pass)
+                    {
+                        m_zoneResetOrder = rce->encodeOrder;
+                        m_lastPredictorReset = rce->encodeOrder;
+                        m_residualFrames = m_partialResidualFrames = 0;
+                        m_isAbrReset = false;
+                        m_lastAbrResetPoc = -1;
+                    }
+                }
+                if (m_2pass && m_rce2Pass && !m_param->rc.bStatWrite && m_param->rc.rateControlMode == X265_RC_ABR &&
+                    (resetHistory || m_bitrate != previousBitrate))
+                {
+                    const int index = m_encOrder[rce->poc];
+                    const int64_t oldExpected = (int64_t)m_rce2Pass[index].expectedBits;
+                    // Keep the new expected-bit curve continuous at this frame.
+                    if (!initPass2())
+                        enc->m_aborted = true;
+                    else
+                        m_expectedBitsOffset += oldExpected - (int64_t)m_rce2Pass[index].expectedBits;
+                }
+                break;
             }
         }
     }
+
+    rce->sbrcSegmentStart = -1;
+    if (m_param->bEnableSBRC)
+        startSbrcSegment(*curFrame, *rce);
 
     if (m_param->rc.bStatRead)
     {
@@ -1863,6 +1936,11 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
     std::atomic_ref<bool>(rce->isActive).store(true);
     if (!m_param->rc.bStatRead)
         rce->scenecut = false;
+    rce->usesAq = m_param->rc.aqMode || m_param->bAQMotion ||
+                  (m_param->analysisMultiPassDistortion && m_param->rc.bStatRead);
+    rce->targetBitrate = m_bRcReConfig ? curFrame->m_targetBitrate * 1000 : m_bitrate;
+    rce->reportedCrf = m_bRcReConfig ? curFrame->m_targetCrf :
+        m_param->rc.rfConstant + (m_sliceType == I_SLICE ? -m_ipOffset : m_sliceType == B_SLICE ? m_pbOffset : 0);
     rce->isFadeEnd = curFrame->m_lowres.bIsFadeEnd;
     bool isRefFrameScenecut = m_sliceType!= I_SLICE && m_curSlice->m_refFrameList[0][0]->m_lowres.bScenecut;
     m_isFirstMiniGop = m_sliceType == I_SLICE ? true : m_isFirstMiniGop;
@@ -1888,6 +1966,10 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
     rce->rowTotalBits = 0;
     if (m_isVbv)
     {
+        rce->rowVbv = { m_param->totalFrames, (double)m_param->rc.qpMin, (double)m_param->rc.qpMax,
+                        (double)m_param->rc.qpStep, m_rateFactorMaxIncrement, m_rateFactorMaxDecrement,
+                        m_bufferSize, m_bitrate, !!m_param->rc.bEnableConstVbv, !!m_param->rc.bStrictCbr,
+                        m_isCbr, m_singleFrameVbv, m_param->rc.rfConstantMin != 0 };
         if (rce->rowPreds[0][0].count == 0)
         {
             for (int i = 0; i < 3; i++)
@@ -2041,6 +2123,8 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
             curFrame->m_rcData->lastQScaleFor[i] = m_lastQScaleFor[i];
         curFrame->m_rcData->shortTermCplxSum = m_shortTermCplxSum;
         curFrame->m_rcData->shortTermCplxCount = m_shortTermCplxCount;
+        if (m_staticZonefile && m_isAbr && !m_param->bNoResetZoneConfig)
+            snapshotAbrState(*curFrame->m_rcData);
     }
     else // CQP
     {
@@ -2231,11 +2315,13 @@ bool RateControl::fixUnderflow(int t0, int t1, double adjustment, double qscaleM
 
 bool RateControl::cuTreeReadFor2Pass(Frame* frame)
 {
-    auto failCutreeRead = [this]()
+    const x265_param* statsParam = m_staticZonefile ? m_top->m_zoneParam : m_param;
+    auto failCutreeRead = [this, statsParam]()
     {
+        unmapCutreeStats();
         if (m_cutreeStatFileIn)
         {
-            const char* fileName = m_param->rc.statFileName;
+            const char* fileName = statsParam->rc.statFileName;
             if (!std::strlen(fileName))
                 fileName = s_defaultStatFileName;
 
@@ -2244,16 +2330,18 @@ bool RateControl::cuTreeReadFor2Pass(Frame* frame)
             if (fclose(m_cutreeStatFileIn))
                 closeFailed = true;
             if (closeFailed)
-                x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \"%s\" after read failure\n", cutreeFileName ? cutreeFileName : fileName);
+                x265_log_file(statsParam, X265_LOG_WARNING, "failed to close cutree input stats file \"%s\" after read failure\n", cutreeFileName ? cutreeFileName : fileName);
             X265_FREE(cutreeFileName);
             m_cutreeStatFileIn = nullptr;
         }
     };
 
+    if (frame->m_poc >= m_numEntries)
+        return true;
     int index = m_encOrder[frame->m_poc];
     uint8_t sliceTypeActual = (uint8_t)m_rce2Pass[index].sliceType;
     int ncu;
-    if (m_param->rc.qgSize == 8)
+    if (statsParam->rc.qgSize == 8)
         ncu = m_ncu * 4;
     else
         ncu = m_ncu;
@@ -2268,31 +2356,30 @@ bool RateControl::cuTreeReadFor2Pass(Frame* frame)
             {
                 m_cuTreeStats.qpBufPos++;
 
-                if (X265_SHARE_MODE_FILE == m_param->rc.dataShareMode)
+                if (!m_cutreeStatFileIn)
+                    goto readError;
+                if (m_cutreeMapped)
                 {
-                    if (!m_cutreeStatFileIn)
-                        goto readError;
+                    const size_t qpBytes = size_t(ncu) * sizeof(uint16_t);
+                    if (m_cutreeMappedSize - m_cutreeMappedOffset < sizeof(type) + qpBytes)
+                        goto fail;
+                    const uint8_t* record = m_cutreeMapped + m_cutreeMappedOffset;
+                    type = *record;
+                    std::memcpy(m_cuTreeStats.qpBuffer[m_cuTreeStats.qpBufPos], record + sizeof(type), qpBytes);
+                    m_cutreeMappedOffset += sizeof(type) + qpBytes;
+                }
+                else
+                {
                     if (!fread(&type, 1, 1, m_cutreeStatFileIn))
                         goto fail;
                     if (fread(m_cuTreeStats.qpBuffer[m_cuTreeStats.qpBufPos], sizeof(uint16_t), ncu, m_cutreeStatFileIn) != (size_t)ncu)
                         goto fail;
                 }
-                else // X265_SHARE_MODE_SHAREDMEM == m_param->rc.dataShareMode
-                {
-                    if (!m_cutreeShrMem)
-                    {
-                        goto fail;
-                    }
 
-                    CUTreeSharedDataItem shrItem;
-                    shrItem.type = &type;
-                    shrItem.stats = m_cuTreeStats.qpBuffer[m_cuTreeStats.qpBufPos];
-                    m_cutreeShrMem->readNext(&shrItem, ReadSharedCUTreeData);
-                }
-
-                if (type != sliceTypeActual && m_cuTreeStats.qpBufPos == 1)
+                if (type != sliceTypeActual && (m_cuTreeStats.qpBufPos == 1 || !m_cuTreeStats.qpBuffer[1]))
                 {
-                    x265_log(m_param, X265_LOG_ERROR, "CU-tree frametype %d doesn't match actual frametype %d.\n", type, sliceTypeActual);
+                    x265_log(statsParam, X265_LOG_ERROR, "CU-tree frametype %d doesn't match actual frametype %d.\n", type, sliceTypeActual);
+                    failCutreeRead();
                     return false;
                 }
             }
@@ -2306,14 +2393,14 @@ bool RateControl::cuTreeReadFor2Pass(Frame* frame)
     return true;
 
 fail:
-    if (X265_SHARE_MODE_FILE == m_param->rc.dataShareMode && m_cutreeStatFileIn && ferror(m_cutreeStatFileIn))
+    if (m_cutreeStatFileIn && ferror(m_cutreeStatFileIn))
         goto readError;
-    x265_log(m_param, X265_LOG_ERROR, "Incomplete CU-tree stats file.\n");
+    x265_log(statsParam, X265_LOG_ERROR, "Incomplete CU-tree stats file.\n");
     failCutreeRead();
     return false;
 
 readError:
-    x265_log(m_param, X265_LOG_ERROR, "CU-tree stats file read failure.\n");
+    x265_log(statsParam, X265_LOG_ERROR, "CU-tree stats file read failure.\n");
     failCutreeRead();
     return false;
 }
@@ -2610,14 +2697,15 @@ double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
                     m_predictedBits += (int64_t)(m_param->frameNumThreads * m_bitrate / m_fps);
             }
             /* Adjust ABR buffer based on distance to the end of the video. */
+            const int64_t expectedBits = (int64_t)rce->expectedBits + m_expectedBitsOffset;
             if (m_numEntries > rce->encodeOrder)
             {
-                uint64_t finalBits = m_rce2Pass[m_numEntries - 1].expectedBits;
-                double videoPos = (double)rce->expectedBits / finalBits;
+                const int64_t finalBits = (int64_t)m_rce2Pass[m_numEntries - 1].expectedBits + m_expectedBitsOffset;
+                double videoPos = finalBits > 0 ? x265_clip3(0.0, 1.0, (double)expectedBits / finalBits) : 0.0;
                 double scaleFactor = std::sqrt((1 - videoPos) * m_numEntries);
                 abrBuffer *= 0.5 * X265_MAX(scaleFactor, 0.5);
             }
-            diff = m_predictedBits - (int64_t)rce->expectedBits;
+            diff = m_predictedBits - expectedBits;
             q = rce->newQScale;
             x265_zone* zone = getZone();
             if (zone)
@@ -2965,7 +3053,7 @@ void RateControl::checkAndResetABR(RateControlEntry* rce, bool isFrameDone)
             const double epsilon = 0.0001f;
             if ((underflow < epsilon || rce->isFadeEnd) && !isFrameDone)
             {
-                init(*m_curSlice->m_sps);
+                reset();
                 // Reduce tune complexity factor for scenes that follow blank frames
                 double tuneCplxFactor = (m_ncu > 3600 && m_param->rc.cuTree && !m_param->rc.hevcAq) ? 2.5 : m_param->rc.hevcAq ? 1.5 : m_isGrainEnabled ? 1.9 : 1.0;
                 m_cplxrSum /= tuneCplxFactor;
@@ -3013,65 +3101,93 @@ double RateControl::predictSize(Predictor *p, double q, double var)
     return (p->coeff * var + p->offset) / (q * p->count);
 }
 
+void RateControl::startSbrcSegment(const Frame& frame, RateControlEntry& rce)
+{
+    const int order = rce.encodeOrder;
+    // Zonefile can change keyint in lookahead. Use the actual coded GOP's first picture.
+    const int start = m_sbrcZoneCount ?
+        (frame.m_lowres.bKeyframe || m_sbrcSegmentStart < 0 ? order : m_sbrcSegmentStart) :
+        order - order % m_sbrcKeyint;
+    rce.sbrcSegmentStart = start;
+    if (start == m_sbrcSegmentStart)
+        return;
+
+    m_sbrcSegmentStart = start;
+    m_sbrcSegmentFrames = m_sbrcKeyint;
+    if (m_sbrcZoneCount)
+    {
+        const int* const first = m_sbrcZoneStarts.get();
+        const int* const end = first + m_sbrcZoneCount;
+        const int* const next = std::upper_bound(first, end, start);
+        if (next != end)
+            m_sbrcSegmentFrames = next == first ? X265_MIN(m_sbrcKeyint, *next - start) : *next - start;
+        else if (m_param->totalFrames > start)
+            m_sbrcSegmentFrames = m_param->totalFrames - start;
+    }
+
+    m_encodedSegmentBits = 0;
+    m_segDur = 0;
+    m_iBits = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        m_frameCountSeg[i] = 0;
+        m_movingSumComplexitySeg[i] = 0;
+    }
+}
+
 double RateControl::tuneQscaleForSBRC(Frame* curFrame, double q)
 {
-    int depth = 0;
-    int framesDoneInSeg = m_framesDone % m_param->keyframeMax;
-    if (framesDoneInSeg + m_param->lookaheadDepth <= m_param->keyframeMax)
-        depth = m_param->lookaheadDepth;
-    else
-        depth = m_param->keyframeMax - framesDoneInSeg;
-    for (int iterations = 0; iterations < 1000; iterations++)
+    const int order = curFrame->m_encodeOrder;
+    const int offset = order - m_sbrcSegmentStart;
+    const int segmentFrames = m_param->totalFrames > order ?
+        X265_MIN(m_sbrcSegmentFrames, m_param->totalFrames - m_sbrcSegmentStart) : m_sbrcSegmentFrames;
+    const int depth = X265_MIN(m_param->lookaheadDepth, segmentFrames - offset - 1);
+
+    double pendingBits = 0;
+    int pendingFrames = 0;
+    bool hasEarlierI = m_iBits != 0;
+    for (int i = 0; i < m_param->frameNumThreads; i++)
     {
-        double totalDuration = m_segDur;
-        double frameBitsTotal = m_encodedSegmentBits + predictSize(&m_pred[m_predType], q, (double)m_currentSatd);
-        double lookaheadBits = 0;
-        double lookaheadDur = 0;
-        for (int i = 0; i < depth; i++)
+        RateControlEntry& entry = m_top->m_frameEncoder[i]->m_rce;
+        if (std::atomic_ref<bool>(entry.isActive).load() && entry.sbrcSegmentStart == m_sbrcSegmentStart && entry.encodeOrder < order)
         {
-            int type = curFrame->m_lowres.plannedType[i];
-            if (type == X265_TYPE_AUTO)
-                break;
-            int64_t satd = curFrame->m_lowres.plannedSatd[i] >> (X265_DEPTH - 8);
-            type = IS_X265_TYPE_I(curFrame->m_lowres.plannedType[i]) ? I_SLICE : IS_X265_TYPE_B(curFrame->m_lowres.plannedType[i]) ? B_SLICE : P_SLICE;
-            int predType = getPredictorType(curFrame->m_lowres.plannedType[i], type);
-            double curBits = predictSize(&m_pred[predType], q, (double)satd);
-            frameBitsTotal += curBits;
-            lookaheadBits += curBits;
-            lookaheadDur += m_frameDuration;
-            totalDuration += m_frameDuration;
-        }
-        //Check for segment buffer overflow and adjust QP accordingly
-        double segDur = m_param->keyframeMax / m_fps;
-        double allowedSize = m_vbvMaxRate * segDur;
-        double remDur = segDur - totalDuration;
-        double remainingBits = frameBitsTotal;
-        int isLastSegmentInaEncode = m_totalframesInSegment < m_param->keyframeMax;
-        remainingBits = lookaheadBits / lookaheadDur * remDur;
-
-		//Reduce over estimation due to I frame size
-        if (m_iBits == 0)
-        {
-            //Compute number of I frames
-            double estimatedIBits = predictSize(&m_pred[m_predType], q, (double)m_currentSatd) * remDur;
-            remainingBits -= estimatedIBits;
-        }
-
-		if (!isLastSegmentInaEncode && m_segDur <  (0.2 * segDur))
-        {
-            if (frameBitsTotal + remainingBits > (allowedSize * 2))
-                q = q * 1.01;
-            else
-                break;
-        }
-        else
-        {
-            if (frameBitsTotal + remainingBits > (allowedSize))
-                q = q * 1.01;
-            else
-                break;
+            pendingBits += entry.frameSizePlanned;
+            pendingFrames++;
+            hasEarlierI |= entry.sliceType == I_SLICE;
         }
     }
+
+    // Future pictures are in coding order and belong to this budget only up to the segment boundary.
+    double futureBits = 0;
+    int futureFrames = 0;
+    for (; futureFrames < depth; futureFrames++)
+    {
+        int type = curFrame->m_lowres.plannedType[futureFrames];
+        if (type == X265_TYPE_AUTO)
+            break;
+        int64_t satd = curFrame->m_lowres.plannedSatd[futureFrames] >> (X265_DEPTH - 8);
+        int sliceType = IS_X265_TYPE_I(type) ? I_SLICE : IS_X265_TYPE_B(type) ? B_SLICE : P_SLICE;
+        futureBits += predictSize(&m_pred[getPredictorType(type, sliceType)], 1.0, (double)satd);
+    }
+
+    // The predictions scale inversely with q while the completed and pending bit counts stay fixed.
+    double currentBits = predictSize(&m_pred[m_predType], 1.0, (double)m_currentSatd);
+    double segmentDuration = segmentFrames * m_frameDuration;
+    double startedDuration = m_segDur + pendingFrames * m_frameDuration;
+    double remainingDuration = X265_MAX(0.0, segmentDuration - startedDuration - (1 + futureFrames) * m_frameDuration);
+    double remainingFrames = remainingDuration / m_frameDuration;
+    double remainingBits = (futureFrames ? futureBits / futureFrames : currentBits) * remainingFrames;
+    if (!hasEarlierI)
+        remainingBits = X265_MAX(0.0, remainingBits - currentBits * remainingDuration);
+
+    double allowedBits = m_vbvMaxRate * segmentDuration;
+    if (segmentFrames == m_sbrcSegmentFrames && startedDuration < 0.2 * segmentDuration)
+        allowedBits *= 2;
+
+    double estimate = currentBits + futureBits + remainingBits;
+    double maxQ = m_lmax[m_sliceType];
+    for (int i = 0; i < 1000 && q < maxQ && m_encodedSegmentBits + pendingBits + estimate / q > allowedBits; i++)
+        q = X265_MIN(maxQ, q * 1.01);
     return q;
 }
 
@@ -3265,7 +3381,7 @@ double RateControl::predictRowsSizeSum(Frame* curFrame, RateControlEntry* rce, d
             uint32_t refRowSatdCost = 0, refRowBits = 0, intraCostForPendingCus = 0;
             double refQScale = 0;
 
-            if (picType != I_SLICE && !m_param->rc.bEnableConstVbv)
+            if (picType != I_SLICE && !rce->rowVbv.constVbv)
             {
                 FrameData& refEncData = *refFrame->m_encData;
                 uint32_t endCuAddr = maxCols * (row + 1);
@@ -3295,7 +3411,7 @@ double RateControl::predictRowsSizeSum(Frame* curFrame, RateControlEntry* rce, d
                     && refFrame->m_encData->m_slice->m_sliceType == picType
                     && refQScale > 0
                     && refRowBits > 0
-                    && !m_param->rc.bEnableConstVbv)
+                    && !rce->rowVbv.constVbv)
                 {
                     if (std::abs((int32_t)(refRowSatdCost - satdCostForPendingCus)) < (int32_t)satdCostForPendingCus / 2)
                     {
@@ -3325,6 +3441,7 @@ double RateControl::predictRowsSizeSum(Frame* curFrame, RateControlEntry* rce, d
 
 int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEntry* rce, double& qpVbv, uint32_t* m_sliceBaseRow, uint32_t sliceId)
 {
+    const RowVbvConfig& cfg = rce->rowVbv;
     FrameData& curEncData = *curFrame->m_encData;
     double qScaleVbv = x265_qp2qScale(qpVbv);
     uint64_t rowSatdCost = curEncData.m_rowStat[row].rowSatd;
@@ -3332,7 +3449,7 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 
     rowSatdCost >>= X265_DEPTH - 8;
     updatePredictor(rce->rowPred[0], qScaleVbv, (double)rowSatdCost, encodedBits);
-    if (curEncData.m_slice->m_sliceType != I_SLICE && !m_param->rc.bEnableConstVbv)
+    if (curEncData.m_slice->m_sliceType != I_SLICE && !cfg.constVbv)
     {
         Frame* refFrame = curEncData.m_slice->m_refFrameList[0][0];
         if (qpVbv < refFrame->m_encData->m_rowStat[row].rowQp)
@@ -3346,16 +3463,16 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
     int canReencodeRow = 1;
     /* tweak quality based on difference from predicted size */
     double prevRowQp = qpVbv;
-    double qpAbsoluteMax = m_param->rc.qpMax;
-    double qpAbsoluteMin = m_param->rc.qpMin;
-    if (m_rateFactorMaxIncrement)
-        qpAbsoluteMax = X265_MIN(qpAbsoluteMax, rce->qpNoVbv + m_rateFactorMaxIncrement);
+    double qpAbsoluteMax = cfg.qpMax;
+    double qpAbsoluteMin = cfg.qpMin;
+    if (cfg.rateFactorMaxIncrement)
+        qpAbsoluteMax = X265_MIN(qpAbsoluteMax, rce->qpNoVbv + cfg.rateFactorMaxIncrement);
 
-    if (m_rateFactorMaxDecrement)
-        qpAbsoluteMin = X265_MAX(qpAbsoluteMin, rce->qpNoVbv - m_rateFactorMaxDecrement);
+    if (cfg.rateFactorMaxDecrement)
+        qpAbsoluteMin = X265_MAX(qpAbsoluteMin, rce->qpNoVbv - cfg.rateFactorMaxDecrement);
 
-    double qpMax = X265_MIN(prevRowQp + m_param->rc.qpStep, qpAbsoluteMax);
-    double qpMin = X265_MAX(prevRowQp - m_param->rc.qpStep, qpAbsoluteMin);
+    double qpMax = X265_MIN(prevRowQp + cfg.qpStep, qpAbsoluteMax);
+    double qpMin = X265_MAX(prevRowQp - cfg.qpStep, qpAbsoluteMin);
     double stepSize = 0.5;
     double bufferLeftPlanned = rce->bufferFill - rce->frameSizePlanned;
 
@@ -3365,7 +3482,7 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
     if (row < m_sliceBaseRow[sliceId + 1] - 1)
     {
         /* More threads means we have to be more cautious in letting ratecontrol use up extra bits. */
-        double rcTol = bufferLeftPlanned / m_param->frameNumThreads * m_rateTolerance;
+        double rcTol = bufferLeftPlanned / m_frameNumThreads * m_rateTolerance;
         int32_t encodedBitsSoFar = 0;
         double accFrameBits = predictRowsSizeSum(curFrame, rce, qpVbv, encodedBitsSoFar);
         double vbvEndBias = 0.95;
@@ -3376,10 +3493,10 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
         if (encodedBitsSoFar < 0.05f * rce->frameSizePlanned)
             qpMax = qpAbsoluteMax = prevRowQp;
 
-        if (rce->sliceType != I_SLICE || (m_param->rc.bStrictCbr && rce->poc > 0))
+        if (rce->sliceType != I_SLICE || (cfg.strictCbr && rce->poc > 0))
             rcTol *= 0.5;
 
-        if (!m_isCbr)
+        if (!cfg.cbr)
             qpMin = X265_MAX(qpMin, rce->qpNoVbv);
 
         double wantedBits;
@@ -3387,8 +3504,8 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
         wantedBits = m_wantedBitsWindow;
         totalBits = (double)(int64_t)m_totalBits;
         double totalBitsNeeded = wantedBits;
-        if (m_param->totalFrames)
-            totalBitsNeeded = (m_param->totalFrames * m_bitrate) / m_fps;
+        if (cfg.totalFrames)
+            totalBitsNeeded = (cfg.totalFrames * cfg.bitrate) / m_fps;
         double abrOvershoot = (accFrameBits + totalBits - wantedBits) / totalBitsNeeded;
 
         while (qpVbv < qpMax
@@ -3396,7 +3513,7 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
                    (rce->bufferFill - accFrameBits < bufferLeftPlanned * 0.5) ||
                    (accFrameBits > rce->frameSizePlanned && qpVbv < rce->qpNoVbv) ||
                    (rce->vbvEndAdj && ((rce->bufferFill - accFrameBits) < (rce->targetFill * vbvEndBias))))
-                   && (!m_param->rc.bStrictCbr ? 1 : abrOvershoot > 0.1)))
+                   && (!cfg.strictCbr ? 1 : abrOvershoot > 0.1)))
         {
             qpVbv += stepSize;
             accFrameBits = predictRowsSizeSum(curFrame, rce, qpVbv, encodedBitsSoFar);
@@ -3405,21 +3522,21 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 
         double row0Qp = curEncData.m_rowStat[0].rowQp;
         while (qpVbv > qpMin
-               && (qpVbv > row0Qp || m_singleFrameVbv)
+               && (qpVbv > row0Qp || cfg.singleFrameVbv)
                && (((accFrameBits < rce->frameSizePlanned * 0.8f && qpVbv <= prevRowQp)
-                   || accFrameBits < (rce->bufferFill - m_bufferSize + m_bufferRate) * 1.1
+                   || accFrameBits < (rce->bufferFill - cfg.bufferSize + rce->bufferRate) * 1.1
                    || (rce->vbvEndAdj && ((rce->bufferFill - accFrameBits) > (rce->targetFill * vbvEndBias))))
-                   && (!m_param->rc.bStrictCbr ? 1 : abrOvershoot < 0)))
+                   && (!cfg.strictCbr ? 1 : abrOvershoot < 0)))
         {
             qpVbv -= stepSize;
             accFrameBits = predictRowsSizeSum(curFrame, rce, qpVbv, encodedBitsSoFar);
             abrOvershoot = (accFrameBits + totalBits - wantedBits) / totalBitsNeeded;
         }
 
-        if (m_param->rc.bStrictCbr && m_param->totalFrames)
+        if (cfg.strictCbr && cfg.totalFrames)
         {
-            double timeDone = (double)(m_framesDone) / m_param->totalFrames;
-            while (qpVbv < qpMax && (qpVbv < rce->qpNoVbv + (m_param->rc.qpStep * timeDone)) &&
+            double timeDone = (double)m_framesDone.load(std::memory_order_relaxed) / cfg.totalFrames;
+            while (qpVbv < qpMax && (qpVbv < rce->qpNoVbv + (cfg.qpStep * timeDone)) &&
                    (timeDone > 0.75 && abrOvershoot > 0))
             {
                 qpVbv += stepSize;
@@ -3436,7 +3553,7 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 
         /* avoid VBV underflow or MinCr violation */
         while ((qpVbv < qpAbsoluteMax)
-               && ((rce->bufferFill - accFrameBits < m_bufferRate * maxFrameError) ||
+               && ((rce->bufferFill - accFrameBits < rce->bufferRate * maxFrameError) ||
                    (rce->frameSizeMaximum - accFrameBits < rce->frameSizeMaximum * maxFrameError)))
         {
             qpVbv += stepSize;
@@ -3452,7 +3569,7 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
             return -1;
         }
 
-        if (m_param->rc.rfConstantMin)
+        if (cfg.minCrf)
         {
             if (qpVbv < qpMin && prevRowQp > qpMin && canReencodeRow)
             {
@@ -3468,7 +3585,7 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 
         /* Last-ditch attempt: if the last row of the frame underflowed the VBV,
          * try again. */
-        if ((rce->frameSizeEstimated > (rce->bufferFill - m_bufferRate * maxFrameError) &&
+        if ((rce->frameSizeEstimated > (rce->bufferFill - rce->bufferRate * maxFrameError) &&
              qpVbv < qpMax && canReencodeRow))
         {
             qpVbv = qpMax;
@@ -3558,11 +3675,11 @@ int RateControl::updateVbv(int64_t bits, RateControlEntry* rce)
     if (m_param->csvLogLevel >= 2)
         m_unclippedBufferFillFinal = m_bufferFillFinal;
 
-    if (m_param->rc.bStrictCbr)
+    if (rce->rowVbv.strictCbr)
     {
-        if (m_bufferFillFinal > m_bufferSize)
+        if (m_bufferFillFinal > rce->rowVbv.bufferSize)
         {
-            filler = (int)(m_bufferFillFinal - m_bufferSize);
+            filler = (int)(m_bufferFillFinal - rce->rowVbv.bufferSize);
             filler += FILLER_OVERHEAD * 8;
         }
         m_bufferFillFinal = double(m_bufferFillFinal) - filler;
@@ -3572,11 +3689,11 @@ int RateControl::updateVbv(int64_t bits, RateControlEntry* rce)
     }
     else
     {
-        m_bufferFillFinal = X265_MIN(double(m_bufferFillFinal), m_bufferSize);
+        m_bufferFillFinal = X265_MIN(double(m_bufferFillFinal), rce->rowVbv.bufferSize);
         bufferBits = X265_MIN(bits + m_bufferExcess, rce->bufferRate);
         m_bufferExcess = X265_MAX(m_bufferExcess - bufferBits + bits, 0);
         m_bufferFillActual = double(m_bufferFillActual) + bufferBits - bits;
-        m_bufferFillActual = X265_MIN(double(m_bufferFillActual), m_bufferSize);
+        m_bufferFillActual = X265_MIN(double(m_bufferFillActual), rce->rowVbv.bufferSize);
     }
     return filler;
 }
@@ -3585,7 +3702,7 @@ int RateControl::updateVbv(int64_t bits, RateControlEntry* rce)
 int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry* rce, int *filler)
 {
     int orderValue = m_startEndOrder.get();
-    int endOrdinal = (rce->encodeOrder + m_param->frameNumThreads) * 2 - 1;
+    int endOrdinal = (rce->encodeOrder + m_frameNumThreads) * 2 - 1;
     while (orderValue < endOrdinal && !m_bTerminated.load())
     {
         /* no more frames are being encoded, so fake the start event if we would
@@ -3601,9 +3718,9 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
     FrameData& curEncData = *curFrame->m_encData;
     int64_t actualBits = bits;
     Slice *slice = curEncData.m_slice;
-    bool bEnableDistOffset = m_param->analysisMultiPassDistortion && m_param->rc.bStatRead;
+    const bool currentZoneHistory = rce->encodeOrder >= m_zoneResetOrder;
 
-    if (m_param->rc.aqMode || m_isVbv || m_param->bAQMotion || bEnableDistOffset)
+    if (rce->usesAq || m_isVbv)
     {
         if (m_isVbv && !(m_2pass && m_param->rc.rateControlMode == X265_RC_CRF && !m_param->rc.bEncFocusedFramesOnly))
         {
@@ -3613,11 +3730,11 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
                 avgQpRc += curEncData.m_rowStat[i].sumQpRc;
 
             avgQpRc /= slice->m_sps->numCUsInFrame;
-            curEncData.m_avgQpRc = x265_clip3((double)m_param->rc.qpMin, (double)m_param->rc.qpMax, avgQpRc);
+            curEncData.m_avgQpRc = x265_clip3(rce->rowVbv.qpMin, rce->rowVbv.qpMax, avgQpRc);
             rce->qpaRc = curEncData.m_avgQpRc;
         }
 
-        if (m_param->rc.aqMode || m_param->bAQMotion || bEnableDistOffset)
+        if (rce->usesAq)
         {
             double avgQpAq = 0;
             /* determine actual avg encoded QP, after AQ/cutree/distortion adjustments */
@@ -3631,7 +3748,7 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
             curEncData.m_avgQpAq = curEncData.m_avgQpRc;
     }
 
-    if (m_isAbr)
+    if (m_isAbr && currentZoneHistory)
     {
         if (m_param->rc.rateControlMode == X265_RC_ABR && !m_param->rc.bStatRead)
             checkAndResetABR(rce, true);
@@ -3657,18 +3774,12 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
             crfVal = x265_qScale2qp(std::pow(baseCplx, 1 - m_qCompress) / crfFactor) - mbtree_offset;
         }
         else
-        {
-            if (m_bRcReConfig)
-                crfVal = curFrame->m_targetCrf;
-            else
-                crfVal = rce->sliceType == I_SLICE ? (m_param->rc.rfConstant - m_ipOffset) :
-                (rce->sliceType == B_SLICE ? (m_param->rc.rfConstant + m_pbOffset) : m_param->rc.rfConstant);
-        }
+            crfVal = rce->reportedCrf;
 
         curEncData.m_rateFactor = crfVal;
     }
 
-    if (m_isAbr && !m_isAbrReset)
+    if (m_isAbr && !m_isAbrReset && currentZoneHistory)
     {
         /* amortize part of each I slice over the next several frames, up to
          * keyint-max, to avoid over-compensating for the large I slice cost */
@@ -3701,11 +3812,9 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
                 * Not perfectly accurate with B-refs, but good enough. */
             m_cplxrSum += (bits * x265_qp2qScale(rce->qpaRc) / (rce->qRceq * std::fabs(m_param->rc.pbFactor))) - (rce->rowCplxrSum);
         }
-        m_wantedBitsWindow = double(m_wantedBitsWindow) + m_frameDuration * (m_bRcReConfig ? (curFrame->m_targetBitrate * 1000) : m_bitrate);
+        m_wantedBitsWindow = double(m_wantedBitsWindow) + m_frameDuration * rce->targetBitrate;
         m_totalBits.add(bits - rce->rowTotalBits);
         m_encodedBits += actualBits;
-        m_encodedSegmentBits += actualBits;
-        m_segDur += m_frameDuration;
         int pos = m_sliderPos - m_param->frameNumThreads;
         if (pos >= 0)
             m_encodedBitsWindow[pos % s_slidingWindowFrames] = actualBits;
@@ -3714,10 +3823,7 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
             int qp = int (rce->qpaRc + 0.5);
             m_qpToEncodedBits[qp] =  m_qpToEncodedBits[qp] == 0 ? actualBits : (m_qpToEncodedBits[qp] + actualBits) * 0.5;
         }
-        curFrame->m_rcData->wantedBitsWindow = m_wantedBitsWindow;
-        curFrame->m_rcData->cplxrSum = m_cplxrSum;
-        curFrame->m_rcData->totalBits = m_totalBits;
-        curFrame->m_rcData->encodedBits = m_encodedBits;
+        snapshotAbrState(*curFrame->m_rcData);
     }
 
     if (m_2pass)
@@ -3763,14 +3869,25 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
             rce->hrdTiming->dpbOutputTime = (double)rce->picTimingSEI->m_picDpbOutputDelay * time->numUnitsInTick / time->timeScale + rce->hrdTiming->cpbRemovalTime;
         }
     }
-    if (rce->sliceType == I_SLICE)
+    if (rce->sbrcSegmentStart >= 0 && rce->sbrcSegmentStart == m_sbrcSegmentStart)
     {
-        m_iBits = actualBits;
+        m_encodedSegmentBits += actualBits;
+        m_segDur += m_frameDuration;
+        if (rce->sliceType == I_SLICE)
+            m_iBits = actualBits;
     }
     std::atomic_ref<bool>(rce->isActive).store(false);
     // Allow rateControlStart of next frame only when rateControlEnd of previous frame is over
     m_startEndOrder.incr();
     return 0;
+}
+
+void RateControl::snapshotAbrState(RcStats& stats) const
+{
+    stats.wantedBitsWindow = m_wantedBitsWindow;
+    stats.cplxrSum = m_cplxrSum;
+    stats.totalBits = m_totalBits;
+    stats.encodedBits = m_encodedBits;
 }
 
 /* called to write out the rate control frame stats info in multipass encodes */
@@ -3795,7 +3912,8 @@ int RateControl::writeRateControlFrameStats(Frame* curFrame, RateControlEntry* r
         : rce->sliceType == P_SLICE ? 'P'
         : IS_REFERENCED(curFrame) ? 'B' : 'b';
 
-    if (!m_statFileOut || (m_param->rc.cuTree && IS_REFERENCED(curFrame) && !m_param->rc.bStatRead && X265_SHARE_MODE_FILE == m_param->rc.dataShareMode && !m_cutreeStatFileOut))
+    const bool writeCutree = m_param->rc.cuTree && IS_REFERENCED(curFrame) && !m_param->rc.bStatRead;
+    if (!m_statFileOut || (writeCutree && !m_cutreeStatFileOut))
         goto writeFailure;
     
     if (!curEncData.m_param->bMultiPassOptRPS)
@@ -3847,30 +3965,15 @@ int RateControl::writeRateControlFrameStats(Frame* curFrame, RateControlEntry* r
             goto writeFailure;
     }
     /* Don't re-write the data in multi-pass mode. */
-    if (m_param->rc.cuTree && IS_REFERENCED(curFrame) && !m_param->rc.bStatRead)
+    if (writeCutree)
     {
         uint8_t sliceType = (uint8_t)rce->sliceType;
         primitives.fix8Pack(m_cuTreeStats.qpBuffer[0], curFrame->m_lowres.qpCuTreeOffset, ncu);
 
-        if (X265_SHARE_MODE_FILE == m_param->rc.dataShareMode)
-        {
-            if (fwrite(&sliceType, 1, 1, m_cutreeStatFileOut) < 1)
-                goto writeFailure;
-            if (fwrite(m_cuTreeStats.qpBuffer[0], sizeof(uint16_t), ncu, m_cutreeStatFileOut) < (size_t)ncu)
-                goto writeFailure;
-        }
-        else // X265_SHARE_MODE_SHAREDMEM == m_param->rc.dataShareMode
-        {
-            if (!m_cutreeShrMem)
-            {
-                goto writeFailure;
-            }
-
-            CUTreeSharedDataItem shrItem;
-            shrItem.type = &sliceType;
-            shrItem.stats = m_cuTreeStats.qpBuffer[0];
-            m_cutreeShrMem->writeData(&shrItem, WriteSharedCUTreeData);
-        } 
+        if (fwrite(&sliceType, 1, 1, m_cutreeStatFileOut) < 1)
+            goto writeFailure;
+        if (fwrite(m_cuTreeStats.qpBuffer[0], sizeof(uint16_t), ncu, m_cutreeStatFileOut) < (size_t)ncu)
+            goto writeFailure;
     }
     return 0;
 
@@ -3905,6 +4008,7 @@ void RateControl::terminate()
 
 void RateControl::destroy()
 {
+    unmapCutreeStats();
     const char *fileName = m_param->rc.statFileName;
     if (!std::strlen(fileName))
         fileName = s_defaultStatFileName;
@@ -3972,13 +4076,6 @@ void RateControl::destroy()
         if (closeFailed)
             x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \"%s\"\n", cutreeFileName ? cutreeFileName : fileName);
         X265_FREE(cutreeFileName);
-    }
-
-    if (m_cutreeShrMem)
-    {
-        m_cutreeShrMem->release();
-        delete m_cutreeShrMem;
-        m_cutreeShrMem = nullptr;
     }
 
     delete[] m_rce2Pass;
@@ -4089,19 +4186,22 @@ bool RateControl::splitbUsed(const char bused[], RateControlEntry *rce)
 
 double RateControl::forwardMasking(Frame* curFrame, double q)
 {
+    int lastScenecut = curFrame->m_forwardScenecut;
+    if (lastScenecut < 0)
+        return q;
+
     double qp = x265_qScale2qp(q);
-    uint32_t maxWindowSize = uint32_t((m_param->fwdMaxScenecutWindow / 1000.0) * (m_param->fpsNum / m_param->fpsDenom) + 0.5);
-    uint32_t windowSize[6], prevWindow = 0;
-    int lastScenecut = m_top->m_rateControl->m_lastScenecut;
+    uint32_t maxWindowSize = uint32_t((m_param->fwdMaxScenecutWindow / 1000.0) * m_fps + 0.5);
+    uint32_t windowSize[6], accumulatedMs = 0;
 
     double fwdRefQpDelta[6], fwdNonRefQpDelta[6], sliceTypeDelta[6];
     for (int i = 0; i < 6; i++)
     {
-        windowSize[i] = prevWindow + (uint32_t((m_param->fwdScenecutWindow[i] / 1000.0) * (m_param->fpsNum / m_param->fpsDenom) + 0.5));
+        accumulatedMs += m_param->fwdScenecutWindow[i];
+        windowSize[i] = uint32_t((accumulatedMs / 1000.0) * m_fps + 0.5);
         fwdRefQpDelta[i] = double(m_param->fwdRefQpDelta[i]);
         fwdNonRefQpDelta[i] = double(m_param->fwdNonRefQpDelta[i]);
         sliceTypeDelta[i] = SLICE_TYPE_DELTA * fwdRefQpDelta[i];
-        prevWindow = windowSize[i];
     }
 
 
@@ -4168,15 +4268,18 @@ double RateControl::forwardMasking(Frame* curFrame, double q)
 }
 double RateControl::backwardMasking(Frame* curFrame, double q)
 {
+    int lastScenecut = curFrame->m_backwardScenecut;
+    if (lastScenecut <= curFrame->m_poc)
+        return q;
+
     double qp = x265_qScale2qp(q);
-    uint32_t windowSize[6], prevWindow = 0;
-    int lastScenecut = m_top->m_rateControl->m_lastScenecut;
+    uint32_t windowSize[6], accumulatedMs = 0;
 
     double bwdRefQpDelta[6], bwdNonRefQpDelta[6], sliceTypeDelta[6];
     for (int i = 0; i < 6; i++)
     {
-        windowSize[i] = prevWindow + (uint32_t((m_param->bwdScenecutWindow[i] / 1000.0) * (m_param->fpsNum / m_param->fpsDenom) + 0.5));
-        prevWindow = windowSize[i];
+        accumulatedMs += m_param->bwdScenecutWindow[i];
+        windowSize[i] = uint32_t((accumulatedMs / 1000.0) * m_fps + 0.5);
         bwdRefQpDelta[i] = double(m_param->bwdRefQpDelta[i]);
         bwdNonRefQpDelta[i] = double(m_param->bwdNonRefQpDelta[i]);
 

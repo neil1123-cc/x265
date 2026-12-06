@@ -1314,6 +1314,7 @@ static bool testQG8Grid(int width, int height, bool hevcAq)
         int order = 0;
         rc.m_encOrder = &order;
         rc.m_rce2Pass = &entry;
+        rc.m_numEntries = 1;
         rc.m_cuTreeStats.qpBuffer[0] = packed.data();
         rc.m_cuTreeStats.qpBufPos = 0;
         frame.m_poc = 0;

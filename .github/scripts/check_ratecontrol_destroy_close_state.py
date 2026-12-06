@@ -36,9 +36,7 @@ REQUIRED_SNIPPETS = (
     'x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
     'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
     'X265_FREE(cutreeFileName);',
-    'm_cutreeShrMem->release();',
-    'delete m_cutreeShrMem;',
-    'm_cutreeShrMem = nullptr;',
+    'unmapCutreeStats();',
 )
 
 
@@ -79,12 +77,9 @@ def check_repo(repo_root):
     cutree_in_name = region.find('char *cutreeFileName = strcatFilename(fileName, ".cutree");')
     cutree_in_close = region.find('bool closeFailed = ferror(m_cutreeStatFileIn) != 0;')
     cutree_in_free = region.find('X265_FREE(cutreeFileName);')
-    shm_release = region.find('m_cutreeShrMem->release();')
-    shm_delete = region.find('delete m_cutreeShrMem;')
-    shm_null = region.find('m_cutreeShrMem = nullptr;')
-    if -1 not in (cutree_in_name, cutree_in_close, cutree_in_free, shm_release, shm_delete, shm_null):
-        if not (cutree_in_name < cutree_in_close < cutree_in_free < shm_release < shm_delete < shm_null):
-            failures.append((TARGET.as_posix(), 0, 'ratecontrol destroy must close cutree input stats before freeing names and shared memory'))
+    unmap = region.find('unmapCutreeStats();')
+    if not (0 <= unmap < cutree_in_name < cutree_in_close < cutree_in_free):
+        failures.append((TARGET.as_posix(), 0, 'ratecontrol destroy must unmap and close cutree input stats before freeing names'))
 
     return failures
 

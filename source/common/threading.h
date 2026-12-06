@@ -313,7 +313,8 @@ public:
 
     void release()
     {
-        CloseHandle(m_sem);
+        if (m_sem)
+            CloseHandle(m_sem);
         m_sem = nullptr;
     }
 
@@ -561,16 +562,17 @@ public:
     {
         bool ret = false;
 
-        if (initcnt >= maxcnt)
+        if (initcnt < 0 || maxcnt <= 0 || initcnt > maxcnt)
         {
             return false;
         }
 
 #ifdef __APPLE__
+        // The mutex and condition variable below are process-local.
+        if (name)
+            return false;
         do
         {
-            int32_t pshared = name != nullptr ? PTHREAD_PROCESS_SHARED : PTHREAD_PROCESS_PRIVATE;
-
             m_sem = (mac_sem_t *)malloc(sizeof(mac_sem_t));
             if (!m_sem)
             {
@@ -582,7 +584,7 @@ public:
                 break;
             }
 
-            if (pthread_mutexattr_setpshared(&m_sem->mutexAttr, pshared))
+            if (pthread_mutexattr_setpshared(&m_sem->mutexAttr, PTHREAD_PROCESS_PRIVATE))
             {
                 break;
             }
@@ -592,7 +594,7 @@ public:
                 break;
             }
 
-            if (pthread_condattr_setpshared(&m_sem->condAttr, pshared))
+            if (pthread_condattr_setpshared(&m_sem->condAttr, PTHREAD_PROCESS_PRIVATE))
             {
                 break;
             }
@@ -619,39 +621,27 @@ public:
         }
 
 #else  //__APPLE__
-        bool created = false;
         m_sem = sem_open(name, O_CREAT | O_EXCL, 0666, initcnt);
-        if (m_sem != SEM_FAILED) 
+        if (m_sem != SEM_FAILED)
         {
-            created = true;
             m_name = strdup(name);
             if (m_name)
                 ret = true;
             else
             {
-                if (created)
-                    sem_unlink(name);
+                sem_unlink(name);
                 sem_close(m_sem);
                 m_sem = nullptr;
             }
         }
-        else 
+        else
         {
-            if (EEXIST == errno) 
-            {
+            if (errno == EEXIST)
                 m_sem = sem_open(name, 0);
-                if (m_sem != SEM_FAILED) 
-                {
-                    m_name = strdup(name);
-                    if (m_name)
-                        ret = true;
-                    else
-                    {
-                        sem_close(m_sem);
-                        m_sem = nullptr;
-                    }
-                }
-            }
+            if (m_sem == SEM_FAILED)
+                m_sem = nullptr;
+            else
+                ret = true;
         }
 #endif //__APPLE__
 

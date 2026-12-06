@@ -12,7 +12,7 @@ NORMALIZED_PROBES = (
     'forbidden ratecontrol destroy short-circuit close regression: ',
     'missing ratecontrol destroy close guardrail: ',
     'ratecontrol destroy must only rename cutree stats files after a successful close',
-    'ratecontrol destroy must close cutree input stats before freeing names and shared memory',
+    'ratecontrol destroy must unmap and close cutree input stats before freeing names',
 )
 
 
@@ -71,6 +71,7 @@ def main():
                     'bError = x265_rename(tmpFileName, newFileName);',
                     'X265_FREE(tmpFileName);',
                     'X265_FREE(newFileName);',
+                    'unmapCutreeStats();',
                     'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
                     'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
                     'if (fclose(m_cutreeStatFileIn))',
@@ -78,9 +79,6 @@ def main():
                     'if (closeFailed)',
                     '    x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
                     'X265_FREE(cutreeFileName);',
-                    'm_cutreeShrMem->release();',
-                    'delete m_cutreeShrMem;',
-                    'm_cutreeShrMem = nullptr;',
                 )) + '\n',
             },
         )
@@ -117,6 +115,7 @@ def main():
                     'bError = x265_rename(tmpFileName, newFileName);',
                     'X265_FREE(tmpFileName);',
                     'X265_FREE(newFileName);',
+                    'unmapCutreeStats();',
                     'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
                     'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
                     'if (fclose(m_cutreeStatFileIn))',
@@ -124,9 +123,6 @@ def main():
                     'if (closeFailed)',
                     '    x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
                     'X265_FREE(cutreeFileName);',
-                    'm_cutreeShrMem->release();',
-                    'delete m_cutreeShrMem;',
-                    'm_cutreeShrMem = nullptr;',
                     'if (ferror(m_statFileOut) || fclose(m_statFileOut))',
                     '    return;',
                 )) + '\n',
@@ -160,6 +156,7 @@ def main():
                     'bError = x265_rename(tmpFileName, newFileName);',
                     'X265_FREE(tmpFileName);',
                     'X265_FREE(newFileName);',
+                    'unmapCutreeStats();',
                     'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
                     'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
                     'if (fclose(m_cutreeStatFileIn))',
@@ -167,9 +164,6 @@ def main():
                     'if (closeFailed)',
                     '    x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
                     'X265_FREE(cutreeFileName);',
-                    'm_cutreeShrMem->release();',
-                    'delete m_cutreeShrMem;',
-                    'm_cutreeShrMem = nullptr;',
                 )) + '\n',
             },
         )

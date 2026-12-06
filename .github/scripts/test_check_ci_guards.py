@@ -2454,26 +2454,15 @@ def main():
                 'frame-edge-aq-alloc-guards',
             ),
             case(
-                lambda repo: (
-                    write_repo_file(
-                        repo,
-                        Path('source/encoder/ratecontrol.cpp'),
-                        '\n'.join((
-                            'm_cutreeShrMem = new RingMem();',
-                            'if (!m_cutreeShrMem)',
-                            '    return false;',
-                        )) + '\n',
-                    ),
-                    write_repo_file(
-                        repo,
-                        Path('source/common/ringmem.cpp'),
-                        '\n'.join((
-                            'm_writeSem = new NamedSemaphore();',
-                            'm_readSem = new NamedSemaphore();',
-                        )) + '\n',
-                    ),
+                lambda repo: write_repo_file(
+                    repo,
+                    Path('source/common/ringmem.cpp'),
+                    '\n'.join((
+                        'm_writeSem = new NamedSemaphore();',
+                        'm_readSem = new NamedSemaphore();',
+                    )) + '\n',
                 ),
-                'forbidden CUTree shared-memory allocation regression: m_cutreeShrMem = new RingMem();',
+                'forbidden RingMem semaphore allocation regression: m_writeSem = new NamedSemaphore();',
                 'cutree-sharedmem-alloc-guards',
             ),
             case(

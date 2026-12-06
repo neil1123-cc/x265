@@ -14,6 +14,7 @@ def check_repo(repo_root):
 
     text = path.read_text(encoding='utf-8', errors='ignore')
     failures = []
+    entry_guard = 'if (!m_statFileOut || (writeCutree && !m_cutreeStatFileOut))'
 
     required = (
         'auto failStatsWrite = [this](FILE*& file, const char* logName)',
@@ -22,7 +23,8 @@ def check_repo(repo_root):
         'if (fclose(file))',
         'x265_log_file(m_param, X265_LOG_WARNING, "failed to close %s after write failure\\n", logName);',
         'file = nullptr;',
-        'if (!m_statFileOut || (m_param->rc.cuTree && IS_REFERENCED(curFrame) && !m_param->rc.bStatRead && X265_SHARE_MODE_FILE == m_param->rc.dataShareMode && !m_cutreeStatFileOut))',
+        'const bool writeCutree = m_param->rc.cuTree && IS_REFERENCED(curFrame) && !m_param->rc.bStatRead;',
+        entry_guard,
         'failStatsWrite(m_statFileOut, "output stats file");',
         'failStatsWrite(m_cutreeStatFileOut, "cutree output stats file");',
     )
@@ -36,7 +38,7 @@ def check_repo(repo_root):
     if -1 in (helper_pos, fclose_pos, null_pos) or not (helper_pos < fclose_pos < null_pos):
         failures.append((TARGET.as_posix(), 0, 'ratecontrol write fail-state helper must close the stream before clearing the member pointer'))
 
-    entry_guard_pos = text.find('if (!m_statFileOut || (m_param->rc.cuTree && IS_REFERENCED(curFrame) && !m_param->rc.bStatRead && X265_SHARE_MODE_FILE == m_param->rc.dataShareMode && !m_cutreeStatFileOut))')
+    entry_guard_pos = text.find(entry_guard)
     write_failure_label_pos = text.find('writeFailure:')
     fail_stats_close_pos = text.find('failStatsWrite(m_statFileOut, "output stats file");', write_failure_label_pos)
     fail_cutree_close_pos = text.find('failStatsWrite(m_cutreeStatFileOut, "cutree output stats file");', fail_stats_close_pos)

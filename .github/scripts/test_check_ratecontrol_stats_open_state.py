@@ -48,7 +48,7 @@ def main():
             root,
             {
                 'source/encoder/ratecontrol.cpp': '\n'.join((
-                    'm_cutreeStatFileIn = x265_fopen(tmpFile, "rb");',
+                    'm_cutreeStatFileIn = openCutreeStats(cutreePath);',
                     'else if (ferror(m_cutreeStatFileIn))',
                     'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
                     'if (fclose(m_cutreeStatFileIn))',

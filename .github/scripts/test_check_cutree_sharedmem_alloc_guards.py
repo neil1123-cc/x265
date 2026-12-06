@@ -43,29 +43,6 @@ def expect_fail(result, expected):
         raise AssertionError(result.stdout)
 
 
-def valid_ratecontrol_text():
-    return '\n'.join((
-        '#include <new>',
-        'bool RateControl::initCUTreeSharedMem()',
-        '{',
-        '    if (!m_cutreeShrMem) {',
-        '        m_cutreeShrMem = new (std::nothrow) RingMem;',
-        '        if (!m_cutreeShrMem)',
-        '        {',
-        '            return false;',
-        '        }',
-        '        if (!m_cutreeShrMem->init(itemSize, itemCnt, shrname))',
-        '        {',
-        '            delete m_cutreeShrMem;',
-        '            m_cutreeShrMem = nullptr;',
-        '            return false;',
-        '        }',
-        '    }',
-        '    return true;',
-        '}',
-    )) + '\n'
-
-
 def valid_ringmem_text():
     return '\n'.join((
         '#include <new>',
@@ -88,7 +65,6 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write_targets(root, {
-            'source/encoder/ratecontrol.cpp': valid_ratecontrol_text(),
             'source/common/ringmem.cpp': valid_ringmem_text(),
         })
         expect_pass(run_checker(root))
@@ -96,23 +72,6 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write_targets(root, {
-            'source/encoder/ratecontrol.cpp': valid_ratecontrol_text().replace('m_cutreeShrMem = new (std::nothrow) RingMem;', 'm_cutreeShrMem = new RingMem();', 1),
-            'source/common/ringmem.cpp': valid_ringmem_text(),
-        })
-        expect_fail(run_checker(root), 'forbidden CUTree shared-memory allocation regression: m_cutreeShrMem = new RingMem();')
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(root, {
-            'source/encoder/ratecontrol.cpp': valid_ratecontrol_text().replace('            delete m_cutreeShrMem;\n            m_cutreeShrMem = nullptr;\n', '', 1),
-            'source/common/ringmem.cpp': valid_ringmem_text(),
-        })
-        expect_fail(run_checker(root), 'RateControl::initCUTreeSharedMem must clear a partially initialized RingMem after init failure')
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(root, {
-            'source/encoder/ratecontrol.cpp': valid_ratecontrol_text(),
             'source/common/ringmem.cpp': valid_ringmem_text().replace('m_writeSem = new (std::nothrow) NamedSemaphore;', 'm_writeSem = new NamedSemaphore();', 1),
         })
         expect_fail(run_checker(root), 'forbidden RingMem semaphore allocation regression: m_writeSem = new NamedSemaphore();')
@@ -120,7 +79,6 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write_targets(root, {
-            'source/encoder/ratecontrol.cpp': valid_ratecontrol_text(),
             'source/common/ringmem.cpp': valid_ringmem_text().replace('m_readSem = new (std::nothrow) NamedSemaphore;', 'm_readSem = new NamedSemaphore();', 1),
         })
         expect_fail(run_checker(root), 'forbidden RingMem semaphore allocation regression: m_readSem = new NamedSemaphore();')
