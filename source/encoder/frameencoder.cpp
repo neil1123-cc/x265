@@ -274,6 +274,9 @@ bool FrameEncoder::initializeGeoms()
 
 bool FrameEncoder::startCompressFrame(Frame* curFrame[MAX_LAYERS])
 {
+    if (!m_cuGeoms && !initializeGeoms())
+        return false;
+
     for (int layer = 0; layer < m_param->numLayers; layer++)
     {
         m_slicetypeWaitTime[layer] = x265_mdate() - m_prevOutputTime[layer];
@@ -283,12 +286,6 @@ bool FrameEncoder::startCompressFrame(Frame* curFrame[MAX_LAYERS])
         curFrame[layer]->m_encData->m_slice->m_mref = m_mref;
     }
     m_sliceType = curFrame[0]->m_lowres.sliceType;
-
-    if (!m_cuGeoms)
-    {
-        if (!initializeGeoms())
-            return false;
-    }
 
     m_enable.trigger();
     return true;
@@ -652,6 +649,8 @@ void FrameEncoder::compressFrame(int layer)
     {
         m_frame[layer]->m_mcstf->m_QP = qp;
         m_frame[layer]->m_mcstf->bilateralFilter(m_frame[layer], m_frame[layer]->m_mcstfRefList, m_param->temporalFilterStrength);
+        if (!layer)
+            OrigPicBuffer::releaseOrigPicList(m_frame[layer]);
     }
 
     if (m_nr)
@@ -2433,6 +2432,10 @@ Frame** FrameEncoder::getEncodedPicture(NALList& output)
     {
         /* block here until worker thread completes */
         m_done.wait();
+
+        // Release any references left by failure before temporal filtering.
+        if (m_param->bEnableTemporalFilter)
+            OrigPicBuffer::releaseOrigPicList(m_frame[0]);
 
         for (int i = 0; i < m_param->numLayers; i++)
         {

@@ -487,6 +487,55 @@ static bool testAqBiasPropagation()
     return true;
 }
 
+static bool testMcstfPendingReference()
+{
+    for (bool copied : { false, true })
+    {
+        Frame pending, inputRef, originalRef, originalCurrent;
+        OrigPicBuffer buffer;
+        FrameData data;
+        Slice slice;
+        TemporalFilter filter;
+        int subsampled = 1;
+        filter.m_range = 1;
+        pending.m_poc = 1;
+        pending.m_mcstf = &filter;
+        pending.m_encData = &data;
+        data.m_slice = &slice;
+        inputRef.m_poc = originalRef.m_poc = 0;
+        originalCurrent.m_poc = 1;
+        inputRef.m_refPicCnt[1] = originalRef.m_refPicCnt[1] = 1;
+        originalCurrent.m_refPicCnt[1] = 2;
+        originalRef.m_isSubSampled = &subsampled;
+        buffer.addPicture(&inputRef);
+        if (copied)
+            buffer.addEncPictureToPicList(&originalRef);
+        buffer.addEncPictureToPicList(&originalCurrent);
+
+        buffer.setOrigPicList(&pending, 2);
+        buffer.recycleOrigPicList();
+        Frame& reference = copied ? originalRef : inputRef;
+        PicList& list = copied ? buffer.m_mcstfOrigPicList : buffer.m_mcstfPicList;
+        const bool retained = list.getPOCMCSTF(0) == &reference && reference.m_countRefEncoders == 1;
+        OrigPicBuffer::releaseOrigPicList(&pending);
+        OrigPicBuffer::releaseOrigPicList(&pending);
+        buffer.recycleOrigPicList();
+        const bool recycled = !list.getPOCMCSTF(0) && !reference.m_countRefEncoders &&
+            (!copied || buffer.m_mcstfOrigPicFreeList.getPOCMCSTF(0) == &originalRef);
+        if (!retained || !recycled)
+            std::fprintf(stderr, "MCSTF pending reference: copied=%d, retained=%d, recycled=%d\n", copied, retained, recycled);
+        while (!buffer.m_mcstfPicList.empty())
+            buffer.m_mcstfPicList.popBackMCSTF();
+        while (!buffer.m_mcstfOrigPicList.empty())
+            buffer.m_mcstfOrigPicList.popBackMCSTF();
+        while (!buffer.m_mcstfOrigPicFreeList.empty())
+            buffer.m_mcstfOrigPicFreeList.popBackMCSTF();
+        if (!retained || !recycled)
+            return false;
+    }
+    return true;
+}
+
 static bool testMcstfRangeFour()
 {
 #if EXPORT_C_API
@@ -1559,6 +1608,7 @@ bool testEncoderParams()
     ok = testBFrameCrfQScale() && ok;
     ok = testAqOptions() && ok;
     ok = testQG8Grids() && ok;
+    ok = testMcstfPendingReference() && ok;
     ok = testMcstfRangeFour() && ok;
     if (ok)
         std::printf("Encoder parameter tests passed (%d bit)\n", X265_DEPTH);
