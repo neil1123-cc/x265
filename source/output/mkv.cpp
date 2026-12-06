@@ -62,7 +62,11 @@ void MKVOutput::closeFile(int64_t largest_pts, int64_t second_largest_pts)
     }
 
     i_last_delta = p_mkv->i_timebase_den ? (int64_t)(((largest_pts - second_largest_pts) * p_mkv->i_timebase_num / p_mkv->i_timebase_den) + 0.5) : 0;
-    mk_close(p_mkv->w, i_last_delta);
+    mk_writer* writer = p_mkv->w;
+    p_mkv->w = nullptr;
+    p_mkv->b_writing_frame = 0;
+    if (mk_close(writer, i_last_delta) < 0)
+        b_fail = true;
 }
 
 void MKVOutput::setParam(x265_param* p_param)
