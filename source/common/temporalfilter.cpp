@@ -422,6 +422,7 @@ OrigPicBuffer::~OrigPicBuffer()
 void OrigPicBuffer::setOrigPicList(Frame* inFrame, int frameCnt)
 {
     Slice* slice = inFrame->m_encData->m_slice;
+    std::fill_n(slice->m_mcstfRefFrameList[1], MAX_MCSTF_TEMPORAL_WINDOW_LENGTH, static_cast<Frame*>(nullptr));
     uint8_t j = 0;
     for (int iterPOC = (inFrame->m_poc - inFrame->m_mcstf->m_range);
         iterPOC <= (inFrame->m_poc + inFrame->m_mcstf->m_range); iterPOC++)
@@ -452,7 +453,22 @@ void OrigPicBuffer::setOrigPicList(Frame* inFrame, int frameCnt)
                 X265_CHECK(cFrame, "Reference frame not found in encoded OPB");
                 cFrame->m_refPicCnt[1]--;
             }
+            // The last scheduled neighbour can still be waiting for its frame thread.
+            if (slice->m_mcstfRefFrameList[1][j])
+                slice->m_mcstfRefFrameList[1][j]->m_countRefEncoders.fetch_add(1);
             j++;
+        }
+    }
+}
+
+void OrigPicBuffer::releaseOrigPicList(Frame* inFrame)
+{
+    for (Frame*& ref : inFrame->m_encData->m_slice->m_mcstfRefFrameList[1])
+    {
+        if (ref)
+        {
+            ref->m_countRefEncoders.fetch_sub(1);
+            ref = nullptr;
         }
     }
 }
@@ -465,7 +481,7 @@ void OrigPicBuffer::recycleOrigPicList()
     {
         Frame *curFrame = iterFrame;
         iterFrame = iterFrame->m_nextMCSTF;
-        if (!curFrame->m_refPicCnt[1])
+        if (!curFrame->m_refPicCnt[1] && !curFrame->m_countRefEncoders.load())
         {
             m_mcstfPicList.removeMCSTF(*curFrame);
             iterFrame = m_mcstfPicList.first();
@@ -478,7 +494,7 @@ void OrigPicBuffer::recycleOrigPicList()
     {
         Frame *curFrame = iterFrame;
         iterFrame = iterFrame->m_nextMCSTF;
-        if (!curFrame->m_refPicCnt[1])
+        if (!curFrame->m_refPicCnt[1] && !curFrame->m_countRefEncoders.load())
         {
             m_mcstfOrigPicList.removeMCSTF(*curFrame);
             *curFrame->m_isSubSampled = false;

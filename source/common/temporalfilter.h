@@ -112,6 +112,7 @@ namespace X265_NS {
         void addPicture(Frame*);
         void addEncPicture(Frame*);
         void setOrigPicList(Frame*, int);
+        static void releaseOrigPicList(Frame*);
         void recycleOrigPicList();
         void addPictureToFreelist(Frame*);
         void addEncPictureToPicList(Frame*);

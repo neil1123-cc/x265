@@ -480,6 +480,53 @@ static bool testAqBiasPropagation()
     return true;
 }
 
+static bool testMcstfPendingReference()
+{
+    for (bool copied : { false, true })
+    {
+        OrigPicBuffer buffer;
+        Frame pending, inputRef, originalRef, originalCurrent;
+        FrameData data;
+        Slice slice;
+        TemporalFilter filter;
+        int subsampled = true;
+        filter.m_range = 1;
+        pending.m_poc = 1;
+        pending.m_mcstf = &filter;
+        pending.m_encData = &data;
+        data.m_slice = &slice;
+        inputRef.m_poc = originalRef.m_poc = 0;
+        originalCurrent.m_poc = 1;
+        inputRef.m_refPicCnt[1] = originalRef.m_refPicCnt[1] = 1;
+        originalCurrent.m_refPicCnt[1] = 2;
+        originalRef.m_isSubSampled = &subsampled;
+        buffer.addPicture(&inputRef);
+        if (copied)
+            buffer.addEncPictureToPicList(&originalRef);
+        buffer.addEncPictureToPicList(&originalCurrent);
+
+        // The last neighbour has been submitted, but its frame thread has not read it yet.
+        buffer.setOrigPicList(&pending, 2);
+        buffer.recycleOrigPicList();
+        Frame& reference = copied ? originalRef : inputRef;
+        PicList& list = copied ? buffer.m_mcstfOrigPicList : buffer.m_mcstfPicList;
+        const bool retained = list.getPOCMCSTF(0) == &reference && reference.m_countRefEncoders.load() == 1;
+        OrigPicBuffer::releaseOrigPicList(&pending);
+        OrigPicBuffer::releaseOrigPicList(&pending);
+        buffer.recycleOrigPicList();
+        const bool recycled = !list.getPOCMCSTF(0) && !reference.m_countRefEncoders.load() &&
+            (!copied || buffer.m_mcstfOrigPicFreeList.getPOCMCSTF(0) == &originalRef);
+        if (!retained || !recycled)
+            std::fprintf(stderr, "MCSTF pending reference: copied=%d, retained=%d, recycled=%d\n", copied, retained, recycled);
+        while (!buffer.m_mcstfPicList.empty()) buffer.m_mcstfPicList.popBackMCSTF();
+        while (!buffer.m_mcstfOrigPicList.empty()) buffer.m_mcstfOrigPicList.popBackMCSTF();
+        while (!buffer.m_mcstfOrigPicFreeList.empty()) buffer.m_mcstfOrigPicFreeList.popBackMCSTF();
+        if (!retained || !recycled)
+            return false;
+    }
+    return true;
+}
+
 static bool testMcstfRangeFour()
 {
 #if EXPORT_C_API
@@ -501,6 +548,8 @@ static bool testMcstfRangeFour()
     std::fill_n(chroma, width * height / 4, (pixel)(1 << (X265_DEPTH - 1)));
 
     for (int totalFrames : { frames, 0 })
+    for (int frameThreads : { 1, 3 })
+    for (int bframes : { 0, 3 })
     {
         x265_param param;
         if (api->param_default_preset(&param, "ultrafast", nullptr) < 0)
@@ -510,8 +559,8 @@ static bool testMcstfRangeFour()
         param.fpsNum = 24;
         param.fpsDenom = 1;
         param.totalFrames = totalFrames;
-        param.frameNumThreads = 1;
-        param.bframes = 0;
+        param.frameNumThreads = frameThreads;
+        param.bframes = bframes;
         param.bEnableWavefront = 0;
         param.bEnableTemporalFilter = 1;
         param.mcstfFrameRange = param.lookaheadDepth = 4;
@@ -542,6 +591,7 @@ static bool testMcstfRangeFour()
         input.stride[1] = input.stride[2] = input.stride[0] / 2;
 
         int encoded = 0;
+        bool seen[frames] = {};
         bool drained = false;
         for (int i = 0; i <= 2 * frames; i++)
         {
@@ -561,12 +611,15 @@ static bool testMcstfRangeFour()
                 drained = true;
                 break;
             }
-            if (result < 0 || result > 1 || (result && (output.poc != encoded || !nals || !count)))
+            if (result < 0 || result > 1 || (result &&
+                (output.poc < 0 || output.poc >= frames || seen[output.poc] || !nals || !count)))
             {
-                std::fprintf(stderr, "MCSTF range 4: totalFrames=%d, call %d returned %d for output POC %d (expected %d)\n",
-                             totalFrames, i, result, output.poc, encoded);
+                std::fprintf(stderr, "MCSTF range 4: totalFrames=%d, threads=%d, bframes=%d, call %d returned %d for POC %d\n",
+                             totalFrames, frameThreads, bframes, i, result, output.poc);
                 return false;
             }
+            if (result)
+                seen[output.poc] = true;
             encoded += result;
         }
         if (!drained || encoded != frames)
@@ -1542,6 +1595,7 @@ bool testEncoderParams()
 #if X265_DEPTH == 10
     ok = testUhdBlurayResolutions() && ok;
 #endif
+    ok = testMcstfPendingReference() && ok;
     ok = testMcstfRangeFour() && ok;
     ok = testSsimRdParsing() && ok;
     ok = testAqFastEdgeParsing() && ok;
