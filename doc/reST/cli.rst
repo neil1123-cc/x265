@@ -2026,6 +2026,9 @@ Quality, rate control and rate distortion options
 	use the smaller and larger result respectively. Both calculations
 	use :option:`--qcomp`. This does not disable CU-tree's block offsets
 	or the subsequent rate-control adjustments, and has no effect in CQP.
+	The library API applies mode changes to frames submitted after successful
+	reconfiguration; queued frames retain their previous mode. Changing the mode
+	while reading pass statistics or using a zone file is not supported.
 
 .. option:: --pass <integer>
 
@@ -2311,6 +2314,7 @@ Quality, rate control and rate distortion options
 	We can specify the value for the Use :option:`--masking-strength` parameter in different formats.
 	1. If we don't specify --masking-strength and specify only --scenecut-aware-qp, then default offset and window size values are considered.
 	2. If we specify --masking-strength with the format 1 mentioned above, the values of window, refQpDelta and nonRefQpDelta given by the user are taken for window 1 and the offsets for the remaining windows are derived with 15% difference between windows.
+	   Explicit zero QP offsets are preserved and produce zero offsets in all six windows.
 	3. If we specify the --masking-strength with the format 2 mentioned above, the values of window, refQpDelta and nonRefQpDelta given by the user for each window from 1 to 6 are directly used.[NOTE: We can use this format to specify zero offsets for any particular window]
 
 	Sample config file:: (Format 2 Forward masking explained here)

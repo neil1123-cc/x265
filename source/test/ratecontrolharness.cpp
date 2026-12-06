@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -226,6 +227,38 @@ bool testStatsClose(const x265_api& api)
     return ok;
 }
 
+bool reconfigureQscaleWithCsvAndFlush(const x265_api& api, x265_encoder* enc, int mode, bool accept)
+{
+    auto* encoder = static_cast<Encoder*>(enc);
+    x265_param* const active = encoder->m_param;
+    x265_param* const latest = encoder->m_latestParam;
+    FILE* const activeCsv = active->csvfpt;
+    FILE* const latestCsv = latest->csvfpt;
+    const char csvName = active->csvfn[0];
+    const int forceFlush = latest->forceFlush;
+    const int originalMode = latest->rc.qScaleMode;
+    x265_param requested{};
+    api.encoder_parameters(enc, &requested);
+    requested.rc.qScaleMode = mode;
+    requested.forceFlush = forceFlush == 2 ? 1 : 2;
+    requested.csvfpt = stderr;
+    active->csvfn[0] = 'x'; // Exercise the CSV sink update without opening another file.
+    const int status = api.encoder_reconfig(enc, &requested);
+    x265_param actual{};
+    api.encoder_parameters(enc, &actual);
+    const bool expectedState = accept ?
+        actual.csvfpt == stderr && actual.rc.qScaleMode == mode &&
+        latest->forceFlush == requested.forceFlush :
+        encoder->m_param == active && actual.csvfpt == activeCsv && latest->csvfpt == latestCsv &&
+        latest->forceFlush == forceFlush && latest->rc.qScaleMode == originalMode;
+    active->csvfn[0] = csvName;
+    active->csvfpt = activeCsv;
+    latest->csvfpt = latestCsv;
+    return check(status == (accept ? 0 : -1) && expectedState,
+                 accept ? "retain the CSV sink and force-flush after accepting a qscale change" :
+                          "reject a qscale request before changing CSV, force-flush or the current mode");
+}
+
 bool testSharedCutree(const x265_api* api)
 {
     namespace fs = std::filesystem;
@@ -307,7 +340,8 @@ bool testSharedCutree(const x265_api* api)
         EncoderPtr secondReader(api->encoder_open(&param), api->encoder_close);
         param.rc.dataShareMode = X265_SHARE_MODE_FILE;
         EncoderPtr fileReader(api->encoder_open(&param), api->encoder_close);
-        ok = check(encode(reader, mapped) && encode(secondReader, secondMapped) && encode(fileReader, streamed) &&
+        ok = check(bool(reader), "open API second-pass encoder") && reconfigureQscaleWithCsvAndFlush(*api, reader.get(), 2, false) &&
+             check(encode(reader, mapped) && encode(secondReader, secondMapped) && encode(fileReader, streamed) &&
                    !mapped.empty() && mapped == secondMapped && mapped == streamed,
                    "two unnamed readers must read independently after the producer closes");
     }
@@ -316,6 +350,168 @@ bool testSharedCutree(const x265_api* api)
     fs::remove(stats, error);
     fs::remove(directory, error);
     return ok;
+}
+
+bool testQscaleReconfigure(const x265_api& api)
+{
+    constexpr int width = 128, height = 128, frames = 24, changeMode = 8, changeCrf = 16;
+    using FrameQps = std::array<double, frames>;
+    const struct { bool frameRc; bool frameDup; } configs[] = { { false, false }, { true, false }, { false, true }, { true, true } };
+    for (auto [frameRc, frameDup] : configs)
+    {
+        auto encode = [&](int startMode, bool switchMode, FrameQps& qps)
+        {
+            x265_param param;
+            api.param_default_preset(&param, "ultrafast", nullptr);
+            api.param_parse(&param, "pools", "none");
+            param.logLevel = X265_LOG_ERROR;
+            param.sourceWidth = width;
+            param.sourceHeight = height;
+            param.sourceBitDepth = param.internalBitDepth = api.bit_depth;
+            param.fpsNum = 24;
+            param.fpsDenom = 1;
+            param.frameNumThreads = 2;
+            param.lookaheadDepth = 4;
+            param.bframes = 0;
+            param.scenecutThreshold = 0;
+            param.bConfigRCFrame = frameRc;
+            param.rc.cuTree = 1;
+            param.rc.aqMode = X265_AQ_VARIANCE;
+            param.rc.aqStrength = 0;
+            param.rc.rfConstant = 23;
+            param.rc.qScaleMode = startMode;
+            if (frameDup)
+            {
+                param.bEnableFrameDuplication = 1;
+                param.bEmitHRDSEI = 1;
+                param.rc.vbvMaxBitrate = param.rc.vbvBufferSize = 80000;
+            }
+            std::unique_ptr<x265_encoder, decltype(api.encoder_close)> enc(api.encoder_open(&param), api.encoder_close);
+            if (!check(bool(enc), "open API qscale reconfigure encoder"))
+                return false;
+            api.encoder_parameters(enc.get(), &param);
+            if (!check(bool(param.bEnableFrameDuplication) == frameDup, "verify qscale regression frame-dup setting"))
+                return false;
+            if (switchMode && !reconfigureQscaleWithCsvAndFlush(api, enc.get(), 5, false))
+                return false;
+
+            x265_picture input{}, output{};
+            api.picture_init(&param, &input);
+            input.width = width;
+            input.height = height;
+            std::array<pixel, width * height * 3 / 2> pixels;
+            pixels.fill(1 << (X265_DEPTH - 1));
+            input.planes[0] = pixels.data();
+            input.planes[1] = pixels.data() + width * height;
+            input.planes[2] = pixels.data() + width * height * 5 / 4;
+            input.stride[0] = width * sizeof(pixel);
+            input.stride[1] = input.stride[2] = width * sizeof(pixel) / 2;
+
+            int encoded = 0;
+            uint32_t random = 1;
+            for (int frame = 0; ; ++frame)
+            {
+                const bool useComplexity = switchMode && (frame == changeMode || (frameDup && frame == frames));
+                if (frame == changeCrf || useComplexity)
+                {
+                    if (!check(encoded + param.frameNumThreads < frame, "keep frames in lookahead across reconfigure"))
+                        return false;
+                    api.encoder_parameters(enc.get(), &param);
+                    param.rc.qScaleMode = useComplexity ? 2 : startMode;
+                    if (frame == changeCrf)
+                        param.rc.rfConstant = 26;
+                    if (switchMode && frame == changeMode)
+                    {
+                        x265_param invalid = param;
+                        invalid.rc.rfConstant = 52;
+                        if (!check(api.encoder_reconfig(enc.get(), &invalid) == -1, "reject valid qscale with invalid CRF"))
+                            return false;
+                        x265_param unchanged{};
+                        api.encoder_parameters(enc.get(), &unchanged);
+                        if (!check(unchanged.rc.qScaleMode == startMode && unchanged.rc.rfConstant == 23,
+                                   "reject mixed RC request without changing active parameters"))
+                            return false;
+                    }
+                    auto* encoder = static_cast<Encoder*>(enc.get());
+                    const bool checkClosedCsv = switchMode && frame == changeMode;
+                    if (checkClosedCsv)
+                    {
+                        if (!check(encoder->m_param != encoder->m_latestParam && !encoder->m_param->csvfpt,
+                                   "start with a cleared active CSV slot"))
+                            return false;
+                        encoder->m_latestParam->csvfpt = stderr; // A stale dormant slot left after clearing the active handle.
+                    }
+                    const int status = api.encoder_reconfig(enc.get(), &param);
+                    x265_param actual{};
+                    api.encoder_parameters(enc.get(), &actual);
+                    if (checkClosedCsv && encoder->m_latestParam->csvfpt == stderr)
+                        encoder->m_latestParam->csvfpt = nullptr;
+                    if (!check(status == 0 && actual.rc.qScaleMode == param.rc.qScaleMode,
+                               "read back an accepted qscale or combined qscale and CRF change") ||
+                        (checkClosedCsv && !check(!actual.csvfpt, "do not restore a cleared CSV handle when swapping parameters")))
+                        return false;
+                }
+                if (frame < frames)
+                {
+                    input.pts = frame;
+                    for (int i = 0; i < width * height; ++i)
+                    {
+                        random = random * 1664525u + 1013904223u;
+                        pixels[i] = pixel(((random >> 25) + 32) << (X265_DEPTH - 8));
+                    }
+                }
+
+                const int result = api.encoder_encode(enc.get(), nullptr, nullptr, frame < frames ? &input : nullptr, &output);
+                if (!check(result >= 0, "encode qscale regression stream"))
+                    return false;
+                if (result > 0)
+                {
+                    if (!check(output.pts == encoded && encoded < frames, "check qscale output frame order"))
+                        return false;
+                    qps[encoded++] = output.frameData.qp;
+                }
+                if (frame >= frames && !result)
+                    return check(encoded == frames, "capture every QP in the reconfigured stream") &&
+                           (!switchMode || frameDup || reconfigureQscaleWithCsvAndFlush(api, enc.get(), 2, true));
+            }
+        };
+
+        FrameQps automatic{}, complexity{}, changed{};
+        if (!encode(0, false, automatic) || !encode(2, false, complexity) || !encode(0, true, changed))
+            return false;
+        for (int frame = 1; frame < frames; ++frame)
+        {
+            const bool useComplexity = frame >= changeMode && frame < changeCrf;
+            const double expected = (useComplexity ? complexity : automatic)[frame];
+            if (std::abs(automatic[frame] - complexity[frame]) <= 1 || std::abs(changed[frame] - expected) > 0.1)
+            {
+                std::fprintf(stderr, "Rate control regression: frame-rc=%d frame-dup=%d POC %d expected mode %d QP %.2f got %.2f (controls %.2f and %.2f)\n",
+                             frameRc, frameDup, frame, useComplexity ? 2 : 0, expected, changed[frame], automatic[frame], complexity[frame]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool testZonefileQscale(const x265_api& api)
+{
+    x265_param param;
+    api.param_default_preset(&param, "ultrafast", "zerolatency");
+    api.param_parse(&param, "pools", "none");
+    param.logLevel = X265_LOG_ERROR;
+    param.sourceWidth = param.sourceHeight = 128;
+    param.sourceBitDepth = param.internalBitDepth = api.bit_depth;
+    param.fpsNum = 24;
+    param.fpsDenom = 1;
+    param.frameNumThreads = 1;
+    x265_param zoneParam = param;
+    x265_zone zone{};
+    zone.zoneParam = &zoneParam;
+    param.rc.zonefileCount = 1;
+    param.rc.zones = &zone;
+    std::unique_ptr<x265_encoder, decltype(api.encoder_close)> enc(api.encoder_open(&param), api.encoder_close);
+    return check(bool(enc), "open API zonefile encoder") && reconfigureQscaleWithCsvAndFlush(api, enc.get(), 2, false);
 }
 
 } // namespace
@@ -434,8 +630,8 @@ bool testRateControlRegressions()
 #else
     const x265_api* api = X265_NS::x265_api_get(0);
 #endif
-    if (!check(api != nullptr, "get public API for stats regressions") || !testStatsDiscard(param, *encoder) ||
-        !testStatsClose(*api) || !testSharedCutree(api))
+    if (!check(api != nullptr, "get public API for rate control regressions") || !testStatsDiscard(param, *encoder) ||
+        !testStatsClose(*api) || !testSharedCutree(api) || !testQscaleReconfigure(*api) || !testZonefileQscale(*api))
         return false;
 
     x265_param zoneParams[2] = {};

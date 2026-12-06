@@ -164,6 +164,7 @@ struct AdaptiveFrameDuplication
     x265_picture* dupPic;
     char* dupPlane;
     size_t dupPlaneSize;
+    int qScaleMode;
 
     //Flag to denote the availability of the picture buffer.
     bool bOccupied;

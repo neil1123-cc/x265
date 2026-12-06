@@ -1826,9 +1826,9 @@ static void applyCompactMaskingStrength(int parsedWindow, double parsedRefQpDelt
 {
     if (parsedWindow > 0)
         maxScenecutWindow = parsedWindow;
-    if (parsedRefQpDelta > 0)
+    if (parsedRefQpDelta >= 0)
         refQpDelta[0] = parsedRefQpDelta;
-    if (parsedNonRefQpDelta > 0)
+    if (parsedNonRefQpDelta >= 0)
         nonRefQpDelta[0] = parsedNonRefQpDelta;
 
     scenecutWindow[0] = maxScenecutWindow / 6;

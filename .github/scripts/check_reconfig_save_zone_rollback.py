@@ -34,8 +34,8 @@ def check_repo(repo_root):
 
     copy_pos = text.find('x265_copy_params(&save, encoder->m_latestParam);')
     restore_pos = text.find('restoreNoResetZonefileZones(&save, preserveNoResetZonefileZones(&save, encoder->m_latestParam, savedZonefileCount), savedZonefileCount);')
-    ret_pos = text.find('int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);')
-    if -1 not in (copy_pos, restore_pos, ret_pos) and not (copy_pos < restore_pos < ret_pos):
+    ret_pos = text.find('int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);', max(copy_pos, 0))
+    if -1 in (copy_pos, restore_pos, ret_pos) or not (copy_pos < restore_pos < ret_pos):
         failures.append((TARGET.as_posix(), 0, 'reconfig save rollback order must remain copy -> restore no-reset zones -> reconfigure'))
 
     return failures

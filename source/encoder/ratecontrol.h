@@ -343,6 +343,7 @@ protected:
 
     x265_zone* getZone();
     double getQScale(RateControlEntry *rce, double rateFactor);
+    double getQScale(RateControlEntry *rce, double rateFactor, int mode);
     double rateEstimateQscale(Frame* pic, RateControlEntry *rce); // main logic for calculating QP based on ABR
     double tuneAbrQScaleFromFeedback(double qScale);
     double tuneQScaleForZone(RateControlEntry *rce, double qScale); // Tune qScale to adhere to zone budget

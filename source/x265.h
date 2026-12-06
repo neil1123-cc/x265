@@ -2606,6 +2606,10 @@ void x265_configure_vbv_end(x265_encoder* enc, x265_picture* picture, double tot
  *      this takes effect immediately, on whichever frame is encoded next;
  *      returns 0 on success, negative on parameter validation error.
  *
+ *      rc.qScaleMode changes apply to pictures submitted after this call;
+ *      already queued pictures retain their mode. Mode changes are rejected
+ *      while reading pass statistics or using a zone file.
+ *
  *      not all parameters can be changed; see the actual function for a
  *      detailed breakdown.  since not all parameters can be changed, moving
  *      from preset to preset may not always fully copy all relevant parameters,

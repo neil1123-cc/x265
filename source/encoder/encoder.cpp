@@ -313,10 +313,12 @@ static void copyLatestParamToActiveParam(Encoder* encoder)
 {
     x265_param* dst = encoder->m_paramBase[0];
     x265_param* src = encoder->m_latestParam;
+    FILE* const csvfpt = encoder->m_param->csvfpt;
     int zonefileCount = 0;
     x265_zone* zones = preserveNoResetZonefileZones(dst, src, zonefileCount);
     x265_copy_params(dst, src);
     restoreNoResetZonefileZones(dst, zones, zonefileCount);
+    dst->csvfpt = csvfpt;
     encoder->m_param = dst;
 }
 
@@ -2676,10 +2678,12 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
             if (!dontRead)
             {
+                const int inputQScaleMode = m_latestParam->rc.qScaleMode;
                 if (!m_dupBuffer[0]->bOccupied)
                 {
                     if (!copyPicture(m_dupBuffer[0]->dupPic, pic_in))
                         return -1;
+                    m_dupBuffer[0]->qScaleMode = inputQScaleMode;
                     m_dupBuffer[0]->bOccupied = true;
                     written++;
                     return 0;
@@ -2688,6 +2692,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 {
                     if (!copyPicture(m_dupBuffer[1]->dupPic, pic_in))
                         return -1;
+                    m_dupBuffer[1]->qScaleMode = inputQScaleMode;
                     m_dupBuffer[1]->bOccupied = true;
                     written++;
                 }
@@ -2992,6 +2997,8 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 inFrame[layer]->m_targetCrf = inFrame[layer]->m_param->rc.rfConstant;
             else if (m_param->rc.rateControlMode == X265_RC_CQP)
                 inFrame[layer]->m_targetQp = inFrame[layer]->m_param->rc.qp;
+            inFrame[layer]->m_targetQScaleMode = m_param->bEnableFrameDuplication ?
+                m_dupBuffer[0]->qScaleMode : inFrame[layer]->m_param->rc.qScaleMode;
 
             if (m_param->bField && m_param->interlaceMode)
                 inFrame[layer]->m_fieldNum = inputPic[0]->fieldNum;
@@ -3158,6 +3165,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     rollbackPendingEncodeSetup(m_param->numLayers - 1);
                     return -1;
                 }
+                m_dupBuffer[0]->qScaleMode = m_dupBuffer[1]->qScaleMode;
                 m_dupBuffer[1]->bOccupied = false;
             }
         }
@@ -3942,6 +3950,8 @@ int Encoder::reconfigureParam(x265_param* encParam, x265_param* param)
         encParam->rc.bitrate = param->rc.bitrate;
         m_reconfigureRc |= encParam->rc.rfConstant != param->rc.rfConstant;
         encParam->rc.rfConstant = param->rc.rfConstant;
+        m_reconfigureRc |= encParam->rc.qScaleMode != param->rc.qScaleMode;
+        encParam->rc.qScaleMode = param->rc.qScaleMode;
         m_reconfigureRc |= encParam->rc.qp != param->rc.qp;
         encParam->rc.qp = param->rc.qp;
 
@@ -4009,6 +4019,7 @@ bool Encoder::isReconfigureRc(x265_param* latestParam, x265_param* param_in)
         || latestParam->rc.vbvBufferSize != param_in->rc.vbvBufferSize
         || latestParam->rc.bitrate != param_in->rc.bitrate
         || latestParam->rc.rfConstant != param_in->rc.rfConstant
+        || latestParam->rc.qScaleMode != param_in->rc.qScaleMode
         || latestParam->rc.qp != param_in->rc.qp);
 }
 

@@ -52,6 +52,7 @@ def main():
                     'static x265_zone* preserveNoResetZonefileZones(x265_param* dst, x265_param* src, int& zonefileCount)',
                     'static void restoreNoResetZonefileZones(x265_param* dst, x265_zone* zones, int zonefileCount)',
                     'int savedZonefileCount = 0;',
+                    'const int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in); // forceFlush shortcut',
                     'x265_copy_params(&save, encoder->m_latestParam);',
                     'restoreNoResetZonefileZones(&save, preserveNoResetZonefileZones(&save, encoder->m_latestParam, savedZonefileCount), savedZonefileCount);',
                     'int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);',
@@ -60,6 +61,11 @@ def main():
             },
         )
         expect_pass(run_checker(root))
+
+        path = root / 'source/encoder/api.cpp'
+        valid = path.read_text()
+        path.write_text(valid.replace('int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);\n', '', 1))
+        expect_fail(run_checker(root), 'reconfig save rollback order must remain copy -> restore no-reset zones -> reconfigure')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
