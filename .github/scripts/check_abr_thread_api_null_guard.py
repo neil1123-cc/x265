@@ -9,8 +9,7 @@ REQUIRED_SNIPPETS = (
     'const x265_api* api = m_cliopt.api;',
     BRANCH,
     'm_ret = 2;',
-    'm_threadActive.store(false);',
-    'm_parent->m_numActiveEncodes.decr();',
+    'finishPass();',
     'return;',
     'api->encoder_headers(m_encoder, &p_nal, &nal)',
     'api->picture_init(m_param, &picField1);',
@@ -33,11 +32,10 @@ def check_repo(repo_root):
     api_decl_pos = text.rfind('const x265_api* api = m_cliopt.api;')
     branch_pos = text.find(BRANCH, api_decl_pos)
     ret_pos = text.find('m_ret = 2;', branch_pos)
-    stop_pos = text.find('m_threadActive.store(false);', ret_pos)
-    decr_pos = text.find('m_parent->m_numActiveEncodes.decr();', stop_pos)
-    return_pos = text.find('return;', decr_pos)
+    finish_pos = text.find('finishPass();', ret_pos)
+    return_pos = text.find('return;', finish_pos)
     headers_pos = text.find('api->encoder_headers(m_encoder, &p_nal, &nal)', return_pos)
-    if -1 in (api_decl_pos, branch_pos, ret_pos, stop_pos, decr_pos, return_pos, headers_pos) or not (api_decl_pos < branch_pos < ret_pos < stop_pos < decr_pos < return_pos < headers_pos):
+    if -1 in (api_decl_pos, branch_pos, ret_pos, finish_pos, return_pos, headers_pos) or not (api_decl_pos < branch_pos < ret_pos < finish_pos < return_pos < headers_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain must guard null api before dereferencing it'))
 
     return failures

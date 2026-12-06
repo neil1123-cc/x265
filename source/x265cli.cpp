@@ -837,6 +837,7 @@ namespace X265_NS {
         if (output)
         {
             output->closeFile(0, 0);
+            closeFailed |= output->isFail();
             output->release();
         }
         output = nullptr;
@@ -845,6 +846,8 @@ namespace X265_NS {
         filters.clear();
         if (closeFailed)
             x265_log(param, X265_LOG_WARNING, "CLI file handle cleanup reported a close failure\n");
+        std::free(deferredLogFile);
+        deferredLogFile = nullptr;
         if (param && api)
         {
             api->param_free(param);
@@ -1242,6 +1245,16 @@ namespace X265_NS {
                 OPT("no-progress") this->bProgress = false;
                 OPT("stylish") this->param->bStylish = true;
                 OPT("output") outputfn = optarg;
+                OPT("log-file")
+                {
+                    bError |= api->param_parse(param, "log-file", optarg) != 0;
+                    if (isAbrLadderConfig)
+                    {
+                        std::free(deferredLogFile);
+                        deferredLogFile = param->logfn;
+                        param->logfn = nullptr;
+                    }
+                }
                 OPT("input")
                 {
                     if (!copyCLIString(inputfn[0], 1024, optarg, "Input filename"))
@@ -1666,6 +1679,11 @@ namespace X265_NS {
 
         if (reconfn[0])
         {
+            if (isAbrLadderConfig && !*reconfn[0])
+            {
+                x265_log(param, X265_LOG_ERROR, "ABR recon filename must not be empty\n");
+                return true;
+            }
             if (reconFileBitDepth == 0)
                 reconFileBitDepth = param->internalBitDepth;
             std::vector<std::string> derivedReconNames;
@@ -1673,8 +1691,12 @@ namespace X265_NS {
             if (param->bEnableAlpha || param->numViews > 1)
             {
                 std::string temp = reconfn[0];
+                const size_t separator = temp.find_last_of("/\\");
+                const size_t basename = separator == std::string::npos ? 0 : separator + 1;
                 size_t extensionPos = temp.find_last_of('.');
-                if (extensionPos == 0)
+                if (extensionPos != std::string::npos && extensionPos < basename)
+                    extensionPos = std::string::npos;
+                if (extensionPos == basename)
                 {
                     x265_log(param, X265_LOG_ERROR, "recon file name must include a non-empty base name for alpha or multiview output\n");
                     for (int releaseIdx = 0; releaseIdx < viewCount; releaseIdx++)
@@ -1711,6 +1733,74 @@ namespace X265_NS {
             }
 #endif
             for (int i = 0; i < param->numLayers; i++)
+                reconFileNames[i] = reconfn[i];
+        }
+        outputInfo = info[0];
+        outputFileName = outputfn;
+        reconBitDepth = reconFileBitDepth;
+        return isAbrLadderConfig ? false : openOutputs(nullptr);
+    }
+
+    bool CLIOptions::checkAuxiliaryOutputs(const OutputStaging& staging) const
+    {
+        if (!staging.checkAuxiliary(deferredLogFile) || !staging.checkAuxiliary(param->csvfn) ||
+            !staging.checkAuxiliary(param->pgfn))
+            return false;
+        const auto checkStats = [&staging](const char* name) {
+            return staging.checkAuxiliary(name) &&
+                staging.checkAuxiliary((std::string(name) + ".temp").c_str());
+        };
+        if (param->rc.bStatWrite)
+        {
+            const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
+            if (!checkStats(name))
+                return false;
+            if (param->rc.cuTree && (!param->rc.bStatRead || param->analysisMultiPassRefine) &&
+                param->rc.dataShareMode == X265_SHARE_MODE_FILE &&
+                !checkStats((std::string(name) + ".cutree").c_str()))
+                return false;
+            if (param->analysisMultiPassRefine || param->analysisMultiPassDistortion)
+            {
+                name = *param->analysisReuseFileName ? param->analysisReuseFileName : "x265_analysis.dat";
+                if (!checkStats(name))
+                    return false;
+            }
+        }
+        // Multi-encode ladders exchange analysis in memory.
+        if (*param->analysisSave && param->bUseAnalysisFile && !checkStats(param->analysisSave))
+            return false;
+        return true;
+    }
+
+    bool CLIOptions::openOutputs(OutputStaging* staging)
+    {
+        InputFileInfo info[MAX_VIEWS] = {};
+        info[0] = outputInfo;
+        const int viewCount = param->format != 0 ? 1 : param->numViews;
+        const int reconFileBitDepth = reconBitDepth;
+        std::string stagedOutput;
+        std::string stagedRecon[MAX_LAYERS];
+        const char* outputfn = outputFileName.c_str();
+        const char* reconfn[MAX_LAYERS] = { nullptr };
+        if (staging && !staging->prepare(outputfn, stagedOutput, true))
+            return true;
+        if (staging)
+            outputfn = stagedOutput.c_str();
+        for (int i = 0; i < param->numLayers; i++)
+        {
+            if (reconFileNames[i].empty())
+                continue;
+            reconfn[i] = reconFileNames[i].c_str();
+            if (staging)
+            {
+                if (!staging->prepare(reconfn[i], stagedRecon[i]))
+                    return true;
+                reconfn[i] = stagedRecon[i].c_str();
+            }
+        }
+        if (reconfn[0])
+        {
+            for (int i = 0; i < param->numLayers; i++)
             {
                 this->recon[i] = ReconFile::open(reconfn[i], param->sourceWidth, param->sourceHeight, reconFileBitDepth,
                     param->fpsNum, param->fpsDenom, param->internalCsp, param->sourceBitDepth);
@@ -1722,6 +1812,8 @@ namespace X265_NS {
                         this->recon[i]->release();
                         this->recon[i] = 0;
                     }
+                    if (staging)
+                        return true;
                 }
                 else
                     general_log(param, this->recon[i]->getName(), X265_LOG_INFO,
@@ -1893,7 +1985,7 @@ namespace X265_NS {
             }
             return true;
         }
-        general_log_file(param, this->output->getName(), X265_LOG_INFO, "output file: %s\n", outputfn);
+        general_log_file(param, this->output->getName(), X265_LOG_INFO, "output file: %s\n", outputFileName.c_str());
 
         return false;
     }

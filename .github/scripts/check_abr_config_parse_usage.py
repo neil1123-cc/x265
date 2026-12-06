@@ -42,9 +42,11 @@ REQUIRED_SNIPPETS = (
     'if (std::fseek(abrConfig, 0, SEEK_SET))',
     'x265_log(nullptr, X265_LOG_ERROR, "Unable to rewind ABR ladder config\\n");',
     'if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))',
-    'if (stagedCliopt[i].parse(argc++, argv))',
+    'if (!collectAbrOutputPaths(stagedCliopt[i], outputPaths))',
+    'if (!staging.begin(outputPaths))',
+    'if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))',
     'if (stagedCliopt[i].parseExitCode >= 0)',
-    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments at line %d cannot trigger CLI exit handling\\n", lineNumber);',
+    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\\n",',
     'return false;',
     'std::swap(cliopt[i], stagedCliopt[i]);',
     'struct AbrRefContextState',
@@ -93,6 +95,19 @@ def check_repo(repo_root):
         count_pos < clearerr_pos < rewind_pos < rewind_log_pos
     ):
         failures.append((TARGET.as_posix(), 0, 'ABR ladder entry counting must clear EOF state and check fseek() before rewinding the config file'))
+    recovery_order = (
+        'if (!setRefContext(stagedCliopt, numEncodes))',
+        'if (!collectAbrOutputPaths(stagedCliopt[i], outputPaths))',
+        'if (std::fclose(abrConfig))',
+        'if (!staging.begin(outputPaths))',
+        'if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))',
+    )
+    position = text.find('static bool parseAbrConfig(')
+    for snippet in recovery_order:
+        position = text.find(snippet, position + 1)
+        if position == -1:
+            failures.append((TARGET.as_posix(), 0, 'ABR ladder must recover after checking references and closing the config, before parsing CLI inputs'))
+            break
     return failures
 
 

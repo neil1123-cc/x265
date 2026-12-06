@@ -254,6 +254,7 @@ smoke_2pass_stats() {
     exit 1
   fi
   grep -Fq 'input-res mismatch with 1st pass (128 x 72 vs 160 x 90)' smoke_2pass_stats_mismatch.log
+  python "$(dirname "${BASH_SOURCE[0]}")/check_cutree_stats_qg.py" --encoder build/all/x265.exe --input smoke_2pass_stats.y4m
 }
 
 smoke_abr_ladder() {
@@ -276,6 +277,7 @@ EOF
   grep -q 'height=36' smoke_abr_base_probe.txt
   grep -q 'width=128' smoke_abr_scaled_probe.txt
   grep -q 'height=72' smoke_abr_scaled_probe.txt
+  python "$(dirname "${BASH_SOURCE[0]}")/check_abr_queue_shutdown.py" --encoder build/all/x265.exe --input smoke_abr_ladder.yuv --output-dir .tmp-abr-queue-shutdown
 }
 
 smoke_video_signal_type_preset_oversized() {

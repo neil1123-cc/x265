@@ -9,6 +9,7 @@
 
 #include "common.h"
 #include "analysis.h"
+#include "encoder.h"
 #include "frame.h"
 #include "framedata.h"
 #include "param.h"
@@ -254,6 +255,151 @@ static bool testUhdBlurayResolutions()
     return ok;
 }
 #endif
+
+static bool testHdr10PresetOrder()
+{
+#if EXPORT_C_API
+    const x265_api* api = x265_api_get(0);
+#else
+    const x265_api* api = X265_NS::x265_api_get(0);
+#endif
+    if (!api)
+        return false;
+    const struct { const char* preset; bool explicitPq; int csp; bool requested; bool pq; int dolbyProfile; } cases[] = {
+        { "BT2100_PQ_YCC", false, X265_CSP_I420, true, true, 0 },
+        { "", true, X265_CSP_I420, true, true, 0 },
+        { "BT709_YCC", true, X265_CSP_I420, true, false, 0 },
+        { "BT2100_PQ_YCC", false, X265_CSP_I420, false, true, 0 },
+        { "BT2100_PQ_YCC", false, X265_CSP_I444, true, true, 0 },
+        { "", false, X265_CSP_I420, true, false, 0 },
+        { "BT709_YCC", false, X265_CSP_I420, true, true, 81 },
+        { "BT2100_PQ_YCC", false, X265_CSP_I420, true, false, 82 },
+        { "BT2100_PQ_YCC", false, X265_CSP_I420, true, false, 84 },
+    };
+    for (const auto& test : cases)
+    {
+        if (test.dolbyProfile && X265_DEPTH != 10)
+            continue;
+        x265_param param;
+        api->param_default_preset(&param, "ultrafast", nullptr);
+        param.sourceWidth = param.sourceHeight = 64;
+        param.fpsNum = 24;
+        param.fpsDenom = 1;
+        param.frameNumThreads = 1;
+        param.bEnableWavefront = 0;
+        std::memcpy(param.numaPools, "none", sizeof("none"));
+        param.logLevel = X265_LOG_NONE;
+        param.internalCsp = test.csp;
+        param.bHDR10Opt = test.requested;
+        if (test.dolbyProfile)
+        {
+            param.dolbyProfile = test.dolbyProfile;
+            param.rc.vbvBufferSize = 2000;
+            param.rc.vbvMaxBitrate = 1000;
+            if (test.dolbyProfile == 81)
+                std::snprintf(param.masteringDisplayColorVolume, sizeof(param.masteringDisplayColorVolume),
+                              "%s", "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)");
+        }
+        std::snprintf(param.videoSignalTypePreset, sizeof(param.videoSignalTypePreset), "%s", test.preset);
+        if (test.explicitPq)
+        {
+            param.vui.colorPrimaries = param.vui.matrixCoeffs = 9;
+            param.vui.transferCharacteristics = 16;
+        }
+        std::unique_ptr<x265_encoder, decltype(api->encoder_close)> encoder(api->encoder_open(&param), api->encoder_close);
+        if (!encoder)
+        {
+            std::fprintf(stderr, "Failed to open HDR10 preset %s, Dolby profile %d\n", test.preset, test.dolbyProfile);
+            return false;
+        }
+        x265_param actual{};
+        api->encoder_parameters(encoder.get(), &actual);
+        const bool expected = test.requested && test.pq && test.csp == X265_CSP_I420 && X265_DEPTH == 10;
+        const int expectedPrimaries = test.dolbyProfile == 82 ? 1 : 9;
+        const int expectedTransfer = test.dolbyProfile == 82 ? 1 : test.dolbyProfile == 84 ? 18 : 16;
+        if (!!actual.bHDR10Opt != expected || (test.pq &&
+            (actual.vui.colorPrimaries != 9 || actual.vui.transferCharacteristics != 16 || actual.vui.matrixCoeffs != 9)) ||
+            (test.dolbyProfile && (actual.vui.colorPrimaries != expectedPrimaries ||
+             actual.vui.transferCharacteristics != expectedTransfer || actual.vui.matrixCoeffs != expectedPrimaries)))
+        {
+            std::fprintf(stderr, "HDR10 preset %s, Dolby profile %d: got hdr10-opt %d, expected %d\n",
+                         test.preset, test.dolbyProfile, actual.bHDR10Opt, expected);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool testAqBiasPropagation()
+{
+#if EXPORT_C_API
+    const x265_api* api = x265_api_get(0);
+#else
+    const x265_api* api = X265_NS::x265_api_get(0);
+#endif
+    if (!api)
+        return false;
+    for (int mode : { X265_AQ_AUTO_VARIANCE_BIASED, X265_AQ_EDGE_BIASED })
+    {
+        x265_param param;
+        api->param_default_preset(&param, "ultrafast", nullptr);
+        param.sourceWidth = param.sourceHeight = 64;
+        param.fpsNum = 24;
+        param.fpsDenom = 1;
+        param.frameNumThreads = 1;
+        param.bEnableWavefront = 0;
+        std::memcpy(param.numaPools, "none", sizeof("none"));
+        param.logLevel = X265_LOG_NONE;
+        param.bframes = param.lookaheadDepth = param.rc.cuTree = 0;
+        param.rc.aqMode = mode;
+        param.rc.aqStrength = 1;
+        param.rc.aqBiasStrength = 1;
+        std::unique_ptr<x265_encoder, decltype(api->encoder_close)> encoder(api->encoder_open(&param), api->encoder_close);
+        if (!encoder)
+            return false;
+        x265_param active{};
+        api->encoder_parameters(encoder.get(), &active);
+        x265_param zone = active;
+        zone.rc.aqBiasStrength = 0;
+        static_cast<Encoder*>(encoder.get())->configureZone(&active, &zone);
+        if (zone.rc.aqBiasStrength != 0 || active.rc.aqBiasStrength != 0)
+        {
+            std::fprintf(stderr, "AQ bias lost in zone configuration (mode %d)\n", mode);
+            return false;
+        }
+        api->encoder_parameters(encoder.get(), &param);
+        param.rc.aqBiasStrength = 3;
+        param.rc.aqStrength = 2;
+        if (api->encoder_reconfig(encoder.get(), &param))
+            return false;
+        std::array<pixel, 64 * 64 + 2 * 32 * 32> pixels{};
+        pixels.fill((pixel)(1 << (X265_DEPTH - 1)));
+        x265_picture input;
+        api->picture_init(&param, &input);
+        input.planes[0] = pixels.data();
+        input.planes[1] = pixels.data() + 64 * 64;
+        input.planes[2] = pixels.data() + 64 * 64 + 32 * 32;
+        input.stride[0] = 64 * sizeof(pixel);
+        input.stride[1] = input.stride[2] = 32 * sizeof(pixel);
+        for (int frame = 0; frame < 12; ++frame)
+        {
+            input.pts = frame;
+            if (api->encoder_encode(encoder.get(), nullptr, nullptr, &input, nullptr) < 0)
+                return false;
+        }
+        int encoded;
+        do { encoded = api->encoder_encode(encoder.get(), nullptr, nullptr, nullptr, nullptr); } while (encoded > 0);
+        if (encoded < 0)
+            return false;
+        api->encoder_parameters(encoder.get(), &active);
+        if (active.rc.aqBiasStrength != 3 || active.rc.aqStrength != 2)
+        {
+            std::fprintf(stderr, "AQ bias lost in API reconfiguration (mode %d)\n", mode);
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool testMcstfRangeFour()
 {
@@ -1291,6 +1437,8 @@ bool testEncoderParams()
 {
     bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
     ok = testCuTreeStrength() && ok;
+    ok = testHdr10PresetOrder() && ok;
+    ok = testAqBiasPropagation() && ok;
 #if X265_DEPTH == 10
     ok = testUhdBlurayResolutions() && ok;
 #endif

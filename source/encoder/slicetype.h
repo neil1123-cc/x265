@@ -188,6 +188,7 @@ public:
 
     bool          m_isActive;
     bool          m_sliceTypeBusy;
+    AtomicBool    m_slicetypeError{false};
     bool          m_bAdaptiveQuant;
     bool          m_outputSignalRequired;
     bool          m_bBatchMotionSearch;

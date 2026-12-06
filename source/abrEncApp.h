@@ -51,6 +51,7 @@ namespace X265_NS {
         CLIOptions        *m_clioptArray;
         uint32_t           m_queueSize;
         ThreadSafeInteger  m_numActiveEncodes;
+        std::atomic<bool>  m_abortQueues{false};
         // Temporary duplicated param for free the analysis info, unnecessary free here
         x265_param         *m_param;    //[numEncodes]
 
@@ -68,6 +69,8 @@ namespace X265_NS {
 
         AbrEncoder(CLIOptions cliopt[], uint8_t numEncodes, int& ret);
         bool allocBuffers();
+        void abortQueues();
+        static bool isInterrupted();
         void destroy();
 
     };
@@ -83,6 +86,7 @@ namespace X265_NS {
         Reader *m_reader;
         Scaler *m_scaler;
         std::atomic<bool> m_inputOver;
+        std::atomic<uint32_t> m_analysisEnd{UINT32_MAX};
 
         std::atomic<bool> m_threadActive;
         int m_lastIdx;
@@ -101,7 +105,7 @@ namespace X265_NS {
         FILE*    m_dolbyVisionRpu;/* File containing Dolby Vision BL RPU metadata */
         FILE*    m_scenecutAwareQpConfig;
 
-        int m_ret;
+        std::atomic<int> m_ret;
 
         PassEncoder(uint32_t id, CLIOptions cliopt, AbrEncoder *parent);
         int init(int &result);
@@ -123,8 +127,9 @@ namespace X265_NS {
         bool copyIntraAnalysis(x265_analysis_data* dstAnalysis, const x265_analysis_data* srcAnalysis);
         bool copyInterAnalysis(x265_analysis_data* dstAnalysis, const x265_analysis_data* srcAnalysis);
         void copyInputPictureState(x265_picture* dstPic, const x265_picture* srcPic);
-        bool loadAnalysisData(int ipread, int& ipwrite, int& readPos, x265_analysis_data*& resultData);
+        bool loadAnalysisData(int ipread, x265_analysis_data*& resultData);
         int selectAnalysisWriteIndex(uint32_t written);
+        void finishPass(uint32_t analysisEnd = 0);
         void threadMain();
     };
 

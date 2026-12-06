@@ -8,8 +8,7 @@ BRANCH = 'if (!m_cliopt.output)'
 REQUIRED_SNIPPETS = (
     BRANCH,
     'm_ret = 3;',
-    'm_threadActive.store(false);',
-    'm_parent->m_numActiveEncodes.decr();',
+    'finishPass();',
     'return;',
     'if (m_cliopt.output->isFail())',
 )
@@ -30,10 +29,9 @@ def check_repo(repo_root):
     fail_pos = text.rfind('if (m_cliopt.output->isFail())')
     branch_pos = text.rfind(BRANCH, 0, fail_pos)
     ret_pos = text.find('m_ret = 3;', branch_pos)
-    stop_pos = text.find('m_threadActive.store(false);', ret_pos)
-    decr_pos = text.find('m_parent->m_numActiveEncodes.decr();', stop_pos)
-    return_pos = text.find('return;', decr_pos)
-    if -1 in (branch_pos, ret_pos, stop_pos, decr_pos, return_pos, fail_pos) or not (branch_pos < ret_pos < stop_pos < decr_pos < return_pos < fail_pos):
+    finish_pos = text.find('finishPass();', ret_pos)
+    return_pos = text.find('return;', finish_pos)
+    if -1 in (branch_pos, ret_pos, finish_pos, return_pos, fail_pos) or not (branch_pos < ret_pos < finish_pos < return_pos < fail_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain must guard null output before dereferencing it'))
 
     return failures

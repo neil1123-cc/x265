@@ -14,7 +14,6 @@ REQUIRED_SNIPPETS = (
     'm_parentEnc->m_ret = 4;',
     'm_threadActive.store(false);',
     'm_parentEnc->m_inputOver.store(true);',
-    'm_parentEnc->m_parent->m_picWriteCnt[srcId].poke();',
     'm_parentEnc->m_parent->m_picWriteCnt[m_id].poke();',
     'm_parentEnc->m_parent->m_picWriteCnt[m_id].incr();',
     'm_scaledWriteCnt.incr();',
@@ -66,33 +65,29 @@ def check_repo(repo_root):
     scale_pos = scaler_text.find('if (!scalePic(destPic, srcPic))', scaler_guard_pos if scaler_guard_pos != -1 else 0)
     fail_log_pos = scaler_text.find('x265_log(nullptr, X265_LOG_ERROR, "Unable to copy scaled input picture to input queue \\n");', scale_pos if scale_pos != -1 else 0)
     fail_ret_pos = scaler_text.find('m_parentEnc->m_ret = 4;', fail_log_pos if fail_log_pos != -1 else 0)
-    fail_stop_pos = scaler_text.find('m_threadActive.store(false);', fail_ret_pos if fail_ret_pos != -1 else 0)
-    fail_input_over_pos = scaler_text.find('m_parentEnc->m_inputOver.store(true);', fail_stop_pos if fail_stop_pos != -1 else 0)
-    fail_src_poke_pos = scaler_text.find('m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();', fail_input_over_pos if fail_input_over_pos != -1 else 0)
-    fail_dst_poke_pos = scaler_text.find('m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();', fail_src_poke_pos if fail_src_poke_pos != -1 else 0)
-    fail_break_pos = scaler_text.find('break;', fail_dst_poke_pos if fail_dst_poke_pos != -1 else 0)
+    fail_break_pos = scaler_text.find('break;', fail_ret_pos if fail_ret_pos != -1 else 0)
     publish_pos = scaler_text.find('m_parentEnc->m_parent->m_picWriteCnt[m_id].incr();', fail_break_pos if fail_break_pos != -1 else 0)
     scaled_count_pos = scaler_text.find('m_scaledWriteCnt.incr();', publish_pos if publish_pos != -1 else 0)
     src_read_count_pos = scaler_text.find('m_parentEnc->m_parent->m_picIdxReadCnt[srcId][scaledWriteIdx].incr();', scaled_count_pos if scaled_count_pos != -1 else 0)
+    abort_guard_pos = scaler_text.find('if (m_parentEnc->m_ret)', src_read_count_pos)
+    abort_pos = scaler_text.find('m_parentEnc->m_parent->abortQueues();', abort_guard_pos)
     if -1 in (
+        abort_guard_pos,
+        abort_pos,
         src_pos,
         dest_pic_pos,
         scaler_guard_pos,
         scale_pos,
         fail_log_pos,
         fail_ret_pos,
-        fail_stop_pos,
-        fail_input_over_pos,
-        fail_src_poke_pos,
-        fail_dst_poke_pos,
         fail_break_pos,
         publish_pos,
         scaled_count_pos,
         src_read_count_pos,
     ) or not (
         src_pos < dest_pic_pos < scaler_guard_pos < scale_pos < fail_log_pos < fail_ret_pos <
-        fail_stop_pos < fail_input_over_pos < fail_src_poke_pos < fail_dst_poke_pos < fail_break_pos <
-        publish_pos < scaled_count_pos < src_read_count_pos
+        fail_break_pos <
+        publish_pos < scaled_count_pos < src_read_count_pos < abort_guard_pos < abort_pos
     ):
         failures.append((TARGET.as_posix(), 0, 'Scaler::threadMain must guard srcPic/destPic before scalePic()'))
         failures.append((TARGET.as_posix(), 0, 'Scaler::threadMain must stop and surface scalePic() failures before advancing queue state'))

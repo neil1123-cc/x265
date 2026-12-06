@@ -197,6 +197,29 @@ bool computeEdge(pixel* edgePic, const pixel* refPic, pixel* edgeTheta, intptr_t
     }
 }
 
+bool Frame::ensureEdgeBitPic()
+{
+    if (m_edgeBitPicValid)
+        return true;
+
+    const int height = m_fencPic->m_picHeight;
+    const int width = m_fencPic->m_picWidth;
+    const intptr_t stride = m_fencPic->m_stride;
+    if (!computeEdge(m_edgeBitPic, m_fencPic->m_picOrg[0], nullptr, stride, height, width, false, 1))
+        return false;
+
+    // Sobel leaves the perimeter untouched, including pixels copied by AQ on a previous frame.
+    std::fill_n(m_edgeBitPic, width, pixel(0));
+    for (int y = 1; y < height - 1; y++)
+    {
+        pixel* row = m_edgeBitPic + y * stride;
+        row[0] = row[width - 1] = 0;
+    }
+    std::fill_n(m_edgeBitPic + (height - 1) * stride, width, pixel(0));
+    m_edgeBitPicValid = true;
+    return true;
+}
+
 static void gaussianBlur5x5(pixel* dst, const pixel* src, intptr_t stride, int height, int width)
 {
     /*  5x5 Gaussian filter (sum = 159)
@@ -224,7 +247,7 @@ static void gaussianBlur5x5(pixel* dst, const pixel* src, intptr_t stride, int h
     }
 }
 
-void edgeFilter(Frame *curFrame, x265_param* param)
+static bool edgeFilter(Frame *curFrame, x265_param* param)
 {
     curFrame->m_gaussianPicValid = false;
     int height = curFrame->m_fencPic->m_picHeight;
@@ -267,8 +290,11 @@ void edgeFilter(Frame *curFrame, x265_param* param)
     else
         refPic = src;
 
-    if(!computeEdge(edgePic, refPic, edgeTheta, stride, height, width, true))
-        x265_log(nullptr, X265_LOG_ERROR, "Failed edge computation!");
+    if (computeEdge(edgePic, refPic, edgeTheta, stride, height, width, true))
+        return true;
+
+    x265_log(nullptr, X265_LOG_ERROR, "Failed edge computation!");
+    return false;
 }
 
 //Find the angle of a block by averaging the pixel angles 
@@ -501,6 +527,7 @@ void LookaheadTLD::xPreanalyze(Frame* curFrame)
 void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
 {
     curFrame->m_gaussianPicValid = false;
+    curFrame->m_edgeBitPicValid = false;
     /* Actual adaptive quantization */
     const int maxCol = curFrame->m_fencPic->m_picWidth;
     const int maxRow = curFrame->m_fencPic->m_picHeight;
@@ -579,14 +606,13 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
                 const bool limitAq1 = param->rc.limitAq1 && param->rc.aqMode >= X265_AQ_AUTO_VARIANCE &&
                                       param->rc.aqMode <= X265_AQ_EDGE_BIASED;
 
-                if (param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED)
-                    edgeFilter(curFrame, param);
-
-                if ((param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED) && param->recursionSkipMode == EDGE_BASED_RSKIP)
+                const bool edgeAq = param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED;
+                if (edgeAq && edgeFilter(curFrame, param) && param->recursionSkipMode == EDGE_BASED_RSKIP)
                 {
                     pixel* src = curFrame->m_edgePic + curFrame->m_fencPic->m_lumaMarginY * curFrame->m_fencPic->m_stride + curFrame->m_fencPic->m_lumaMarginX;
                     primitives.planecopy_pp_shr(src, curFrame->m_fencPic->m_stride, curFrame->m_edgeBitPic,
                         curFrame->m_fencPic->m_stride, curFrame->m_fencPic->m_picWidth, curFrame->m_fencPic->m_picHeight, SHIFT_TO_BITPLANE);
+                    curFrame->m_edgeBitPicValid = true;
                 }
 
                 if (param->rc.aqMode == X265_AQ_AUTO_VARIANCE || param->rc.aqMode == X265_AQ_AUTO_VARIANCE_BIASED || param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED)
@@ -1479,7 +1505,7 @@ void Lookahead::checkLookaheadQueue(int &frameCnt)
     }
 
     m_inputLock.acquire();
-    if (m_pool && m_inputQueue.size() >= m_fullQueueSize)
+    if (m_pool && !m_slicetypeError.load() && m_inputQueue.size() >= m_fullQueueSize)
         tryWakeOne();
     m_inputLock.release();
 }
@@ -1506,7 +1532,7 @@ void Lookahead::findJob(int /*workerThreadID*/)
     bool doDecide;
 
     m_inputLock.acquire();
-    if (m_inputQueue.size() >= m_fullQueueSize && !m_sliceTypeBusy && m_isActive)
+    if (m_inputQueue.size() >= m_fullQueueSize && !m_sliceTypeBusy && m_isActive && !m_slicetypeError.load())
         doDecide = m_sliceTypeBusy = true;
     else
     {
@@ -1525,14 +1551,14 @@ void Lookahead::findJob(int /*workerThreadID*/)
 
     m_inputLock.acquire();
     m_sliceTypeBusy = false;
-    m_helpWanted.store(true);
+    const bool failed = m_slicetypeError.load();
+    m_helpWanted.store(!failed);
 
-    if (m_outputSignalRequired && m_outputQueue.size())
+    if (m_outputSignalRequired && (failed || m_outputQueue.size()))
     {
         m_outputSignal.trigger();
         m_outputSignalRequired = false;
     }
-    m_sliceTypeBusy = false;
     m_inputLock.release();
 }
 
@@ -2398,6 +2424,12 @@ void Lookahead::slicetypeDecide()
     {
         for (bframes = 0, brefs = 0;; bframes++)
         {
+            if (bframes > m_param->bframes + 1 || !list[bframes])
+            {
+                x265_log(m_param, X265_LOG_ERROR, "Analysis reuse requires a non-B frame after the final B-frames\n");
+                m_slicetypeError.store(true);
+                return;
+            }
             Lowres& frm = list[bframes]->m_lowres;
             if (frm.sliceType == X265_TYPE_BREF)
                 brefs++;

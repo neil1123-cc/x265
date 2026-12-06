@@ -50,9 +50,9 @@ def check_repo(repo_root):
     branch_pos = thread_main_text.find('if (m_cliopt.loadLevel && picInput)')
     guard_pos = thread_main_text.find('if (m_lastIdx < 0 || !m_parent->m_analysisRead || !m_parent->m_analysisRead[m_cliopt.refId] ||', branch_pos if branch_pos != -1 else 0)
     cnt_guard_pos = thread_main_text.find('!m_parent->m_analysisReadCnt)', guard_pos if guard_pos != -1 else 0)
-    read_pos = thread_main_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].incr();', guard_pos if guard_pos != -1 else 0)
-    slot_pos = thread_main_text.find('m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();', read_pos if read_pos != -1 else 0)
-    if -1 in (branch_pos, guard_pos, cnt_guard_pos, read_pos, slot_pos) or not (branch_pos < guard_pos < cnt_guard_pos < read_pos < slot_pos):
+    slot_pos = thread_main_text.find('m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();', guard_pos if guard_pos != -1 else 0)
+    read_pos = thread_main_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].incr();', slot_pos if slot_pos != -1 else 0)
+    if -1 in (branch_pos, guard_pos, cnt_guard_pos, read_pos, slot_pos) or not (branch_pos < guard_pos < cnt_guard_pos < slot_pos < read_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain must guard analysis-read state before incrementing it'))
 
     return failures

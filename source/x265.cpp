@@ -170,6 +170,11 @@ static bool getNumAbrEncodes(FILE* abrConfig, uint32_t& numEncodes)
         if (*entry == '#' || *entry == '\0' || (std::strcmp(entry, "\r\n") == 0) || (std::strcmp(entry, "\n") == 0))
             continue;
         numEncodes++;
+        if (numEncodes > UINT8_MAX)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "ABR ladder supports at most %u encodes\n", (unsigned)UINT8_MAX);
+            return false;
+        }
     }
     clearerr(abrConfig);
     if (std::fseek(abrConfig, 0, SEEK_SET))
@@ -219,6 +224,12 @@ static bool parseAbrHeader(char* header, char** head, int lineNumber)
         field = separator ? separator + 1 : nullptr;
     }
 
+    if (std::strlen(head[0]) >= X265_MAX_STRING_SIZE || std::strlen(head[2]) >= X265_MAX_STRING_SIZE)
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "ABR encode or reference name exceeds %u bytes at line %d\n",
+            (unsigned)X265_MAX_STRING_SIZE - 1, lineNumber);
+        return false;
+    }
     return true;
 }
 
@@ -351,7 +362,6 @@ struct AbrRefContextState
     int refId;
     uint32_t numRefs;
     uint32_t saveLevel;
-    bool enableScaler;
 };
 
 static bool hasAbrReferenceEncode(const CLIOptions& cliopt)
@@ -373,9 +383,49 @@ static bool shouldEnableAbrScaler(const CLIOptions& prevCliopt, const CLIOptions
          prevParam->sourceHeight != curParam->sourceHeight);
 }
 
-static bool parseAbrConfig(FILE* abrConfig, CLIOptions cliopt[], uint32_t numEncodes)
+static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes);
+
+static bool collectAbrOutputPaths(const CLIOptions& cliopt, std::vector<std::string>& paths)
+{
+    std::vector<char*> args(cliopt.argString, cliopt.argString + cliopt.argCnt + 1);
+    const char* output = nullptr;
+    const char* recon = nullptr;
+    bool hasInput = false;
+    bool hasViewConfig = false;
+    for (optind = 0;;)
+    {
+        int index = -1;
+        int option = getopt_long(cliopt.argCnt, args.data(), short_options, long_options, &index);
+        if (option == -1)
+            break;
+        if (option == '?')
+            return false;
+        if (option == 'o')
+            output = optarg;
+        else if (option == 'r')
+            recon = optarg;
+        else if (index >= 0 && !std::strcmp(long_options[index].name, "input"))
+            hasInput = optarg && *optarg;
+#if ENABLE_MULTIVIEW
+        else if (index >= 0 && !std::strcmp(long_options[index].name, "multiview-config"))
+            hasViewConfig = true;
+#endif
+    }
+    if (optind < cliopt.argCnt && !hasInput && !hasViewConfig)
+        optind++;
+    if (optind < cliopt.argCnt && !output)
+        output = args[optind++];
+    if (output && std::strcmp(output, "-"))
+        paths.emplace_back(output);
+    if (recon && *recon)
+        paths.emplace_back(recon);
+    return true;
+}
+
+static bool parseAbrConfig(FILE*& abrConfig, CLIOptions cliopt[], uint32_t numEncodes, OutputStaging& staging)
 {
     char line[1024];
+    static char programName[] = "x265";
     char* argLine;
     int lineNumber = 0;
     CLIOptions* stagedCliopt = new CLIOptions[numEncodes];
@@ -454,21 +504,48 @@ static bool parseAbrConfig(FILE* abrConfig, CLIOptions cliopt[], uint32_t numEnc
         stagedCliopt[i].stringPool = strPool;
         stagedCliopt[i].argString = argv;
 
-        char programName[] = "x265";
         int argc = 0;
         argv[argc++] = programName;
         if (!copyAbrConfigArgs(start, argv, extraArgc + 2, strPool, strPoolSize, argc, lineNumber))
             return failAbrConfigParse(stagedCliopt, i + 1);
         if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))
             return failAbrConfigParse(stagedCliopt, i + 1);
-        if (stagedCliopt[i].parse(argc++, argv))
-            return failAbrConfigParse(stagedCliopt, i + 1);
+        stagedCliopt[i].argCnt = argc;
+        i++;
+    }
+
+    // Validate all headers and references before CLI parsing can open output files.
+    if (!setRefContext(stagedCliopt, numEncodes))
+        return failAbrConfigParse(stagedCliopt, numEncodes);
+
+    // Recover before parsers open inputs that an interrupted transaction may have replaced.
+    std::vector<std::string> outputPaths;
+    for (uint32_t i = 0; i < numEncodes; i++)
+        if (!collectAbrOutputPaths(stagedCliopt[i], outputPaths))
+            return failAbrConfigParse(stagedCliopt, numEncodes);
+    bool configCloseFailed = std::ferror(abrConfig) != 0;
+    if (std::fclose(abrConfig))
+        configCloseFailed = true;
+    abrConfig = nullptr;
+    if (configCloseFailed)
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "Unable to close ABR ladder config before output recovery\n");
+        return failAbrConfigParse(stagedCliopt, numEncodes);
+    }
+    if (!staging.begin(outputPaths))
+        return failAbrConfigParse(stagedCliopt, numEncodes);
+    for (uint32_t i = 0; i < numEncodes; i++)
+    {
+        if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))
+            return failAbrConfigParse(stagedCliopt, numEncodes);
         if (stagedCliopt[i].parseExitCode >= 0)
         {
-            x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments at line %d cannot trigger CLI exit handling\n", lineNumber);
-            return failAbrConfigParse(stagedCliopt, i + 1);
+            x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\n",
+                stagedCliopt[i].encName);
+            return failAbrConfigParse(stagedCliopt, numEncodes);
         }
-        i++;
+        if (i)
+            stagedCliopt[i].enableScaler = shouldEnableAbrScaler(stagedCliopt[i - 1], stagedCliopt[i]);
     }
     for (uint32_t i = 0; i < numEncodes; i++)
         std::swap(cliopt[i], stagedCliopt[i]);
@@ -478,6 +555,24 @@ static bool parseAbrConfig(FILE* abrConfig, CLIOptions cliopt[], uint32_t numEnc
 
 static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes)
 {
+    for (uint32_t i = 0; i < numEncodes; i++)
+    {
+        if (cliopt[i].loadLevel > 10 || hasAbrReferenceEncode(cliopt[i]) != (cliopt[i].loadLevel != 0))
+        {
+            x265_log(nullptr, X265_LOG_ERROR,
+                "ABR encode (%s) requires reuse level 1..10 with a reference, or 0 with nil\n", cliopt[i].encName);
+            return false;
+        }
+        for (uint32_t j = 0; j < i; j++)
+        {
+            if (!std::strcmp(cliopt[i].encName, cliopt[j].encName))
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Duplicate ABR encode name (%s)\n", cliopt[i].encName);
+                return false;
+            }
+        }
+    }
+
     AbrRefContextState* stagedState = new AbrRefContextState[numEncodes];
     if (!stagedState)
     {
@@ -490,7 +585,6 @@ static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes)
         stagedState[i].refId = cliopt[i].refId;
         stagedState[i].numRefs = cliopt[i].numRefs;
         stagedState[i].saveLevel = cliopt[i].saveLevel;
-        stagedState[i].enableScaler = false;
     }
 
     /* Identify reference encode IDs and set save/load reuse levels */
@@ -503,6 +597,14 @@ static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes)
             {
                 if (!std::strcmp(cliopt[curEnc].reuseName, cliopt[refEnc].encName))
                 {
+                    // Passes initialize in file order and need the reference parameters immediately.
+                    if (refEnc >= curEnc)
+                    {
+                        x265_log(nullptr, X265_LOG_ERROR, "Reference encode (%s) must precede %s in ABR ladder\n",
+                            cliopt[curEnc].reuseName, cliopt[curEnc].encName);
+                        delete[] stagedState;
+                        return false;
+                    }
                     stagedState[curEnc].refId = refEnc;
                     stagedState[refEnc].numRefs++;
                     stagedState[refEnc].saveLevel = X265_MAX(stagedState[refEnc].saveLevel, cliopt[curEnc].loadLevel);
@@ -521,13 +623,9 @@ static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes)
     }
     for (uint32_t i = 0; i < numEncodes; i++)
     {
-        if (i)
-            stagedState[i].enableScaler = shouldEnableAbrScaler(cliopt[i - 1], cliopt[i]);
-
         cliopt[i].refId = stagedState[i].refId;
         cliopt[i].numRefs = stagedState[i].numRefs;
         cliopt[i].saveLevel = stagedState[i].saveLevel;
-        cliopt[i].enableScaler = stagedState[i].enableScaler;
     }
     delete[] stagedState;
     return true;
@@ -563,6 +661,7 @@ int main(int argc, char **argv)
     bool isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);
     CLIOptions* cliopt = nullptr;
     AbrEncoder* abrEnc = nullptr;
+    OutputStaging stagedOutputs;
 
     if (isAbrLadder && !abrConfig)
     {
@@ -591,12 +690,7 @@ int main(int argc, char **argv)
 
     if (isAbrLadder)
     {
-        if (!parseAbrConfig(abrConfig, cliopt, numEncodes))
-        {
-            ret = 1;
-            goto cleanup;
-        }
-        if (!setRefContext(cliopt, numEncodes))
+        if (!parseAbrConfig(abrConfig, cliopt, numEncodes, stagedOutputs))
         {
             ret = 1;
             goto cleanup;
@@ -613,18 +707,44 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    if (cliopt[0].scenecutAwareQpConfig)
+    for (uint32_t idx = 0; idx < numEncodes; idx++)
     {
-        if (!cliopt[0].parseScenecutAwareQpConfig())
+        if (cliopt[idx].scenecutAwareQpConfig && !cliopt[idx].parseScenecutAwareQpConfig())
         {
             x265_log(nullptr, X265_LOG_ERROR, "Unable to parse scenecut aware qp config file \n");
             ret = 1;
-            bool closeFailed = std::ferror(cliopt[0].scenecutAwareQpConfig) != 0;
-            if (std::fclose(cliopt[0].scenecutAwareQpConfig))
+            bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;
+            if (std::fclose(cliopt[idx].scenecutAwareQpConfig))
                 closeFailed = true;
             if (closeFailed)
                 x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\n");
-            cliopt[0].scenecutAwareQpConfig = nullptr;
+            cliopt[idx].scenecutAwareQpConfig = nullptr;
+            goto cleanup;
+        }
+    }
+
+    if (!ret && isAbrLadder)
+    {
+        for (uint32_t idx = 0; idx < numEncodes; idx++)
+        {
+            if (cliopt[idx].openOutputs(&stagedOutputs))
+            {
+                ret = 3;
+                goto cleanup;
+            }
+        }
+        for (uint32_t idx = 0; idx < numEncodes; idx++)
+        {
+            if (!cliopt[idx].checkAuxiliaryOutputs(stagedOutputs))
+            {
+                ret = 3;
+                goto cleanup;
+            }
+        }
+        for (uint32_t idx = 0; idx < numEncodes; idx++)
+        {
+            cliopt[idx].param->logfn = cliopt[idx].deferredLogFile;
+            cliopt[idx].deferredLogFile = nullptr;
         }
     }
 
@@ -632,9 +752,10 @@ int main(int argc, char **argv)
     {
         abrEnc = new AbrEncoder(cliopt, numEncodes, ret);
         int threadsActive = abrEnc->m_numActiveEncodes.get();
-        while (threadsActive)
+        auto abortRequested = [&] { return abrEnc->m_abortQueues.load(); };
+        while (!ret && (threadsActive || abortRequested()))
         {
-            threadsActive = abrEnc->m_numActiveEncodes.waitForChange(threadsActive);
+            threadsActive = abrEnc->m_numActiveEncodes.waitForChange(threadsActive, abortRequested);
             for (uint32_t idx = 0; idx < numEncodes; idx++)
             {
                 if (!abrEnc->m_passEnc[idx])
@@ -654,6 +775,8 @@ int main(int argc, char **argv)
                     break;
                 }
             }
+            if (abortRequested())
+                break;
         }
     }
 
@@ -670,6 +793,8 @@ cleanup:
 
     if (abrEnc)
     {
+        if (!ret && abrEnc->m_abortQueues.load())
+            ret = 4;
         abrEnc->destroy();
         delete abrEnc;
     }
@@ -685,6 +810,9 @@ cleanup:
         ret = 3;
 
     delete[] cliopt;
+
+    if (!ret && isAbrLadder && !stagedOutputs.commit(AbrEncoder::isInterrupted))
+        ret = AbrEncoder::isInterrupted() ? 4 : 3;
 
     SetConsoleTitle(orgConsoleTitle);
     SetThreadExecutionState(ES_CONTINUOUS);

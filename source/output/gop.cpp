@@ -45,9 +45,12 @@ using namespace X265_NS;
 
 FILE* GOPOutput::open_file_for_write(const std::string fname, bool retry)
 {
+    int err;
     while(true)
     {
+        errno = 0;
         FILE* fp = x265_fopen(fname.c_str(), "wb");
+        err = errno ? errno : EIO;
         if(fp != nullptr && !std::ferror(fp))
             return fp;
         if (fp != nullptr)
@@ -59,17 +62,16 @@ FILE* GOPOutput::open_file_for_write(const std::string fname, bool retry)
                 general_log(nullptr, getName(), X265_LOG_WARNING,
                     "unable to close file %s after open failure.\n", fname.c_str());
         }
-        if(!retry)
+        if (!retry || err != ENOSPC)
             break;
-        // Retrying
         general_log(nullptr, getName(), X265_LOG_WARNING,
-            "unable to open file %s for writing, error %d %s, retrying in %d seconds.\n", fname.c_str(), errno, std::strerror(errno), TIME_WAIT);
+            "unable to open file %s for writing, error %d %s, retrying in %d seconds.\n", fname.c_str(), err, std::strerror(err), TIME_WAIT);
         sleep(TIME_WAIT);
     }
     // Failed
     b_fail = true;
     general_log(nullptr, getName(), X265_LOG_ERROR,
-        "unable to open file %s for writing, error %d %s.\n", fname.c_str(), errno, std::strerror(errno));
+        "unable to open file %s for writing, error %d %s.\n", fname.c_str(), err, std::strerror(err));
     return nullptr;
 }
 

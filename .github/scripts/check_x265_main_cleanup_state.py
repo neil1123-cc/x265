@@ -8,10 +8,12 @@ FORBIDDEN_SNIPPETS = (
     'if (isAbrLadder && !abrConfig)\n        std::exit(1);',
     'x265_log(nullptr, X265_LOG_ERROR, "ABR ladder config contains no valid encode entries\\n");\n            std::exit(1);',
     'if (!parseAbrConfig(abrConfig, cliopt, numEncodes))\n            std::exit(1);',
+    'if (!parseAbrConfig(abrConfig, cliopt, numEncodes, stagedOutputs))\n            std::exit(1);',
     'if (!setRefContext(cliopt, numEncodes))\n            std::exit(1);',
     'cliopt[0].destroy();\n        std::exit(1);',
     'std::ferror(abrConfig) || std::fclose(abrConfig)',
     'std::ferror(cliopt[0].scenecutAwareQpConfig) || std::fclose(cliopt[0].scenecutAwareQpConfig)',
+    'std::ferror(cliopt[idx].scenecutAwareQpConfig) || std::fclose(cliopt[idx].scenecutAwareQpConfig)',
 )
 REQUIRED_SNIPPETS = (
     'int ret = 0;',

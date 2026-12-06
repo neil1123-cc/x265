@@ -58,7 +58,6 @@ void MKVOutput::closeFile(int64_t largest_pts, int64_t second_largest_pts)
 
     if (!p_mkv || !p_mkv->w)
     {
-        b_fail = true;
         return;
     }
 

@@ -1548,7 +1548,7 @@ jobs:
             local -a targets=()
             if [ "$CPU" = "x86-64" ]; then
               enable_tests=ON
-              targets=(cli Mp4Test)
+              targets=(cli Mp4Test OutputStagingTest)
             fi
 
             # === Configure and build 10bit CLI ===
@@ -1699,6 +1699,13 @@ jobs:
       - name: MP4 Regression Test (10-bit)
         if: matrix.target_cpu == 'x86-64'
         run: build/10b/test/Mp4Test.exe
+
+      - name: ABR Output Transaction Regression
+        if: matrix.target_cpu == 'x86-64'
+        run: >-
+          python x265/.github/scripts/check_abr_output_transaction.py
+          --harness build/10b/test/OutputStagingTest.exe --encoder build/10b/x265.exe
+          --output-dir .tmp-abr-transaction
 
       - name: Package
         if: env.CI_FULL_EVENT == 'true' || matrix.target_cpu == 'x86-64'

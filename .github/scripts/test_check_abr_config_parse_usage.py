@@ -11,6 +11,7 @@ CHECKER = Path(__file__).with_name('check_abr_config_parse_usage.py')
 NORMALIZED_PROBES = (
     'missing ABR config parse guardrail: validateConfigFileLine(abrConfig, "ABR ladder config", lineNumber, line, sizeof(line))',
     'ABR ladder entry counting must clear EOF state and check fseek() before rewinding the config file',
+    'ABR ladder must recover after checking references and closing the config, before parsing CLI inputs',
     'forbidden ABR config parse regression: ',
 )
 
@@ -67,6 +68,7 @@ def main():
                     'static bool failAbrConfigParse(CLIOptions stagedCliopt[], uint32_t count)',
                     'destroyCliOptionsArray(stagedCliopt, count);',
                     'delete[] stagedCliopt;',
+                    'static bool parseAbrConfig(FILE*& abrConfig, CLIOptions cliopt[], uint32_t numEncodes, OutputStaging& staging)',
                     'CLIOptions* stagedCliopt = new CLIOptions[numEncodes];',
                     'stagedCliopt[i].encId = i;',
                     'stagedCliopt[i].isAbrLadderConfig = true;',
@@ -83,9 +85,13 @@ def main():
                     'if (std::fseek(abrConfig, 0, SEEK_SET))',
                     'x265_log(nullptr, X265_LOG_ERROR, "Unable to rewind ABR ladder config\\n");',
                     'if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))',
-                    'if (stagedCliopt[i].parse(argc++, argv))',
+                    'if (!setRefContext(stagedCliopt, numEncodes))',
+                    'if (!collectAbrOutputPaths(stagedCliopt[i], outputPaths))',
+                    'if (std::fclose(abrConfig))',
+                    'if (!staging.begin(outputPaths))',
+                    'if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))',
                     'if (stagedCliopt[i].parseExitCode >= 0)',
-                    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments at line %d cannot trigger CLI exit handling\\n", lineNumber);',
+                    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\\n",',
                     'return false;',
                     'std::swap(cliopt[i], stagedCliopt[i]);',
                     'struct AbrRefContextState',
@@ -97,6 +103,12 @@ def main():
             },
         )
         expect_pass(run_checker(root))
+        path = root / 'source/x265.cpp'
+        original = path.read_text()
+        recovery = 'if (!staging.begin(outputPaths))\n'
+        parse = 'if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))\n'
+        path.write_text(original.replace(recovery + parse, parse + recovery))
+        expect_fail(run_checker(root), 'ABR ladder must recover after checking references and closing the config, before parsing CLI inputs')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -141,9 +153,9 @@ def main():
                     'if (!measureAbrConfigArgs(start, extraArgc, strPoolSize, lineNumber))',
                     'if (!copyAbrConfigArgs(start, argv, extraArgc + 2, strPool, strPoolSize, argc, lineNumber))',
                     'if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))',
-                    'if (stagedCliopt[i].parse(argc++, argv))',
+                    'if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))',
                     'if (stagedCliopt[i].parseExitCode >= 0)',
-                    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments at line %d cannot trigger CLI exit handling\\n", lineNumber);',
+                    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\\n",',
                     '{',
                     '    return failAbrConfigParse(stagedCliopt, i + 1);',
                     '    std::exit(1);',
@@ -198,9 +210,9 @@ def main():
                     'numEncodes++;',
                     'std::rewind(abrConfig);',
                     'if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))',
-                    'if (stagedCliopt[i].parse(argc++, argv))',
+                    'if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))',
                     'if (stagedCliopt[i].parseExitCode >= 0)',
-                    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments at line %d cannot trigger CLI exit handling\\n", lineNumber);',
+                    'x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\\n",',
                     'return false;',
                     'std::swap(cliopt[i], stagedCliopt[i]);',
                     'struct AbrRefContextState',

@@ -1233,7 +1233,6 @@ void MP4Output::closeFile(int64_t largest_pts, int64_t second_largest_pts)
 {
     if (m_closed)
     {
-        m_fail = true;
         return;
     }
     m_closed = true;

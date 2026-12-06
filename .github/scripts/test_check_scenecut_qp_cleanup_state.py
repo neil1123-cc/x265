@@ -50,19 +50,22 @@ def main():
             {
                 'source/x265.cpp': '\n'.join((
                     'AbrEncoder* abrEnc = nullptr;',
-                    'if (cliopt[0].scenecutAwareQpConfig)',
+                    'for (uint32_t idx = 0; idx < numEncodes; idx++)',
                     '{',
-                    '    if (!cliopt[0].parseScenecutAwareQpConfig())',
+                    '    if (cliopt[idx].scenecutAwareQpConfig && !cliopt[idx].parseScenecutAwareQpConfig())',
                     '    {',
                     '        ret = 1;',
-                    '        bool closeFailed = std::ferror(cliopt[0].scenecutAwareQpConfig) != 0;',
-                    '        if (std::fclose(cliopt[0].scenecutAwareQpConfig))',
+                    '        bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;',
+                    '        if (std::fclose(cliopt[idx].scenecutAwareQpConfig))',
                     '            closeFailed = true;',
                     '        if (closeFailed)',
                     '            x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\\n");',
-                    '        cliopt[0].scenecutAwareQpConfig = nullptr;',
+                    '        cliopt[idx].scenecutAwareQpConfig = nullptr;',
+                    '        goto cleanup;',
                     '    }',
                     '}',
+                    'if (cliopt[idx].openOutputs(&stagedOutputs))',
+                    '    goto cleanup;',
                     'if (!ret)',
                     '    abrEnc = new AbrEncoder(cliopt, numEncodes, ret);',
                     'cleanup:',
@@ -76,7 +79,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(root, {'source/x265.cpp': 'std::fclose(cliopt[0].scenecutAwareQpConfig);\n'})
+        write_targets(root, {'source/x265.cpp': 'std::fclose(cliopt[idx].scenecutAwareQpConfig);\n'})
         expect_fail(run_checker(root), 'missing scenecut QP cleanup guardrail')
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -91,19 +94,22 @@ def main():
             {
                 'source/x265.cpp': '\n'.join((
                     'AbrEncoder* abrEnc = nullptr;',
-                    'if (cliopt[0].scenecutAwareQpConfig)',
+                    'for (uint32_t idx = 0; idx < numEncodes; idx++)',
                     '{',
-                    '    if (!cliopt[0].parseScenecutAwareQpConfig())',
+                    '    if (cliopt[idx].scenecutAwareQpConfig && !cliopt[idx].parseScenecutAwareQpConfig())',
                     '    {',
                     '        ret = 1;',
-                    '        cliopt[0].scenecutAwareQpConfig = nullptr;',
-                    '        bool closeFailed = std::ferror(cliopt[0].scenecutAwareQpConfig) != 0;',
-                    '        if (std::fclose(cliopt[0].scenecutAwareQpConfig))',
+                    '        cliopt[idx].scenecutAwareQpConfig = nullptr;',
+                    '        bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;',
+                    '        if (std::fclose(cliopt[idx].scenecutAwareQpConfig))',
                     '            closeFailed = true;',
                     '        if (closeFailed)',
                     '            x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\\n");',
+                    '        goto cleanup;',
                     '    }',
                     '}',
+                    'if (cliopt[idx].openOutputs(&stagedOutputs))',
+                    '    goto cleanup;',
                     'if (!ret)',
                     '    abrEnc = new AbrEncoder(cliopt, numEncodes, ret);',
                     'cleanup:',
@@ -113,7 +119,7 @@ def main():
                 )) + '\n',
             },
         )
-        expect_fail(run_checker(root), 'scenecut QP parse failure must finalize and clear its config handle before the AbrEncoder creation gate')
+        expect_fail(run_checker(root), 'scenecut QP parse failure must finalize and clear its config handle before opening ABR outputs or creating AbrEncoder')
 
     print('Scenecut QP cleanup guard tests passed')
 

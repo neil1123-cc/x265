@@ -5,7 +5,7 @@ from pathlib import Path
 
 TARGET = Path('source/abrEncApp.cpp')
 REQUIRED_SNIPPETS = (
-    'bool PassEncoder::loadAnalysisData(int ipread, int& ipwrite, int& readPos, x265_analysis_data*& resultData)',
+    'bool PassEncoder::loadAnalysisData(int ipread, x265_analysis_data*& resultData)',
     'if (!m_parent->m_picReadCnt || !m_parent->m_picWriteCnt)',
     'x265_log(m_param, X265_LOG_ERROR, "Missing picture counter state for encoder %u\\n", m_id);',
     'int ipread = m_parent->m_picReadCnt[m_id].get();',
@@ -13,7 +13,7 @@ REQUIRED_SNIPPETS = (
     '!m_parent->m_analysisWrite || !m_parent->m_analysisWrite[analysisQId] ||',
     '!m_parent->m_analysisReadCnt || !m_parent->m_analysisWriteCnt)',
     'x265_log(m_param, X265_LOG_ERROR, "Missing analysis queue state for encoder %u\\n", m_id);',
-    'int analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].get();',
+    'auto& writeCount = m_parent->m_analysisWriteCnt[analysisQId];',
     'int analysisRead = m_parent->m_analysisReadCnt[analysisQId].get();',
     'if (!m_parent->m_picIdxReadCnt || !m_parent->m_picIdxReadCnt[m_id] || !m_parent->m_picReadCnt)',
     'x265_log(m_param, X265_LOG_ERROR, "Missing encoder queue counter state for encoder %u\\n", m_id);',
@@ -56,7 +56,7 @@ def check_repo(repo_root):
                     return text[start:idx + 1]
         return text[start:]
 
-    load_analysis_text = extract_braced_block('bool PassEncoder::loadAnalysisData(int ipread, int& ipwrite, int& readPos, x265_analysis_data*& resultData)')
+    load_analysis_text = extract_braced_block('bool PassEncoder::loadAnalysisData(int ipread, x265_analysis_data*& resultData)')
     read_picture_text = extract_braced_block('bool PassEncoder::readPicture(x265_picture* dstPic, int view)')
     thread_main_text = extract_braced_block('void PassEncoder::threadMain()')
 
@@ -68,7 +68,7 @@ def check_repo(repo_root):
 
     analysis_guard_pos = load_analysis_text.find('if (!analysisPass || !m_parent->m_analysisBuffer || !m_parent->m_analysisBuffer[analysisQId] ||')
     analysis_log_pos = load_analysis_text.find('x265_log(m_param, X265_LOG_ERROR, "Missing analysis queue state for encoder %u\\n", m_id);', analysis_guard_pos if analysis_guard_pos != -1 else 0)
-    analysis_write_pos = load_analysis_text.find('int analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].get();', analysis_log_pos if analysis_log_pos != -1 else 0)
+    analysis_write_pos = load_analysis_text.find('auto& writeCount = m_parent->m_analysisWriteCnt[analysisQId];', analysis_log_pos if analysis_log_pos != -1 else 0)
     analysis_read_pos = load_analysis_text.find('int analysisRead = m_parent->m_analysisReadCnt[analysisQId].get();', analysis_write_pos if analysis_write_pos != -1 else 0)
     if -1 in (analysis_guard_pos, analysis_log_pos, analysis_write_pos, analysis_read_pos) or not (analysis_guard_pos < analysis_log_pos < analysis_write_pos < analysis_read_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::loadAnalysisData must guard analysis queue state before reading analysis counters'))
@@ -81,9 +81,9 @@ def check_repo(repo_root):
 
     analysis_read_guard_pos = thread_main_text.find('if (m_lastIdx < 0 || !m_parent->m_analysisRead || !m_parent->m_analysisRead[m_cliopt.refId] ||', queue_incr_pos if queue_incr_pos != -1 else 0)
     analysis_read_log_pos = thread_main_text.find('x265_log(m_param, X265_LOG_ERROR, "Missing analysis read state for encoder %u\\n", m_id);', analysis_read_guard_pos if analysis_read_guard_pos != -1 else 0)
-    analysis_read_cnt_incr_pos = thread_main_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].incr();', analysis_read_log_pos if analysis_read_log_pos != -1 else 0)
-    analysis_read_slot_incr_pos = thread_main_text.find('m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();', analysis_read_cnt_incr_pos if analysis_read_cnt_incr_pos != -1 else 0)
-    if -1 in (analysis_read_guard_pos, analysis_read_log_pos, analysis_read_cnt_incr_pos, analysis_read_slot_incr_pos) or not (analysis_read_guard_pos < analysis_read_log_pos < analysis_read_cnt_incr_pos < analysis_read_slot_incr_pos):
+    analysis_read_slot_incr_pos = thread_main_text.find('m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();', analysis_read_log_pos if analysis_read_log_pos != -1 else 0)
+    analysis_read_cnt_incr_pos = thread_main_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].incr();', analysis_read_slot_incr_pos if analysis_read_slot_incr_pos != -1 else 0)
+    if -1 in (analysis_read_guard_pos, analysis_read_log_pos, analysis_read_cnt_incr_pos, analysis_read_slot_incr_pos) or not (analysis_read_guard_pos < analysis_read_log_pos < analysis_read_slot_incr_pos < analysis_read_cnt_incr_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain must guard analysis read state before incrementing analysis counters'))
 
     return failures

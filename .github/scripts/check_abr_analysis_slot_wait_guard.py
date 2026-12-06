@@ -6,15 +6,10 @@ from pathlib import Path
 TARGET = Path('source/abrEncApp.cpp')
 REQUIRED_SNIPPETS = (
     'int index = selectAnalysisWriteIndex(written);',
-    'if (m_ret)',
-    'int PassEncoder::selectAnalysisWriteIndex(uint32_t written)',
-    'while (!emptyIdxFound && overwrite)',
-    'if (read == write)',
+    'if (index < 0 || m_ret || m_parent->m_abortQueues.load())',
     'int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();',
-    'm_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt);',
-    'if (!emptyIdxFound && overwrite)',
-    'x265_log(m_param, X265_LOG_ERROR, "Timed out waiting for reusable analysis queue slot for encoder %u\\n", m_id);',
-    'if (m_cliopt.loadLevel && m_parent && m_parent->m_analysisReadCnt)',
+    'm_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt,',
+    'if (m_cliopt.loadLevel)',
     'm_parent->m_analysisReadCnt[m_cliopt.refId].poke();',
 )
 
@@ -53,28 +48,26 @@ def check_repo(repo_root):
     copy_info_text = extract_braced_block('void PassEncoder::copyInfo(x265_analysis_data * src)')
     thread_text = extract_braced_block('void PassEncoder::threadMain()')
 
+    finish_text = extract_braced_block('void PassEncoder::finishPass(uint32_t analysisEnd)')
     select_call_pos = copy_info_text.find('int index = selectAnalysisWriteIndex(written);')
-    ret_guard_pos = copy_info_text.find('if (m_ret)', select_call_pos if select_call_pos != -1 else 0)
-    slot_guard_pos = copy_info_text.find('if (!m_parent->m_analysisBuffer || !m_parent->m_analysisBuffer[m_id])', ret_guard_pos if ret_guard_pos != -1 else 0)
-    if -1 in (select_call_pos, ret_guard_pos, slot_guard_pos) or not (select_call_pos < ret_guard_pos < slot_guard_pos):
+    ret_guard_pos = copy_info_text.find('if (index < 0 || m_ret || m_parent->m_abortQueues.load())', select_call_pos)
+    slot_access_pos = copy_info_text.find('&m_parent->m_analysisBuffer[m_id][index]', ret_guard_pos)
+    if not (0 <= select_call_pos < ret_guard_pos < slot_access_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::copyInfo must stop immediately when selectAnalysisWriteIndex fails'))
 
-    loop_pos = select_text.find('while (!emptyIdxFound && overwrite)')
-    read_eq_pos = select_text.find('if (read == write)', loop_pos if loop_pos != -1 else 0)
-    wait_guard_pos = select_text.find('if (!emptyIdxFound && m_threadActive.load())', read_eq_pos if read_eq_pos != -1 else 0)
-    prev_pos = select_text.find('int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();', wait_guard_pos if wait_guard_pos != -1 else 0)
-    wait_pos = select_text.find('m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt);', prev_pos if prev_pos != -1 else 0)
-    fail_pos = select_text.find('if (!emptyIdxFound && overwrite)', wait_pos if wait_pos != -1 else 0)
-    log_pos = select_text.find('x265_log(m_param, X265_LOG_ERROR, "Timed out waiting for reusable analysis queue slot for encoder %u\\n", m_id);', fail_pos if fail_pos != -1 else 0)
-    if -1 in (loop_pos, read_eq_pos, wait_guard_pos, prev_pos, wait_pos, fail_pos, log_pos) or not (loop_pos < read_eq_pos < wait_guard_pos < prev_pos < wait_pos < fail_pos < log_pos):
+    loop_pos = select_text.find('while (!m_parent->m_abortQueues.load())')
+    prev_pos = select_text.find('int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();', loop_pos)
+    read_eq_pos = select_text.find('if (read == write)', prev_pos)
+    wait_pos = select_text.find('m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt,', read_eq_pos)
+    cancel_pos = select_text.find('return m_parent->m_abortQueues.load() || referenceEnd() < end;', wait_pos)
+    if not (0 <= loop_pos < prev_pos < read_eq_pos < wait_pos < cancel_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::selectAnalysisWriteIndex must block on analysisReadCnt progress instead of busy-spinning'))
 
-    load_branch_pos = thread_text.find('if (m_cliopt.loadLevel && picInput)')
-    read_incr_pos = thread_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].incr();', load_branch_pos if load_branch_pos != -1 else 0)
-    fail_label_pos = thread_text.find('fail:', read_incr_pos if read_incr_pos != -1 else 0)
-    poke_guard_pos = thread_text.find('if (m_cliopt.loadLevel && m_parent && m_parent->m_analysisReadCnt)', fail_label_pos if fail_label_pos != -1 else 0)
-    poke_pos = thread_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].poke();', poke_guard_pos if poke_guard_pos != -1 else 0)
-    if -1 in (load_branch_pos, read_incr_pos, fail_label_pos, poke_guard_pos, poke_pos) or not (load_branch_pos < read_incr_pos < fail_label_pos < poke_guard_pos < poke_pos):
+    finish_call_pos = thread_text.find('finishPass(inFrameCount * inputPicNum);', thread_text.find('fail:'))
+    end_pos = finish_text.find('m_analysisEnd.store(analysisEnd);')
+    poke_guard_pos = finish_text.find('if (m_cliopt.loadLevel)', end_pos)
+    poke_pos = finish_text.find('m_parent->m_analysisReadCnt[m_cliopt.refId].poke();', poke_guard_pos)
+    if finish_call_pos == -1 or not (0 <= end_pos < poke_guard_pos < poke_pos):
         failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain must poke analysisReadCnt on teardown so waiting writers can wake up'))
 
     return failures

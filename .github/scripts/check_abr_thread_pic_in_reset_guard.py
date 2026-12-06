@@ -5,7 +5,7 @@ from pathlib import Path
 
 TARGET = Path('source/abrEncApp.cpp')
 REQUIRED_SNIPPETS = (
-    'while (pic_in[0] && !b_ctrl_c)',
+    'while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())',
     'pic_in[view] = &pic_orig[view];',
     'if (!m_cliopt.parseQPFile(pic_orig[view]))',
     'x265_log(nullptr, X265_LOG_ERROR, "can\'t parse qpfile for frame %d in %s\\n",',
@@ -32,7 +32,7 @@ def check_repo(repo_root):
         if snippet in text:
             failures.append((TARGET.as_posix(), 0, f'forbidden ABR thread pic_in reset regression: {snippet}'))
 
-    loop_pos = text.find('while (pic_in[0] && !b_ctrl_c)')
+    loop_pos = text.find('while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())')
     reset_pos = text.find('pic_in[view] = &pic_orig[view];', loop_pos)
     qp_pos = text.find('if (!m_cliopt.parseQPFile(pic_orig[view]))', reset_pos)
     read_pos = text.find('else if (readPicture(pic_in[view], view)){', qp_pos)

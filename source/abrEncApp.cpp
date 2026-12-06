@@ -137,6 +137,12 @@ namespace X265_NS {
             }
         }
 
+        if (ret)
+        {
+            m_numActiveEncodes.set(0);
+            return;
+        }
+
         PassEncoder *primaryPass = (m_numEncodes && m_passEnc) ? m_passEnc[0] : nullptr;
         x265_param *primaryParam = primaryPass ? primaryPass->m_param : nullptr;
         if (!primaryParam)
@@ -165,21 +171,31 @@ namespace X265_NS {
             if (m_passEnc[pass]->m_ret)
                 continue;
 
+            if (m_abortQueues.load())
+            {
+                m_numActiveEncodes.decr();
+                continue;
+            }
+
             if (usesAbrScalerMode(m_passEnc[pass]->m_cliopt, pass))
             {
                 PassEncoder *srcPass = m_passEnc[pass - 1];
                 if (!srcPass || srcPass->m_ret)
                 {
-                    m_passEnc[pass]->m_ret = srcPass ? srcPass->m_ret : 4;
+                    m_passEnc[pass]->m_ret = srcPass ? srcPass->m_ret.load() : 4;
                     if (!ret)
                         ret = m_passEnc[pass]->m_ret;
+                    abortQueues();
                     m_numActiveEncodes.decr();
                     continue;
                 }
             }
 
             if (!m_passEnc[pass]->m_ret && !m_passEnc[pass]->startThreads() && !ret)
-                ret = m_passEnc[pass]->m_ret ? m_passEnc[pass]->m_ret : 4;
+            {
+                const int startError = m_passEnc[pass]->m_ret.load();
+                ret = startError ? startError : 4;
+            }
         }
     }
 
@@ -372,8 +388,36 @@ namespace X265_NS {
         return false;
     }
 
+    void AbrEncoder::abortQueues()
+    {
+        if (m_abortQueues.exchange(true))
+            return;
+        for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+        {
+            if (m_picWriteCnt)
+                m_picWriteCnt[pass].poke();
+            if (m_analysisWriteCnt)
+                m_analysisWriteCnt[pass].poke();
+            if (m_analysisReadCnt)
+                m_analysisReadCnt[pass].poke();
+            if (m_picIdxReadCnt && m_picIdxReadCnt[pass])
+                for (uint32_t slot = 0; slot < m_queueSize; slot++)
+                    m_picIdxReadCnt[pass][slot].poke();
+        }
+        m_numActiveEncodes.poke();
+    }
+
+    bool AbrEncoder::isInterrupted()
+    {
+        return b_ctrl_c;
+    }
+
     void AbrEncoder::destroy()
     {
+        abortQueues();
+        for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+            if (m_passEnc && m_passEnc[pass])
+                m_passEnc[pass]->destroy();
         x265_cleanup(); /* Free library singletons */
 #if ENABLE_MULTIVIEW
         if(m_numInputViews != 0 && m_inputPicBuffer)
@@ -403,11 +447,6 @@ namespace X265_NS {
                         delete[] m_analysisWrite[pass];
                     if (m_analysisRead)
                         delete[] m_analysisRead[pass];
-                    if (m_passEnc && m_passEnc[pass])
-                    {
-                        m_passEnc[pass]->destroy();
-                        delete m_passEnc[pass];
-                    }
                 }
             }
         }
@@ -439,11 +478,6 @@ namespace X265_NS {
                     delete[] m_analysisWrite[pass];
                 if (m_analysisRead)
                     delete[] m_analysisRead[pass];
-                if (m_passEnc && m_passEnc[pass])
-                {
-                    m_passEnc[pass]->destroy();
-                    delete m_passEnc[pass];
-                }
             }
 #if ENABLE_MULTIVIEW
         }
@@ -461,6 +495,9 @@ namespace X265_NS {
         X265_FREE(m_analysisWrite);
         X265_FREE(m_analysisRead);
 
+        if (m_passEnc)
+            for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+                delete m_passEnc[pass];
         X265_FREE(m_passEnc);
         X265_FREE_ZERO(m_param);
     }
@@ -752,9 +789,7 @@ namespace X265_NS {
             if (!m_ret)
                 m_ret = 4;
             workerActive.store(false);
-            m_inputOver.store(true);
-            if (m_parent && m_parent->m_picWriteCnt)
-                m_parent->m_picWriteCnt[m_id].poke();
+            m_parent->abortQueues();
             return false;
         };
 
@@ -765,9 +800,7 @@ namespace X265_NS {
             x265_log(m_param, X265_LOG_ERROR, "Unable to start pass thread for encoder %u\n", m_id);
             if (!m_ret)
                 m_ret = 4;
-            m_threadActive.store(false);
-            m_inputOver.store(true);
-            m_parent->m_numActiveEncodes.decr();
+            finishPass();
             return false;
         }
         /* Start reader threads*/
@@ -797,17 +830,17 @@ namespace X265_NS {
             return;
         }
 
-        uint32_t written = m_parent->m_analysisWriteCnt[m_id].get();
-        int index = selectAnalysisWriteIndex(written);
-        if (m_ret)
-            return;
-
         if (!m_parent->m_analysisBuffer || !m_parent->m_analysisBuffer[m_id])
         {
             x265_log(m_param, X265_LOG_ERROR, "Missing analysis queue slot for encoder %u\n", m_id);
             m_ret = 4;
             return;
         }
+
+        uint32_t written = m_parent->m_analysisWriteCnt[m_id].get();
+        int index = selectAnalysisWriteIndex(written);
+        if (index < 0 || m_ret || m_parent->m_abortQueues.load())
+            return;
 
         x265_analysis_data *m_analysisInfo = &m_parent->m_analysisBuffer[m_id][index];
         if (!prepareAnalysisCopySlot(index, src, m_analysisInfo))
@@ -853,43 +886,48 @@ ret:
     int PassEncoder::selectAnalysisWriteIndex(uint32_t written)
     {
         int index = written % m_parent->m_queueSize;
-        // If all streams have read analysis data, reuse that position in queue.
-        int read = m_parent->m_analysisRead[m_id][index].get();
-        int write = m_parent->m_analysisWrite[m_id][index].get();
+        if (written < m_parent->m_queueSize)
+            return index;
 
-        int overwrite = written / m_parent->m_queueSize;
-        bool emptyIdxFound = false;
-        while (!emptyIdxFound && overwrite)
+        auto referenceEnd = [this] {
+            uint32_t end = UINT32_MAX;
+            for (uint8_t pass = 0; pass < m_parent->m_numEncodes; pass++)
+            {
+                PassEncoder* consumer = m_parent->m_passEnc[pass];
+                if (consumer && consumer->m_cliopt.loadLevel && consumer->m_cliopt.refId == static_cast<int>(m_id))
+                    end = X265_MIN(end, consumer->m_analysisEnd.load());
+            }
+            return end;
+        };
+        while (!m_parent->m_abortQueues.load())
         {
+            // Sample the progress counter before inspecting the slots.
+            int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();
+            uint32_t end = referenceEnd();
+            bool canReuseSlot = false;
             for (uint32_t i = 0; i < m_parent->m_queueSize; i++)
             {
-                read = m_parent->m_analysisRead[m_id][i].get();
-                write = m_parent->m_analysisWrite[m_id][i].get();
-                write *= m_cliopt.numRefs;
-
+                int read = m_parent->m_analysisRead[m_id][i].get();
+                int write = m_parent->m_analysisWrite[m_id][i].get() * m_cliopt.numRefs;
                 if (read == write)
-                {
-                    index = i;
-                    emptyIdxFound = true;
-                    break;
-                }
+                    return i;
+                if (m_parent->m_analysisBuffer[m_id][i].poc < end)
+                    canReuseSlot = true;
             }
-            if (!emptyIdxFound && m_threadActive.load())
+            if (!canReuseSlot)
             {
-                int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();
-                m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt);
+                x265_log(m_param, X265_LOG_ERROR, "Analysis consumer finished with no reusable queue slot for encoder %u\n", m_id);
+                m_ret = 4;
+                break;
             }
+            m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt, [this, &referenceEnd, end] {
+                return m_parent->m_abortQueues.load() || referenceEnd() < end;
+            });
         }
-        if (!emptyIdxFound && overwrite)
-        {
-            x265_log(m_param, X265_LOG_ERROR, "Timed out waiting for reusable analysis queue slot for encoder %u\n", m_id);
-            m_ret = 4;
-        }
-
-        return index;
+        return -1;
     }
 
-    bool PassEncoder::loadAnalysisData(int ipread, int& ipwrite, int& readPos, x265_analysis_data*& resultData)
+    bool PassEncoder::loadAnalysisData(int ipread, x265_analysis_data*& resultData)
     {
         /*If stream is master of each slave pass, then fetch analysis data from prev pass*/
         int analysisQId = m_cliopt.refId;
@@ -903,51 +941,37 @@ ret:
             m_ret = 4;
             return false;
         }
-        /*Check and wait if there any analysis Data to read*/
-        int analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].get();
-        int written = analysisWrite * analysisPass->m_cliopt.numRefs;
-        int analysisRead = m_parent->m_analysisReadCnt[analysisQId].get();
-
-        while (m_threadActive.load() && written == analysisRead)
+        auto analysisStopped = [this, analysisPass] {
+            return m_parent->m_abortQueues.load() || analysisPass->m_analysisEnd.load() != UINT32_MAX;
+        };
+        auto& writeCount = m_parent->m_analysisWriteCnt[analysisQId];
+        int analysisWrite = writeCount.get();
+        while (!m_parent->m_abortQueues.load())
         {
-            analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].waitForChange(analysisWrite);
-            written = analysisWrite * analysisPass->m_cliopt.numRefs;
-        }
-
-        if (analysisRead < written)
-        {
-            int analysisIdx = 0;
+            int analysisRead = m_parent->m_analysisReadCnt[analysisQId].get();
+            int written = analysisWrite * static_cast<int>(analysisPass->m_cliopt.numRefs);
             if (!m_param->bDisableLookahead)
             {
-                bool analysisdRead = false;
-                while ((analysisRead < written) && !analysisdRead)
+                if (analysisRead < written && analysisWrite >= ipread)
                 {
-                    while (analysisWrite < ipread)
-                    {
-                        analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].waitForChange(analysisWrite);
-                        written = analysisWrite * analysisPass->m_cliopt.numRefs;
-                    }
                     for (uint32_t i = 0; i < m_parent->m_queueSize; i++)
                     {
                         resultData = &m_parent->m_analysisBuffer[analysisQId][i];
                         int read = m_parent->m_analysisRead[analysisQId][i].get();
                         int write = m_parent->m_analysisWrite[analysisQId][i].get() * analysisPass->m_cliopt.numRefs;
-                        if ((resultData->poc == (uint32_t)(ipread)) && (read < write))
+                        if (read < write && resultData->poc == (uint32_t)ipread)
                         {
-                            analysisIdx = i;
-                            analysisdRead = true;
-                            break;
+                            m_lastIdx = i;
+                            return true;
                         }
                     }
                 }
             }
-            else
+            else if (analysisRead < written)
             {
-                analysisIdx = analysisRead % m_parent->m_queueSize;
+                int analysisIdx = analysisRead % m_parent->m_queueSize;
                 resultData = &m_parent->m_analysisBuffer[analysisQId][analysisIdx];
                 int slotWrite = m_parent->m_analysisWrite[analysisQId][analysisIdx].get();
-                while (m_threadActive.load() && resultData->poc == (uint32_t)ipread && !slotWrite)
-                    slotWrite = m_parent->m_analysisWrite[analysisQId][analysisIdx].waitForChange(slotWrite);
                 int write = slotWrite * analysisPass->m_cliopt.numRefs;
                 int read = m_parent->m_analysisRead[analysisQId][analysisIdx].get();
                 if ((resultData->poc != (uint32_t)ipread) || (read >= write))
@@ -957,17 +981,21 @@ ret:
                     m_ret = 4;
                     return false;
                 }
-                readPos = resultData->poc % m_parent->m_queueSize;
-                while ((ipwrite < readPos) || ((ipwrite - 1) < (int)resultData->poc))
-                {
-                    ipwrite = m_parent->m_picWriteCnt[m_id].waitForChange(ipwrite);
-                }
+                m_lastIdx = analysisIdx;
+                return true;
             }
 
-            m_lastIdx = analysisIdx;
-            return true;
+            int nextWrite = writeCount.waitForChange(analysisWrite, analysisStopped);
+            if (nextWrite == analysisWrite)
+                break;
+            analysisWrite = nextWrite;
         }
 
+        if (!m_parent->m_abortQueues.load())
+        {
+            x265_log(m_param, X265_LOG_ERROR, "Analysis producer finished before frame %d was available for encoder %u\n", ipread, m_id);
+            m_ret = 4;
+        }
         return false;
     }
 
@@ -1197,6 +1225,8 @@ ret:
                 return false;
             }
             copyInfo(analysisInfo);
+            if (m_ret || m_parent->m_abortQueues.load())
+                return false;
         }
 
         for (int layer = 0; layer < m_param->numLayers; layer++)
@@ -1262,12 +1292,12 @@ ret:
         int ipwrite = m_parent->m_picWriteCnt[m_id].get();
 
         bool isAbrLoad = m_cliopt.loadLevel && (m_parent->m_numEncodes > 1);
-        while (!m_inputOver.load() && (ipread == ipwrite))
-        {
-            ipwrite = m_parent->m_picWriteCnt[m_id].waitForChange(ipwrite);
-        }
+        if (ipread == ipwrite)
+            ipwrite = m_parent->m_picWriteCnt[m_id].waitForChange(ipwrite, [this] {
+                return m_parent->m_abortQueues.load() || m_inputOver.load();
+            });
 
-        if (m_threadActive.load() && ipread < ipwrite)
+        if (!m_parent->m_abortQueues.load() && ipread < ipwrite)
         {
             /*Get input index to read from inputQueue. If doesn't need analysis info, it need not wait to fetch poc from analysisQueue*/
             int readPos = ipread % m_parent->m_queueSize;
@@ -1282,7 +1312,7 @@ ret:
 
             if (isAbrLoad)
             {
-                if (!loadAnalysisData(ipread, ipwrite, readPos, analysisData))
+                if (!loadAnalysisData(ipread, analysisData))
                     return false;
             }
 
@@ -1326,8 +1356,7 @@ ret:
             {
                 x265_log(m_param, X265_LOG_ERROR, "Missing parent parameter cache for encoder %u\n", m_id);
                 m_ret = 4;
-                m_threadActive.store(false);
-                m_parent->m_numActiveEncodes.decr();
+                finishPass();
                 return;
             }
             std::memcpy(&m_parent->m_param[m_id], m_param, sizeof(x265_param));
@@ -1337,24 +1366,21 @@ ret:
             if (!m_cliopt.output)
             {
                 m_ret = 3;
-                m_threadActive.store(false);
-                m_parent->m_numActiveEncodes.decr();
+                finishPass();
                 return;
             }
             if (m_cliopt.output->isFail())
             {
                 m_ret = 3;
                 m_cliopt.output->closeFile(0, 0);
-                m_threadActive.store(false);
-                m_parent->m_numActiveEncodes.decr();
+                finishPass();
                 return;
             }
             const x265_api* api = m_cliopt.api;
             if (!api)
             {
                 m_ret = 2;
-                m_threadActive.store(false);
-                m_parent->m_numActiveEncodes.decr();
+                finishPass();
                 return;
             }
             ReconPlay* reconPlay = nullptr;
@@ -1520,7 +1546,7 @@ ret:
             }
 
             // main encoder loop
-            while (pic_in[0] && !b_ctrl_c)
+            while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())
             {
                 for (int view = 0; view < viewCount; view++)
                 {
@@ -1552,7 +1578,7 @@ ret:
                         if(view == viewCount - 1)
                             inFrameCount++;
                     }
-                    else if (m_ret != 0)
+                    else if (m_ret || m_parent->m_abortQueues.load())
                         goto fail;
                     else
                         pic_in[view] = nullptr;
@@ -1774,8 +1800,8 @@ ret:
                             m_ret = 4;
                             goto fail;
                         }
-                        m_parent->m_analysisReadCnt[m_cliopt.refId].incr();
                         m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();
+                        m_parent->m_analysisReadCnt[m_cliopt.refId].incr();
                     }
 
                     if (numEncoded < 0)
@@ -1792,7 +1818,7 @@ ret:
             }
 
             /* Flush the encoder */
-            while (!b_ctrl_c)
+            while (!b_ctrl_c && !m_parent->m_abortQueues.load())
             {
                 int numEncoded = api->encoder_encode(m_encoder, &p_nal, &nal, nullptr, pic_recon);
                 if (numEncoded < 0)
@@ -1842,6 +1868,8 @@ ret:
 
         fail:
 
+            if (m_ret || b_ctrl_c)
+                m_parent->abortQueues();
             delete reconPlay;
 
             if (m_encoder)
@@ -1850,15 +1878,24 @@ ret:
                 if (std::strlen(m_param->csvfn) && !b_ctrl_c)
 #if ENABLE_LIBVMAF
                 {
-                    api->vmaf_encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString, m_cliopt.param, vmafdata);
-                    m_cliopt.vmafData = nullptr;
-                    if (m_parent && m_parent->m_clioptArray)
-                        m_parent->m_clioptArray[m_id].vmafData = nullptr;
+                    if (!m_ret && (!m_cliopt.recon[0] || !m_cliopt.recon[0]->finalize()))
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "Unable to finalize recon output for VMAF in %s\n", profileName);
+                        m_ret = 3;
+                    }
+                    if (!m_ret)
+                    {
+                        api->vmaf_encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString, m_cliopt.param, vmafdata);
+                        m_cliopt.vmafData = nullptr;
+                        if (m_parent && m_parent->m_clioptArray)
+                            m_parent->m_clioptArray[m_id].vmafData = nullptr;
+                    }
                 }
 #else
                     api->encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString);
 #endif
                 api->encoder_close(m_encoder);
+                m_encoder = nullptr;
             }
 
             int64_t second_largest_pts = 0;
@@ -1907,17 +1944,30 @@ ret:
                 X265_FREE(rpuPayloads[view]);
             X265_FREE(fieldRpuPayloads[0]);
             X265_FREE(fieldRpuPayloads[1]);
-            if (m_cliopt.loadLevel && m_parent && m_parent->m_analysisReadCnt)
-                m_parent->m_analysisReadCnt[m_cliopt.refId].poke();
-
-            m_threadActive.store(false);
-            m_parent->m_numActiveEncodes.decr();
+            finishPass(inFrameCount * inputPicNum);
         }
+    }
+
+    void PassEncoder::finishPass(uint32_t analysisEnd)
+    {
+        if (!m_ret && b_ctrl_c)
+            m_ret = 4;
+        if (m_ret)
+            m_parent->abortQueues();
+        m_analysisEnd.store(analysisEnd);
+        if (m_cliopt.saveLevel)
+            m_parent->m_analysisWriteCnt[m_id].poke();
+        if (m_cliopt.loadLevel)
+            m_parent->m_analysisReadCnt[m_cliopt.refId].poke();
+        m_threadActive.store(false);
+        m_parent->m_numActiveEncodes.decr();
     }
 
     void PassEncoder::destroy()
     {
         stop();
+        if (m_encoder)
+            m_cliopt.api->encoder_close(m_encoder);
         if (m_reader)
         {
             m_reader->stop();
@@ -2019,7 +2069,11 @@ ret:
 
         /* unscaled picture is stored in the last index */
         uint32_t srcId = m_id - 1;
+        PassEncoder* srcPass = m_parentEnc && m_parentEnc->m_parent && m_parentEnc->m_parent->m_passEnc
+            && m_id > 0 && m_id < m_parentEnc->m_parent->m_numEncodes
+            ? m_parentEnc->m_parent->m_passEnc[srcId] : nullptr;
         if (!m_parentEnc || !m_parentEnc->m_parent || !m_parentEnc->m_parent->m_picWriteCnt ||
+            !srcPass ||
             !m_parentEnc->m_parent->m_picIdxReadCnt || !m_parentEnc->m_parent->m_picIdxReadCnt[m_id] ||
             !m_parentEnc->m_parent->m_picIdxReadCnt[srcId] ||
             !m_parentEnc->m_parent->m_inputPicBuffer || !m_parentEnc->m_parent->m_inputPicBuffer[m_id] ||
@@ -2027,12 +2081,17 @@ ret:
         {
             x265_log(m_parentEnc ? m_parentEnc->m_param : nullptr, X265_LOG_ERROR, "Missing scaler queue state for layer %d\n", m_id);
             if (m_parentEnc)
+            {
                 m_parentEnc->m_ret = 4;
+                if (m_parentEnc->m_parent)
+                    m_parentEnc->m_parent->abortQueues();
+            }
             m_threadActive.store(false);
             return;
         }
         int QDepth = m_parentEnc->m_parent->m_queueSize;
-        while (!m_parentEnc->m_inputOver.load())
+        auto stopped = [this] { return m_parentEnc->m_parent->m_abortQueues.load(); };
+        while (!stopped())
         {
 
             uint32_t scaledWritten = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
@@ -2047,30 +2106,31 @@ ret:
             uint32_t written = m_parentEnc->m_parent->m_picWriteCnt[srcId].get();
 
             /*If all the input pictures are scaled by the current scale worker thread wait for input pictures*/
-            while (m_threadActive.load() && (scaledWritten == written)) {
-                written = m_parentEnc->m_parent->m_picWriteCnt[srcId].waitForChange(written);
-            }
+            if (scaledWritten == written)
+                written = m_parentEnc->m_parent->m_picWriteCnt[srcId].waitForChange(written, [&stopped, srcPass] {
+                    return stopped() || srcPass->m_inputOver.load();
+                });
+            if (stopped() || scaledWritten == written)
+                break;
 
-            if (m_threadActive.load() && scaledWritten < written)
+            if (scaledWritten < written)
             {
 
                 int scaledWriteIdx = scaledWritten % QDepth;
                 int overWritePicBuffer = scaledWritten / QDepth;
                 int read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].get();
 
-                while (overWritePicBuffer && read < overWritePicBuffer)
+                while (!stopped() && overWritePicBuffer && read < overWritePicBuffer)
                 {
-                    read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].waitForChange(read);
+                    read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].waitForChange(read, stopped);
                 }
+                if (stopped())
+                    break;
 
                 if (!m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx])
                 {
                     x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate scaled input picture slot\n");
                     m_parentEnc->m_ret = 4;
-                    m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
 
@@ -2101,10 +2161,6 @@ ret:
                         scaledPic->planes[3] = nullptr;
                         scaledPic->framesize = 0;
                         m_parentEnc->m_ret = 4;
-                        m_threadActive.store(false);
-                        m_parentEnc->m_inputOver.store(true);
-                        m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
-                        m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                         break;
                     }
                 }
@@ -2122,10 +2178,6 @@ ret:
                 {
                     x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing scaler queue picture at src %u dst %d\n", scaledWritten % QDepth, scaledWriteIdx);
                     m_parentEnc->m_ret = 4;
-                    m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
 
@@ -2134,10 +2186,6 @@ ret:
                 {
                     x265_log(nullptr, X265_LOG_ERROR, "Unable to copy scaled input picture to input queue \n");
                     m_parentEnc->m_ret = 4;
-                    m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
                 m_parentEnc->m_parent->m_picWriteCnt[m_id].incr();
@@ -2157,21 +2205,12 @@ ret:
                     break;
                 }
             }
-            else
-            {
-                /* Once end of video is reached and all frames are scaled, release wait on picwritecount */
-                scaledWritten = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
-                written = m_parentEnc->m_parent->m_picWriteCnt[srcId].get();
-                if (written == scaledWritten)
-                {
-                    m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
-                    break;
-                }
-            }
-
         }
+        if (m_parentEnc->m_ret)
+            m_parentEnc->m_parent->abortQueues();
         m_threadActive.store(false);
+        m_parentEnc->m_inputOver.store(true);
+        m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
         destroy();
     }
 
@@ -2194,10 +2233,12 @@ ret:
         {
             x265_log(m_parentEnc ? m_parentEnc->m_param : nullptr, X265_LOG_ERROR, "Missing reader queue state for layer %d\n", m_id);
             if (m_parentEnc)
+            {
                 m_parentEnc->m_ret = 4;
+                if (m_parentEnc->m_parent)
+                    m_parentEnc->m_parent->abortQueues();
+            }
             m_threadActive.store(false);
-            if (m_parentEnc)
-                m_parentEnc->m_inputOver.store(true);
             return;
         }
 
@@ -2208,13 +2249,13 @@ ret:
             x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate reader input picture\n");
             m_parentEnc->m_ret = 4;
             m_threadActive.store(false);
-            m_parentEnc->m_inputOver.store(true);
-            m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
+            m_parentEnc->m_parent->abortQueues();
             return;
         }
         x265_picture_init(m_parentEnc->m_param, src);
 
-        while (m_threadActive.load())
+        auto stopped = [this] { return m_parentEnc->m_parent->m_abortQueues.load(); };
+        while (!stopped())
         {
             uint32_t written = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
             uint32_t writeIdx = written % QDepth;
@@ -2224,21 +2265,21 @@ ret:
             if (m_parentEnc->m_cliopt.framesToBeEncoded && written >= m_parentEnc->m_cliopt.framesToBeEncoded)
                 break;
 
-            while (overWritePicBuffer && read < overWritePicBuffer)
+            while (!stopped() && overWritePicBuffer && read < overWritePicBuffer)
             {
-                read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][writeIdx].waitForChange(read);
+                read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][writeIdx].waitForChange(read, stopped);
             }
+            if (stopped())
+                break;
 
             const int viewCount = getConfiguredViewCount(*m_parentEnc->m_param);
-            for (int view = 0; view < viewCount; view++)
+            for (int view = 0; view < viewCount && !stopped(); view++)
             {
                 if (!m_input[view])
                 {
                     x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing reader input state for view %d\n", view);
                     m_parentEnc->m_ret = 4;
                     m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
                 x265_picture* dest = m_parentEnc->m_parent->m_inputPicBuffer[m_id][writeIdx];
@@ -2249,8 +2290,6 @@ ret:
                     x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing reader queue picture at view %d index %u\n", view, writeIdx);
                     m_parentEnc->m_ret = 4;
                     m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
                 src->format = m_parentEnc->m_param->format;
@@ -2280,8 +2319,6 @@ ret:
                             x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate reader input plane\n");
                             m_parentEnc->m_ret = 4;
                             m_threadActive.store(false);
-                            m_parentEnc->m_inputOver.store(true);
-                            m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                             break;
                         }
                     }
@@ -2304,21 +2341,22 @@ ret:
                     x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Reader input failed for view %d\n", view);
                     m_parentEnc->m_ret = 4;
                     m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
                 else
                 {
                     m_threadActive.store(false);
-                    m_parentEnc->m_inputOver.store(true);
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
                     break;
                 }
             }
             if (!m_threadActive.load())
                 break;
         }
+        if (m_parentEnc->m_ret && m_parentEnc->m_parent->m_numEncodes > 1)
+            m_parentEnc->m_parent->abortQueues();
+        m_threadActive.store(false);
+        m_parentEnc->m_inputOver.store(true);
+        m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
         x265_picture_free(src);
     }
 }

@@ -49,7 +49,7 @@ def main():
             root,
             {
                 'source/abrEncApp.cpp': '\n'.join((
-                    'while (pic_in[0] && !b_ctrl_c)',
+                    'while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())',
                     '{',
                     '    for (int view = 0; view < m_param->numViews - !!m_param->format; view++)',
                     '    {',
@@ -74,7 +74,7 @@ def main():
             root,
             {
                 'source/abrEncApp.cpp': '\n'.join((
-                    'while (pic_in[0] && !b_ctrl_c)',
+                    'while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())',
                     '{',
                     '    else if (readPicture(pic_in[view], view)){',
                     '    }',

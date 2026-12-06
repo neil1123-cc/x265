@@ -8,12 +8,12 @@ FORBIDDEN_SNIPPETS = (
     'AbrEncoder* abrEnc = new AbrEncoder(cliopt, numEncodes, ret);',
 )
 REQUIRED_SNIPPETS = (
-    'bool closeFailed = std::ferror(cliopt[0].scenecutAwareQpConfig) != 0;',
-    'if (std::fclose(cliopt[0].scenecutAwareQpConfig))',
+    'bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;',
+    'if (std::fclose(cliopt[idx].scenecutAwareQpConfig))',
     'closeFailed = true;',
     'if (closeFailed)',
     'x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\\n");',
-    'cliopt[0].scenecutAwareQpConfig = nullptr;',
+    'cliopt[idx].scenecutAwareQpConfig = nullptr;',
     'ret = 1;',
     'AbrEncoder* abrEnc = nullptr;',
     'if (!ret)',
@@ -57,14 +57,17 @@ def check_repo(repo_root):
             region,
             (
                 'AbrEncoder* abrEnc = nullptr;',
-                'if (!cliopt[0].parseScenecutAwareQpConfig())',
+                'for (uint32_t idx = 0; idx < numEncodes; idx++)',
+                'if (cliopt[idx].scenecutAwareQpConfig && !cliopt[idx].parseScenecutAwareQpConfig())',
                 'ret = 1;',
-                'bool closeFailed = std::ferror(cliopt[0].scenecutAwareQpConfig) != 0;',
-                'if (std::fclose(cliopt[0].scenecutAwareQpConfig))',
+                'bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;',
+                'if (std::fclose(cliopt[idx].scenecutAwareQpConfig))',
                 'closeFailed = true;',
                 'if (closeFailed)',
                 'x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\\n");',
-                'cliopt[0].scenecutAwareQpConfig = nullptr;',
+                'cliopt[idx].scenecutAwareQpConfig = nullptr;',
+                'goto cleanup;',
+                'if (cliopt[idx].openOutputs(&stagedOutputs))',
                 'if (!ret)',
                 'abrEnc = new AbrEncoder(cliopt, numEncodes, ret);',
                 'cleanup:',
@@ -73,7 +76,7 @@ def check_repo(repo_root):
                 'delete abrEnc;',
             ),
         ):
-            failures.append((TARGET.as_posix(), 0, 'scenecut QP parse failure must finalize and clear its config handle before the AbrEncoder creation gate'))
+            failures.append((TARGET.as_posix(), 0, 'scenecut QP parse failure must finalize and clear its config handle before opening ABR outputs or creating AbrEncoder'))
 
     return failures
 

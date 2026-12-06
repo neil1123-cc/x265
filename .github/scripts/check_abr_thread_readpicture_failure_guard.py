@@ -7,7 +7,7 @@ ABR_TARGET = Path('source/abrEncApp.cpp')
 ABR_REQUIRED_SNIPPETS = (
     'if (m_cliopt.framesToBeEncoded && inFrameCount >= m_cliopt.framesToBeEncoded)',
     'else if (readPicture(pic_in[view], view)){',
-    'else if (m_ret != 0)',
+    'else if (m_ret || m_parent->m_abortQueues.load())',
     'goto fail;',
     'else',
     'pic_in[view] = nullptr;',
@@ -51,7 +51,7 @@ def check_repo(repo_root):
 
     frame_limit_pos = abr_text.find('if (m_cliopt.framesToBeEncoded && inFrameCount >= m_cliopt.framesToBeEncoded)')
     read_pos = abr_text.find('else if (readPicture(pic_in[view], view)){', frame_limit_pos if frame_limit_pos != -1 else 0)
-    fail_guard_pos = abr_text.find('else if (m_ret != 0)', read_pos if read_pos != -1 else 0)
+    fail_guard_pos = abr_text.find('else if (m_ret || m_parent->m_abortQueues.load())', read_pos if read_pos != -1 else 0)
     goto_fail_pos = abr_text.find('goto fail;', fail_guard_pos if fail_guard_pos != -1 else 0)
     eof_pos = abr_text.find('pic_in[view] = nullptr;', goto_fail_pos if goto_fail_pos != -1 else 0)
     if -1 in (frame_limit_pos, read_pos, fail_guard_pos, goto_fail_pos, eof_pos) or not (
@@ -64,32 +64,30 @@ def check_repo(repo_root):
     reader_log_pos = abr_text.find('x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Reader input failed for view %d\\n", view);', reader_fail_guard_pos if reader_fail_guard_pos != -1 else 0)
     reader_ret_pos = abr_text.find('m_parentEnc->m_ret = 4;', reader_fail_guard_pos if reader_fail_guard_pos != -1 else 0)
     reader_stop_pos = abr_text.find('m_threadActive.store(false);', reader_fail_guard_pos if reader_fail_guard_pos != -1 else 0)
-    reader_input_over_pos = abr_text.find('m_parentEnc->m_inputOver.store(true);', reader_stop_pos if reader_stop_pos != -1 else 0)
-    reader_poke_pos = abr_text.find('m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();', reader_input_over_pos if reader_input_over_pos != -1 else 0)
-    reader_break_pos = abr_text.find('break;', reader_poke_pos if reader_poke_pos != -1 else 0)
+    reader_break_pos = abr_text.find('break;', reader_stop_pos if reader_stop_pos != -1 else 0)
     reader_eof_else_pos = abr_text.find('else', reader_break_pos if reader_break_pos != -1 else 0)
     reader_eof_stop_pos = abr_text.find('m_threadActive.store(false);', reader_eof_else_pos if reader_eof_else_pos != -1 else 0)
-    reader_eof_input_over_pos = abr_text.find('m_parentEnc->m_inputOver.store(true);', reader_eof_stop_pos if reader_eof_stop_pos != -1 else 0)
+    reader_eof_break_pos = abr_text.find('break;', reader_eof_stop_pos if reader_eof_stop_pos != -1 else 0)
+    reader_abort_pos = abr_text.find('m_parentEnc->m_parent->abortQueues();', reader_eof_break_pos if reader_eof_break_pos != -1 else 0)
+    reader_eof_input_over_pos = abr_text.find('m_parentEnc->m_inputOver.store(true);', reader_abort_pos if reader_abort_pos != -1 else 0)
     reader_eof_poke_pos = abr_text.find('m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();', reader_eof_input_over_pos if reader_eof_input_over_pos != -1 else 0)
-    reader_eof_break_pos = abr_text.find('break;', reader_eof_poke_pos if reader_eof_poke_pos != -1 else 0)
     if -1 in (
         reader_read_pos,
         reader_fail_guard_pos,
         reader_log_pos,
         reader_ret_pos,
         reader_stop_pos,
-        reader_input_over_pos,
-        reader_poke_pos,
         reader_break_pos,
         reader_eof_else_pos,
         reader_eof_stop_pos,
         reader_eof_input_over_pos,
         reader_eof_poke_pos,
         reader_eof_break_pos,
+        reader_abort_pos,
     ) or not (
         reader_read_pos < reader_fail_guard_pos < reader_log_pos < reader_ret_pos <
-        reader_stop_pos < reader_input_over_pos < reader_poke_pos < reader_break_pos <
-        reader_eof_else_pos < reader_eof_stop_pos < reader_eof_input_over_pos < reader_eof_poke_pos < reader_eof_break_pos
+        reader_stop_pos < reader_break_pos <
+        reader_eof_else_pos < reader_eof_stop_pos < reader_eof_break_pos < reader_abort_pos < reader_eof_input_over_pos < reader_eof_poke_pos
     ):
         failures.append((ABR_TARGET.as_posix(), 0, 'Reader::threadMain must escalate input read failures before treating them as EOF'))
 

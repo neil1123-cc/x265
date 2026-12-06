@@ -919,6 +919,24 @@ bool RateControl::init(const SPS& sps)
                             currentSourceWidth, currentSourceHeight, k, l);
                         return false;
                     }
+                    if (m_param->rc.cuTree)
+                    {
+                        int firstQG;
+                        if (!parseStatsOptionalIntValue(opts, " qg-size=", firstQG) ||
+                            firstQG < 8 || firstQG > 64)
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "CU-tree qg-size specified in stats file not valid\n");
+                            X265_FREE(statsBuf);
+                            return false;
+                        }
+                        if ((firstQG == 8) != (m_param->rc.qgSize == 8))
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "CU-tree qg-size layout mismatch with 1st pass (%u vs %d)\n",
+                                m_param->rc.qgSize, firstQG);
+                            X265_FREE(statsBuf);
+                            return false;
+                        }
+                    }
                     if ((p = strstr(opts, " fps=")) == 0 || !parseStatsUintPair(p, " fps=", '/', k, l))
                     {
                         x265_log(m_param, X265_LOG_ERROR, "fps specified in stats file not valid\n");

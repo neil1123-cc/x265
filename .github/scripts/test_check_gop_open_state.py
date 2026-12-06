@@ -43,30 +43,32 @@ def expect_fail(result, expected):
 
 
 def main():
+    retry = 'if (!retry || err != ENOSPC)\n    break;\n'
+    source = '\n'.join((
+        'FILE* fp = x265_fopen(fname.c_str(), "wb");',
+        'if(fp != nullptr && !std::ferror(fp))',
+        '    return fp;',
+        'if (fp != nullptr)',
+        '{',
+        '    bool closeFailed = std::ferror(fp) != 0;',
+        '    if (std::fclose(fp))',
+        '        closeFailed = true;',
+        '    if (closeFailed)',
+        '        general_log(nullptr, getName(), X265_LOG_WARNING,',
+        '            "unable to close file %s after open failure.\\n", fname.c_str());',
+        '}',
+    )) + '\n'
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/output/gop.cpp': '\n'.join((
-                    'FILE* fp = x265_fopen(fname.c_str(), "wb");',
-                    'if(fp != nullptr && !std::ferror(fp))',
-                    '    return fp;',
-                    'if (fp != nullptr)',
-                    '{',
-                    '    bool closeFailed = std::ferror(fp) != 0;',
-                    '    if (std::fclose(fp))',
-                    '        closeFailed = true;',
-                    '    if (closeFailed)',
-                    '        general_log(nullptr, getName(), X265_LOG_WARNING,',
-                    '            "unable to close file %s after open failure.\\n", fname.c_str());',
-                    '}',
-                    'if(!retry)',
-                    '    break;',
-                )) + '\n',
-            },
-        )
+        write_targets(root, {'source/output/gop.cpp': source + retry})
         expect_pass(run_checker(root))
+
+        early_retry = source.replace('if (fp != nullptr)\n', retry + 'if (fp != nullptr)\n', 1)
+        write_targets(root, {'source/output/gop.cpp': early_retry})
+        expect_fail(run_checker(root), 'GOP file open-state cleanup must happen before retry/bailout')
+
+        write_targets(root, {'source/output/gop.cpp': source + 'if (!retry)\n    break;\n'})
+        expect_fail(run_checker(root), 'GOP file open-state cleanup must happen before retry/bailout')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

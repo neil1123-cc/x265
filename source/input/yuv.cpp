@@ -243,13 +243,10 @@ bool YUVInput::populateFrameQueue()
     /* wait for room in the ring buffer */
     int written = writeCount.get();
     int read = readCount.get();
-    while (written - read > QUEUE_SIZE - 2)
-    {
-        read = readCount.waitForChange(read);
-        if (!threadActive.load())
-            // release() has been called
-            return false;
-    }
+    while (threadActive.load() && written - read > QUEUE_SIZE - 2)
+        read = readCount.waitForChange(read, [this] { return !threadActive.load(); });
+    if (!threadActive.load())
+        return false;
     ProfileScopeEvent(frameRead);
     size_t frameBytes = std::fread(buf[written % QUEUE_SIZE], 1, framesize, ifs);
     if (!frameBytes && std::feof(ifs))
@@ -274,9 +271,8 @@ bool YUVInput::readPicture(x265_picture& pic)
 
 #if ENABLE_THREADING
 
-    /* only wait if the read thread is still active */
-    while (threadActive.load() && read == written)
-        written = writeCount.waitForChange(written);
+    if (read == written)
+        written = writeCount.waitForChange(written, [this] { return !threadActive.load(); });
 
 #else
 

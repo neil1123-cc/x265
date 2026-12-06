@@ -44,7 +44,7 @@ def valid_abr_text():
         '    if(view == viewCount - 1)',
         '        inFrameCount++;',
         '}',
-        'else if (m_ret != 0)',
+        'else if (m_ret || m_parent->m_abortQueues.load())',
         '    goto fail;',
         'else',
         '    pic_in[view] = nullptr;',
@@ -55,17 +55,17 @@ def valid_abr_text():
         '    x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Reader input failed for view %d\\n", view);',
         '    m_parentEnc->m_ret = 4;',
         '    m_threadActive.store(false);',
-        '    m_parentEnc->m_inputOver.store(true);',
-        '    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();',
         '    break;',
         '}',
         'else',
         '{',
         '    m_threadActive.store(false);',
-        '    m_parentEnc->m_inputOver.store(true);',
-        '    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();',
         '    break;',
         '}',
+        'if (m_parentEnc->m_ret && m_parentEnc->m_parent->m_numEncodes > 1)',
+        '    m_parentEnc->m_parent->abortQueues();',
+        'm_parentEnc->m_inputOver.store(true);',
+        'm_parentEnc->m_parent->m_picWriteCnt[m_id].poke();',
     )) + '\n'
 
 
@@ -115,11 +115,11 @@ def main():
         write_targets(
             root,
             {
-                'source/abrEncApp.cpp': valid_abr_text().replace('else if (m_ret != 0)\n    goto fail;\n', '', 1),
+                'source/abrEncApp.cpp': valid_abr_text().replace('else if (m_ret || m_parent->m_abortQueues.load())\n    goto fail;\n', '', 1),
                 'source/input/lavf.cpp': valid_lavf_text(),
             },
         )
-        expect_fail(run_checker(root), 'missing ABR thread readPicture failure guardrail: else if (m_ret != 0)')
+        expect_fail(run_checker(root), 'missing ABR thread readPicture failure guardrail: else if (m_ret || m_parent->m_abortQueues.load())')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -154,7 +154,7 @@ def main():
                     '    if(view == viewCount - 1)',
                     '        inFrameCount++;',
                     '}',
-                    'else if (m_ret != 0)',
+                    'else if (m_ret || m_parent->m_abortQueues.load())',
                     '    goto fail;',
                     'else',
                     '    pic_in[view] = nullptr;',
@@ -185,7 +185,7 @@ def main():
                     '    if(view == viewCount - 1)',
                     '        inFrameCount++;',
                     '}',
-                    'else if (m_ret != 0)',
+                    'else if (m_ret || m_parent->m_abortQueues.load())',
                     '    goto fail;',
                     'else',
                     '    pic_in[view] = nullptr;',

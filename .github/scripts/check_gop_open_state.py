@@ -32,8 +32,9 @@ def check_repo(repo_root):
     open_pos = text.find('FILE* fp = x265_fopen(fname.c_str(), "wb");')
     return_pos = text.find('if(fp != nullptr && !std::ferror(fp))', open_pos)
     cleanup_pos = text.find('if (fp != nullptr)', return_pos)
-    retry_pos = text.find('if(!retry)', cleanup_pos)
-    if -1 in (open_pos, return_pos, cleanup_pos, retry_pos) or not (open_pos < return_pos < cleanup_pos < retry_pos):
+    close_pos = text.find('if (std::fclose(fp))', cleanup_pos)
+    retry_pos = text.find('if (!retry || err != ENOSPC)', return_pos)
+    if not (0 <= open_pos < return_pos < cleanup_pos < close_pos < retry_pos):
         failures.append((TARGET.as_posix(), 0, 'GOP file open-state cleanup must happen before retry/bailout'))
 
     return failures

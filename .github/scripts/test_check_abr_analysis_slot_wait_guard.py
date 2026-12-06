@@ -41,144 +41,65 @@ def expect_fail(result, expected):
         raise AssertionError(result.stdout)
 
 
+COPY_INFO = """
+void PassEncoder::copyInfo(x265_analysis_data * src)
+{
+    int index = selectAnalysisWriteIndex(written);
+    if (index < 0 || m_ret || m_parent->m_abortQueues.load())
+        return;
+    x265_analysis_data *slot = &m_parent->m_analysisBuffer[m_id][index];
+}
+"""
+SELECT = """
+int PassEncoder::selectAnalysisWriteIndex(uint32_t written)
+{
+    while (!m_parent->m_abortQueues.load())
+    {
+        int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();
+        if (read == write)
+            return index;
+        m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt, [this, &referenceEnd, end] {
+            return m_parent->m_abortQueues.load() || referenceEnd() < end;
+        });
+    }
+}
+"""
+THREAD = """
+void PassEncoder::threadMain()
+{
+fail:
+    finishPass(inFrameCount * inputPicNum);
+}
+void PassEncoder::finishPass(uint32_t analysisEnd)
+{
+    m_analysisEnd.store(analysisEnd);
+    if (m_cliopt.loadLevel)
+        m_parent->m_analysisReadCnt[m_cliopt.refId].poke();
+}
+"""
+
+
 def main():
+    valid = COPY_INFO + SELECT + THREAD
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/abrEncApp.cpp': '\n'.join((
-                    'void PassEncoder::copyInfo(x265_analysis_data * src)',
-                    '{',
-                    'int index = selectAnalysisWriteIndex(written);',
-                    'if (m_ret)',
-                    '    return;',
-                    'if (!m_parent->m_analysisBuffer || !m_parent->m_analysisBuffer[m_id])',
-                    '{',
-                    '}',
-                    '}',
-                    'int PassEncoder::selectAnalysisWriteIndex(uint32_t written)',
-                    '{',
-                    'while (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    if (read == write)',
-                    '    {',
-                    '        break;',
-                    '    }',
-                    '    if (!emptyIdxFound && m_threadActive.load())',
-                    '    {',
-                    '        int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();',
-                    '        m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt);',
-                    '    }',
-                    '}',
-                    'if (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    x265_log(m_param, X265_LOG_ERROR, "Timed out waiting for reusable analysis queue slot for encoder %u\\n", m_id);',
-                    '}',
-                    '}',
-                    'void PassEncoder::threadMain()',
-                    '{',
-                    'if (m_cliopt.loadLevel && picInput)',
-                    '{',
-                    '    m_parent->m_analysisReadCnt[m_cliopt.refId].incr();',
-                    '}',
-                    'fail:',
-                    'if (m_cliopt.loadLevel && m_parent && m_parent->m_analysisReadCnt)',
-                    '{',
-                    '    m_parent->m_analysisReadCnt[m_cliopt.refId].poke();',
-                    '}',
-                    '}',
-                )) + '\n',
-            },
-        )
+        target = 'source/abrEncApp.cpp'
+        write_targets(root, {target: valid})
         expect_pass(run_checker(root))
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/abrEncApp.cpp': 'int PassEncoder::selectAnalysisWriteIndex(uint32_t written)\n{\nwhile (!emptyIdxFound && overwrite)\n{\n}\n}\n',
-            },
+        cases = (
+            (valid.replace('int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();', ''),
+             'missing ABR analysis slot wait guardrail: int prevReadCnt'),
+            (valid.replace('int PassEncoder::selectAnalysisWriteIndex(uint32_t written)', 'void helper()') +
+             'int PassEncoder::selectAnalysisWriteIndex(uint32_t written) {}',
+             'PassEncoder::selectAnalysisWriteIndex must block on analysisReadCnt progress instead of busy-spinning'),
+            (valid.replace('if (index < 0 || m_ret || m_parent->m_abortQueues.load())', ''),
+             'PassEncoder::copyInfo must stop immediately when selectAnalysisWriteIndex fails'),
+            (valid.replace('finishPass(inFrameCount * inputPicNum);', ''), NORMALIZED_PROBES[0]),
         )
-        expect_fail(run_checker(root), 'missing ABR analysis slot wait guardrail: int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();')
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/abrEncApp.cpp': '\n'.join((
-                    'void helper()',
-                    '{',
-                    'while (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    if (read == write)',
-                    '    {',
-                    '        break;',
-                    '    }',
-                    '    if (!emptyIdxFound && m_threadActive.load())',
-                    '    {',
-                    '        int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();',
-                    '        m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt);',
-                    '    }',
-                    '}',
-                    'if (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    x265_log(m_param, X265_LOG_ERROR, "Timed out waiting for reusable analysis queue slot for encoder %u\\n", m_id);',
-                    '}',
-                    '}',
-                    'int PassEncoder::selectAnalysisWriteIndex(uint32_t written)',
-                    '{',
-                    'while (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    if (read == write)',
-                    '    {',
-                    '        break;',
-                    '    }',
-                    '}',
-                    '}',
-                )) + '\n',
-            },
-        )
-        expect_fail(run_checker(root), 'PassEncoder::selectAnalysisWriteIndex must block on analysisReadCnt progress instead of busy-spinning')
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/abrEncApp.cpp': '\n'.join((
-                    'void PassEncoder::copyInfo(x265_analysis_data * src)',
-                    '{',
-                    'int index = selectAnalysisWriteIndex(written);',
-                    'if (!m_parent->m_analysisBuffer || !m_parent->m_analysisBuffer[m_id])',
-                    '{',
-                    '}',
-                    '}',
-                    'int PassEncoder::selectAnalysisWriteIndex(uint32_t written)',
-                    '{',
-                    'while (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    if (read == write)',
-                    '    {',
-                    '        break;',
-                    '    }',
-                    '    if (!emptyIdxFound && m_threadActive.load())',
-                    '    {',
-                    '        int prevReadCnt = m_parent->m_analysisReadCnt[m_id].get();',
-                    '        m_parent->m_analysisReadCnt[m_id].waitForChange(prevReadCnt);',
-                    '    }',
-                    '}',
-                    'if (!emptyIdxFound && overwrite)',
-                    '{',
-                    '    x265_log(m_param, X265_LOG_ERROR, "Timed out waiting for reusable analysis queue slot for encoder %u\\n", m_id);',
-                    '}',
-                    '}',
-                )) + '\n',
-            },
-        )
-        expect_fail(run_checker(root), 'PassEncoder::copyInfo must stop immediately when selectAnalysisWriteIndex fails')
+        for source, expected in cases:
+            write_targets(root, {target: source})
+            expect_fail(run_checker(root), expected)
 
     print('ABR analysis slot wait guard tests passed')
 

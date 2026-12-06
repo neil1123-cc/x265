@@ -16,8 +16,8 @@ REQUIRED_CPP_SNIPPETS = (
     'auto handleInputWorkerStartFailure = [&](const char* threadName, std::atomic<bool>& workerActive)',
     'if (!start())',
     'm_inputOver.store(true);',
-    'm_parent->m_numActiveEncodes.decr();',
-    'm_parent->m_picWriteCnt[m_id].poke();',
+    'finishPass();',
+    'm_parent->abortQueues();',
     'return false;',
 )
 REQUIRED_H_SNIPPETS = (
@@ -53,10 +53,10 @@ def check_repo(repo_root):
             failures.append((TARGET.as_posix(), 0, 'AbrEncoder ctor must guard missing/failed dependency passes before starting later ABR threads'))
 
         pass_start_pos = text.find('if (!start())')
-        pass_decr_pos = text.find('m_parent->m_numActiveEncodes.decr();', pass_start_pos if pass_start_pos != -1 else 0)
-        reader_start_pos = text.find('if (!m_reader->start())', pass_decr_pos if pass_decr_pos != -1 else 0)
+        pass_finish_pos = text.find('finishPass();', pass_start_pos if pass_start_pos != -1 else 0)
+        reader_start_pos = text.find('if (!m_reader->start())', pass_finish_pos if pass_finish_pos != -1 else 0)
         scaler_start_pos = text.find('if (!m_scaler->start())', reader_start_pos if reader_start_pos != -1 else 0)
-        if -1 in (pass_start_pos, pass_decr_pos, reader_start_pos, scaler_start_pos) or not (pass_start_pos < pass_decr_pos < reader_start_pos < scaler_start_pos):
+        if -1 in (pass_start_pos, pass_finish_pos, reader_start_pos, scaler_start_pos) or not (pass_start_pos < pass_finish_pos < reader_start_pos < scaler_start_pos):
             failures.append((TARGET.as_posix(), 0, 'PassEncoder::startThreads must handle pass, reader, and scaler start failures in order'))
 
     header_path = repo_root / HEADER

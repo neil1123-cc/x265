@@ -29,6 +29,7 @@
 #include "param.h"
 #include "input/input.h"
 #include "output/output.h"
+#include "output/staging.h"
 #include "output/reconplay.h"
 #include "filters/filters.h"
 
@@ -562,6 +563,11 @@ static inline bool rejectCliExitRequest(int argc, char** argv, const char* conte
         char* inputfn[MAX_VIEWS];
         char* vf;
         std::vector<Filter*> filters;
+        InputFileInfo outputInfo;
+        std::string outputFileName;
+        std::string reconFileNames[MAX_LAYERS];
+        int reconBitDepth;
+        char* deferredLogFile;
 
         /* ABR ladder settings */
         bool isAbrLadderConfig;
@@ -620,11 +626,16 @@ static inline bool rejectCliExitRequest(int argc, char** argv, const char* conte
             argString = nullptr;
             stringPool = nullptr;
             vf = nullptr;
+            outputInfo = InputFileInfo{};
+            reconBitDepth = 0;
+            deferredLogFile = nullptr;
         }
 
         bool destroy();
         void printStatus(uint32_t frameNum);
         bool parse(int argc, char **argv);
+        bool openOutputs(OutputStaging* staging);
+        bool checkAuxiliaryOutputs(const OutputStaging& staging) const;
         bool parseZoneParam(int argc, char **argv, x265_param* globalParam, int zonefileCount);
         bool parseQPFile(x265_picture &pic_org);
         bool parseZoneFile();

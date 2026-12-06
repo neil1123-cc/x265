@@ -446,12 +446,11 @@ void Y4MInput::startReader()
 void Y4MInput::threadMain()
 {
     THREAD_NAME("Y4MRead", 0);
-    do
+    while (threadActive.load())
     {
         if (!populateFrameQueue())
             break;
     }
-    while (threadActive.load());
 
     threadActive.store(false);
     writeCount.poke();
@@ -460,6 +459,14 @@ bool Y4MInput::populateFrameQueue()
 {
     if (!ifs || std::ferror(ifs))
         return false;
+    /* wait for room in the ring buffer before starting the next read */
+    int written = writeCount.get();
+    int read = readCount.get();
+    while (threadActive.load() && written - read > QUEUE_SIZE - 2)
+        read = readCount.waitForChange(read, [this] { return !threadActive.load(); });
+    if (!threadActive.load())
+        return false;
+
     /* strip off the FRAME\n header */
     char hbuf[sizeof(header) + 1];
     size_t headerBytes = std::fread(hbuf, 1, sizeof(hbuf), ifs);
@@ -482,15 +489,6 @@ bool Y4MInput::populateFrameQueue()
             return false;
         }
     }
-    /* wait for room in the ring buffer */
-    int written = writeCount.get();
-    int read = readCount.get();
-    while (written - read > QUEUE_SIZE - 2)
-    {
-        read = readCount.waitForChange(read);
-        if (!threadActive.load())
-            return false;
-    }
     ProfileScopeEvent(frameRead);
     if (std::fread(buf[written % QUEUE_SIZE], framesize, 1, ifs) == 1)
     {
@@ -512,9 +510,8 @@ bool Y4MInput::readPicture(x265_picture& pic)
 
 #if ENABLE_THREADING
 
-    /* only wait if the read thread is still active */
-    while (threadActive.load() && read == written)
-        written = writeCount.waitForChange(written);
+    if (read == written)
+        written = writeCount.waitForChange(written, [this] { return !threadActive.load(); });
 
 #else
 

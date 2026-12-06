@@ -119,7 +119,6 @@ void RAWOutput::closeFile(int64_t, int64_t)
 {
     if (!ofs)
     {
-        b_fail = true;
         return;
     }
 

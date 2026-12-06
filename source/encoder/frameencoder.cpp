@@ -584,17 +584,8 @@ void FrameEncoder::compressFrame(int layer)
     m_frame[layer]->m_encData->m_frameStats.clear();
     m_sLayerId = layer;
 
-    if (m_param->rc.aqMode != X265_AQ_EDGE_BIASED && m_param->rc.aqMode != X265_AQ_EDGE && m_param->recursionSkipMode == EDGE_BASED_RSKIP)
-    {
-        int height = m_frame[layer]->m_fencPic->m_picHeight;
-        int width = m_frame[layer]->m_fencPic->m_picWidth;
-        intptr_t stride = m_frame[layer]->m_fencPic->m_stride;
-
-        if (!computeEdge(m_frame[layer]->m_edgeBitPic, m_frame[layer]->m_fencPic->m_picOrg[0], nullptr, stride, height, width, false, 1))
-        {
-            x265_log(m_param, X265_LOG_ERROR, " Failed to compute edge !");
-        }
-    }
+    if (m_param->recursionSkipMode == EDGE_BASED_RSKIP && !m_frame[layer]->ensureEdgeBitPic())
+        x265_log(m_param, X265_LOG_ERROR, " Failed to compute edge !");
 
     /* Emit access unit delimiter unless this is the first frame and the user is
      * not repeating headers (since AUD is supposed to be the first NAL in the access
