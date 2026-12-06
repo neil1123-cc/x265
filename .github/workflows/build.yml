@@ -973,6 +973,12 @@ jobs:
         build/all/test/TestBench.exe --testbench motion --nobench
         python x265/.github/scripts/check_ratecontrol_regressions.py --encoder build/all/x265.exe
 
+    - name: Console Interrupt Regressions
+      if: matrix.target_cpu == 'x86-64'
+      run: |
+        python x265/source/test/check_console_interrupt.py build/all/x265.exe --work-dir .tmp-console-interrupt
+        python x265/source/test/check_raw_input.py build/all/x265.exe --work-dir .tmp-raw-input
+
     - name: Package
       run: |
         mkdir dist

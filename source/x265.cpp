@@ -29,6 +29,9 @@
 #include "x265cli.h"
 #include "abrEncApp.h"
 #include "param.h"
+#ifdef ENABLE_VPYSYNTH
+#include "input/vpyprocess.h"
+#endif
 
 volatile int numErrorsDuringEncoding;
 
@@ -46,6 +49,8 @@ volatile int numErrorsDuringEncoding;
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <chrono>
+#include <thread>
 
 #include <string>
 #include <ostream>
@@ -68,10 +73,10 @@ static char orgConsoleTitle[CONSOLE_TITLE_SIZE] = "";
 static int get_argv_utf8(int *argc_ptr, char ***argv_ptr)
 {
     int ret = 0;
-    wchar_t **argv_utf16 = CommandLineToArgvW(GetCommandLineW(), argc_ptr);
+    int argc = 0;
+    wchar_t **argv_utf16 = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv_utf16)
     {
-        int argc = *argc_ptr;
         int offset = (argc + 1) * sizeof(char*);
         int size = offset;
 
@@ -87,6 +92,7 @@ static int get_argv_utf8(int *argc_ptr, char ***argv_ptr)
                 offset += WideCharToMultiByte(CP_UTF8, 0, argv_utf16[i], -1, argv[i], size - offset, nullptr, nullptr);
             }
             argv[argc] = nullptr;
+            *argc_ptr = argc;
             *argv_ptr = argv;
             ret = 1;
         }
@@ -438,123 +444,131 @@ static bool parseAbrConfig(FILE*& abrConfig, CLIOptions cliopt[], uint32_t numEn
         x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate staged ABR config state\n");
         return false;
     }
-    for (uint32_t i = 0; i < numEncodes; )
+    try
     {
-        stagedCliopt[i].stringPool = nullptr;
-        stagedCliopt[i].argString = nullptr;
-        stagedCliopt[i].orgArgv = nullptr;
-        if (std::fgets(line, sizeof(line), abrConfig) == nullptr)
+        for (uint32_t i = 0; i < numEncodes; )
         {
-            x265_log(nullptr, X265_LOG_ERROR, "Error reading ABR ladder configuration at line %d\n", lineNumber + 1);
-            return failAbrConfigParse(stagedCliopt, i);
+            stagedCliopt[i].stringPool = nullptr;
+            stagedCliopt[i].argString = nullptr;
+            stagedCliopt[i].orgArgv = nullptr;
+            if (std::fgets(line, sizeof(line), abrConfig) == nullptr)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Error reading ABR ladder configuration at line %d\n", lineNumber + 1);
+                return failAbrConfigParse(stagedCliopt, i);
+            }
+            lineNumber++;
+            if (!validateConfigFileLine(abrConfig, "ABR ladder config", lineNumber, line, sizeof(line)))
+                return failAbrConfigParse(stagedCliopt, i);
+            char* entry = line;
+            while (std::isspace((unsigned char)*entry))
+                entry++;
+            if (*entry == '#' || *entry == '\0' || (std::strcmp(entry, "\r\n") == 0) || (std::strcmp(entry, "\n") == 0))
+                continue;
+            int index = (int)std::strcspn(line, "\r\n");
+            line[index] = '\0';
+            argLine = entry;
+            char* start = argLine;
+            while (*start && !std::isspace((unsigned char)*start))
+                start++;
+            if (!*start)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Missing ABR CLI arguments at line %d\n", lineNumber);
+                return failAbrConfigParse(stagedCliopt, i + 1);
+            }
+            *start++ = '\0';
+
+            /* Parse CLI header to identify the ID of the load encode and the reuse level */
+            char *head[X265_HEAD_ENTRIES];
+            stagedCliopt[i].encId = i;
+            stagedCliopt[i].isAbrLadderConfig = true;
+            if (!parseAbrHeader(argLine, head, lineNumber))
+                return failAbrConfigParse(stagedCliopt, i + 1);
+
+            bool bError = false;
+            std::snprintf(stagedCliopt[i].encName, X265_MAX_STRING_SIZE, "%s", head[0]);
+            int loadLevel = 0;
+            bError = !parseAbrIntValue(head[1], loadLevel);
+            std::snprintf(stagedCliopt[i].reuseName, X265_MAX_STRING_SIZE, "%s", head[2]);
+            if (bError)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Invalid ABR CLI load level '%s' at line %d\n", head[1], lineNumber);
+                return failAbrConfigParse(stagedCliopt, i + 1);
+            }
+            stagedCliopt[i].loadLevel = loadLevel;
+
+            int extraArgc = 0;
+            size_t strPoolSize = 0;
+            if (!measureAbrConfigArgs(start, extraArgc, strPoolSize, lineNumber))
+                return failAbrConfigParse(stagedCliopt, i + 1);
+
+            const size_t argvCapacity = static_cast<size_t>(extraArgc) + 2;
+            const size_t strPoolCapacity = strPoolSize != 0 ? strPoolSize : 1;
+            char** argv = static_cast<char**>(std::malloc(argvCapacity * sizeof(char*)));
+            char* strPool = static_cast<char*>(std::malloc(strPoolCapacity));
+            if (!argv || !strPool)
+            {
+                std::free(argv);
+                std::free(strPool);
+                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate ABR config argument buffers at line %d\n", lineNumber);
+                return failAbrConfigParse(stagedCliopt, i + 1);
+            }
+
+            stagedCliopt[i].stringPool = strPool;
+            stagedCliopt[i].argString = argv;
+
+            int argc = 0;
+            argv[argc++] = programName;
+            if (!copyAbrConfigArgs(start, argv, extraArgc + 2, strPool, strPoolSize, argc, lineNumber))
+                return failAbrConfigParse(stagedCliopt, i + 1);
+            if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))
+                return failAbrConfigParse(stagedCliopt, i + 1);
+            stagedCliopt[i].argCnt = argc;
+            i++;
         }
-        lineNumber++;
-        if (!validateConfigFileLine(abrConfig, "ABR ladder config", lineNumber, line, sizeof(line)))
-            return failAbrConfigParse(stagedCliopt, i);
-        char* entry = line;
-        while (std::isspace((unsigned char)*entry))
-            entry++;
-        if (*entry == '#' || *entry == '\0' || (std::strcmp(entry, "\r\n") == 0) || (std::strcmp(entry, "\n") == 0))
-            continue;
-        int index = (int)std::strcspn(line, "\r\n");
-        line[index] = '\0';
-        argLine = entry;
-        char* start = argLine;
-        while (*start && !std::isspace((unsigned char)*start))
-            start++;
-        if (!*start)
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Missing ABR CLI arguments at line %d\n", lineNumber);
-            return failAbrConfigParse(stagedCliopt, i + 1);
-        }
-        *start++ = '\0';
 
-        /* Parse CLI header to identify the ID of the load encode and the reuse level */
-        char *head[X265_HEAD_ENTRIES];
-        stagedCliopt[i].encId = i;
-        stagedCliopt[i].isAbrLadderConfig = true;
-        if (!parseAbrHeader(argLine, head, lineNumber))
-            return failAbrConfigParse(stagedCliopt, i + 1);
-
-        bool bError = false;
-        std::snprintf(stagedCliopt[i].encName, X265_MAX_STRING_SIZE, "%s", head[0]);
-        int loadLevel = 0;
-        bError = !parseAbrIntValue(head[1], loadLevel);
-        std::snprintf(stagedCliopt[i].reuseName, X265_MAX_STRING_SIZE, "%s", head[2]);
-        if (bError)
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Invalid ABR CLI load level '%s' at line %d\n", head[1], lineNumber);
-            return failAbrConfigParse(stagedCliopt, i + 1);
-        }
-        stagedCliopt[i].loadLevel = loadLevel;
-
-        int extraArgc = 0;
-        size_t strPoolSize = 0;
-        if (!measureAbrConfigArgs(start, extraArgc, strPoolSize, lineNumber))
-            return failAbrConfigParse(stagedCliopt, i + 1);
-
-        const size_t argvCapacity = static_cast<size_t>(extraArgc) + 2;
-        const size_t strPoolCapacity = strPoolSize != 0 ? strPoolSize : 1;
-        char** argv = static_cast<char**>(std::malloc(argvCapacity * sizeof(char*)));
-        char* strPool = static_cast<char*>(std::malloc(strPoolCapacity));
-        if (!argv || !strPool)
-        {
-            std::free(argv);
-            std::free(strPool);
-            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate ABR config argument buffers at line %d\n", lineNumber);
-            return failAbrConfigParse(stagedCliopt, i + 1);
-        }
-
-        stagedCliopt[i].stringPool = strPool;
-        stagedCliopt[i].argString = argv;
-
-        int argc = 0;
-        argv[argc++] = programName;
-        if (!copyAbrConfigArgs(start, argv, extraArgc + 2, strPool, strPoolSize, argc, lineNumber))
-            return failAbrConfigParse(stagedCliopt, i + 1);
-        if (rejectCliExitRequest(argc, argv, "ABR CLI arguments", lineNumber))
-            return failAbrConfigParse(stagedCliopt, i + 1);
-        stagedCliopt[i].argCnt = argc;
-        i++;
-    }
-
-    // Validate all headers and references before CLI parsing can open output files.
-    if (!setRefContext(stagedCliopt, numEncodes))
-        return failAbrConfigParse(stagedCliopt, numEncodes);
-
-    // Recover before parsers open inputs that an interrupted transaction may have replaced.
-    std::vector<std::string> outputPaths;
-    for (uint32_t i = 0; i < numEncodes; i++)
-        if (!collectAbrOutputPaths(stagedCliopt[i], outputPaths))
+        // Validate all headers and references before CLI parsing can open output files.
+        if (!setRefContext(stagedCliopt, numEncodes))
             return failAbrConfigParse(stagedCliopt, numEncodes);
-    bool configCloseFailed = std::ferror(abrConfig) != 0;
-    if (std::fclose(abrConfig))
-        configCloseFailed = true;
-    abrConfig = nullptr;
-    if (configCloseFailed)
-    {
-        x265_log(nullptr, X265_LOG_ERROR, "Unable to close ABR ladder config before output recovery\n");
-        return failAbrConfigParse(stagedCliopt, numEncodes);
-    }
-    if (!staging.begin(outputPaths))
-        return failAbrConfigParse(stagedCliopt, numEncodes);
-    for (uint32_t i = 0; i < numEncodes; i++)
-    {
-        if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))
-            return failAbrConfigParse(stagedCliopt, numEncodes);
-        if (stagedCliopt[i].parseExitCode >= 0)
+
+        // Recover before parsers open inputs that an interrupted transaction may have replaced.
+        std::vector<std::string> outputPaths;
+        for (uint32_t i = 0; i < numEncodes; i++)
+            if (!collectAbrOutputPaths(stagedCliopt[i], outputPaths))
+                return failAbrConfigParse(stagedCliopt, numEncodes);
+        bool configCloseFailed = std::ferror(abrConfig) != 0;
+        if (std::fclose(abrConfig))
+            configCloseFailed = true;
+        abrConfig = nullptr;
+        if (configCloseFailed)
         {
-            x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\n",
-                stagedCliopt[i].encName);
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to close ABR ladder config before output recovery\n");
             return failAbrConfigParse(stagedCliopt, numEncodes);
         }
-        if (i)
-            stagedCliopt[i].enableScaler = shouldEnableAbrScaler(stagedCliopt[i - 1], stagedCliopt[i]);
+        if (!staging.begin(outputPaths))
+            return failAbrConfigParse(stagedCliopt, numEncodes);
+        for (uint32_t i = 0; i < numEncodes; i++)
+        {
+            if (stagedCliopt[i].parse(stagedCliopt[i].argCnt, stagedCliopt[i].argString))
+                return failAbrConfigParse(stagedCliopt, numEncodes);
+            if (stagedCliopt[i].parseExitCode >= 0)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "ABR CLI arguments for encode (%s) cannot trigger CLI exit handling\n",
+                    stagedCliopt[i].encName);
+                return failAbrConfigParse(stagedCliopt, numEncodes);
+            }
+            if (i)
+                stagedCliopt[i].enableScaler = shouldEnableAbrScaler(stagedCliopt[i - 1], stagedCliopt[i]);
+        }
+        for (uint32_t i = 0; i < numEncodes; i++)
+            std::swap(cliopt[i], stagedCliopt[i]);
+        delete[] stagedCliopt;
+        return true;
     }
-    for (uint32_t i = 0; i < numEncodes; i++)
-        std::swap(cliopt[i], stagedCliopt[i]);
-    delete[] stagedCliopt;
-    return true;
+    catch (...)
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "Unable to prepare ABR configuration\n");
+        return failAbrConfigParse(stagedCliopt, numEncodes);
+    }
 }
 
 static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes)
@@ -639,12 +653,13 @@ static bool setRefContext(CLIOptions cliopt[], uint32_t numEncodes)
  * 0 - encode successful
  * 1 - unable to parse command line
  * 2 - unable to open encoder
- * 3 - unable to generate stream headers
+ * 3 - unable to write, finalize or publish outputs
  * 4 - encoder abort */
 
 int main(int argc, char **argv)
 {
     int ret = 0;
+    AbrEncoder::installSignalHandler();
 #if HAVE_VLD
     // This uses Microsoft's proprietary WCHAR type, but this only builds on Windows to start with
     VLDSetReportOptions(VLD_OPT_REPORT_TO_DEBUGGER | VLD_OPT_REPORT_TO_FILE, L"x265_leaks.txt");
@@ -656,144 +671,175 @@ int main(int argc, char **argv)
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED);
 #if _WIN32
     char** orgArgv = argv;
-    get_argv_utf8(&argc, &argv);
 #endif
 
     uint32_t numEncodes = 1;
     FILE *abrConfig = nullptr;
-    bool isCliExitRequest = hasCliExitRequest(argc, argv);
-    bool isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);
+    bool isAbrLadder = false;
     CLIOptions* cliopt = nullptr;
     AbrEncoder* abrEnc = nullptr;
     OutputStaging stagedOutputs;
 
-    if (isAbrLadder && !abrConfig)
+    try
     {
-        ret = 1;
-        goto cleanup;
-    }
-
-    if (isAbrLadder)
-    {
-        if (!getNumAbrEncodes(abrConfig, numEncodes))
+#if _WIN32
+        if (!get_argv_utf8(&argc, &argv))
         {
-            ret = 1;
-            goto cleanup;
-        }
-        if (!numEncodes)
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "ABR ladder config contains no valid encode entries\n");
-            ret = 1;
-            goto cleanup;
-        }
-    }
-
-    cliopt = new (std::nothrow) CLIOptions[numEncodes];
-    if (!cliopt)
-    {
-        x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate CLI options\n");
-        ret = 1;
-        goto cleanup;
-    }
-    cliopt[0].orgArgv = argv;
-    cliopt[0].argString = argv;
-
-    if (isAbrLadder)
-    {
-        if (!parseAbrConfig(abrConfig, cliopt, numEncodes, stagedOutputs))
-        {
-            ret = 1;
-            goto cleanup;
-        }
-    }
-    else if (cliopt[0].parse(argc, argv))
-    {
-        ret = 1;
-        goto cleanup;
-    }
-    else if (cliopt[0].parseExitCode >= 0)
-    {
-        ret = cliopt[0].parseExitCode;
-        goto cleanup;
-    }
-
-    for (uint32_t idx = 0; idx < numEncodes; idx++)
-    {
-        if (cliopt[idx].scenecutAwareQpConfig && !cliopt[idx].parseScenecutAwareQpConfig())
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Unable to parse scenecut aware qp config file \n");
-            ret = 1;
-            bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;
-            if (std::fclose(cliopt[idx].scenecutAwareQpConfig))
-                closeFailed = true;
-            if (closeFailed)
-                x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\n");
-            cliopt[idx].scenecutAwareQpConfig = nullptr;
-            goto cleanup;
-        }
-    }
-
-    if (!ret && isAbrLadder)
-    {
-        for (uint32_t idx = 0; idx < numEncodes; idx++)
-        {
-            if (cliopt[idx].openOutputs(&stagedOutputs))
-            {
-                ret = 3;
-                goto cleanup;
-            }
-        }
-        for (uint32_t idx = 0; idx < numEncodes; idx++)
-        {
-            if (!cliopt[idx].checkAuxiliaryOutputs(stagedOutputs))
-            {
-                ret = 3;
-                goto cleanup;
-            }
-        }
-        for (uint32_t idx = 0; idx < numEncodes; idx++)
-        {
-            cliopt[idx].param->logfn = cliopt[idx].deferredLogFile;
-            cliopt[idx].deferredLogFile = nullptr;
-        }
-    }
-
-    if (!ret)
-    {
-        abrEnc = new (std::nothrow) AbrEncoder(cliopt, numEncodes, ret);
-        if (!abrEnc)
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate ABR encoder\n");
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to convert command line to UTF-8\n");
             ret = 4;
             goto cleanup;
         }
-        int threadsActive = abrEnc->m_numActiveEncodes.get();
-        auto abortRequested = [&] { return abrEnc->m_abortQueues.load(); };
-        while (!ret && (threadsActive || abortRequested()))
+#endif
+#ifdef ENABLE_VPYSYNTH
+        ret = runVPYWorker(argc, argv);
+#else
+        ret = -1;
+#endif
+        bool isCliExitRequest = ret >= 0 || hasCliExitRequest(argc, argv);
+        isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);
+        if (ret >= 0)
+            goto cleanup;
+        ret = 0;
+        if (isAbrLadder && !abrConfig)
         {
-            threadsActive = abrEnc->m_numActiveEncodes.waitForChange(threadsActive, abortRequested);
+            ret = 1;
+            goto cleanup;
+        }
+
+        if (isAbrLadder)
+        {
+            if (!getNumAbrEncodes(abrConfig, numEncodes))
+            {
+                ret = 1;
+                goto cleanup;
+            }
+            if (!numEncodes)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "ABR ladder config contains no valid encode entries\n");
+                ret = 1;
+                goto cleanup;
+            }
+        }
+
+        cliopt = new (std::nothrow) CLIOptions[numEncodes];
+        if (!cliopt)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate CLI options\n");
+            ret = 4;
+            goto cleanup;
+        }
+        cliopt[0].orgArgv = argv;
+        cliopt[0].argString = argv;
+
+        if (isAbrLadder)
+        {
+            if (!parseAbrConfig(abrConfig, cliopt, numEncodes, stagedOutputs))
+            {
+                ret = 1;
+                goto cleanup;
+            }
+        }
+        else if (cliopt[0].parse(argc, argv))
+        {
+            ret = 1;
+            goto cleanup;
+        }
+        else if (cliopt[0].parseExitCode >= 0)
+        {
+            ret = cliopt[0].parseExitCode;
+            goto cleanup;
+        }
+
+        for (uint32_t idx = 0; idx < numEncodes; idx++)
+        {
+            if (cliopt[idx].scenecutAwareQpConfig && !cliopt[idx].parseScenecutAwareQpConfig())
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Unable to parse scenecut aware qp config file \n");
+                ret = 1;
+                bool closeFailed = std::ferror(cliopt[idx].scenecutAwareQpConfig) != 0;
+                if (std::fclose(cliopt[idx].scenecutAwareQpConfig))
+                    closeFailed = true;
+                if (closeFailed)
+                    x265_log(nullptr, X265_LOG_WARNING, "Unable to close scenecut aware qp config file after parse failure\n");
+                cliopt[idx].scenecutAwareQpConfig = nullptr;
+                goto cleanup;
+            }
+        }
+
+        if (!ret && isAbrLadder)
+        {
             for (uint32_t idx = 0; idx < numEncodes; idx++)
             {
-                if (!abrEnc->m_passEnc[idx])
+                if (cliopt[idx].openOutputs(&stagedOutputs))
                 {
-                    if (isAbrLadder)
-                        x265_log(nullptr, X265_LOG_INFO, "Error generating ABR-ladder \n");
-                    ret = 4;
-                    threadsActive = 0;
-                    break;
-                }
-                if (abrEnc->m_passEnc[idx]->m_ret)
-                {
-                    if (isAbrLadder)
-                        x265_log(nullptr, X265_LOG_INFO, "Error generating ABR-ladder \n");
-                    ret = abrEnc->m_passEnc[idx]->m_ret;
-                    threadsActive = 0;
-                    break;
+                    ret = 3;
+                    goto cleanup;
                 }
             }
-            if (abortRequested())
-                break;
+            for (uint32_t idx = 0; idx < numEncodes; idx++)
+            {
+                if (!cliopt[idx].checkAuxiliaryOutputs(stagedOutputs))
+                {
+                    ret = 3;
+                    goto cleanup;
+                }
+            }
         }
+
+        if (!ret && isAbrLadder)
+        {
+            for (uint32_t idx = 0; idx < numEncodes; idx++)
+            {
+                cliopt[idx].param->logfn = cliopt[idx].deferredLogFile;
+                cliopt[idx].deferredLogFile = nullptr;
+            }
+        }
+
+        if (!ret)
+        {
+            abrEnc = new AbrEncoder(cliopt, numEncodes, ret);
+            int threadsActive = abrEnc->m_numActiveEncodes.get();
+            auto abortRequested = [&] { return abrEnc->m_abortQueues.load(); };
+            while (!ret && (threadsActive || abortRequested()))
+            {
+                // Signal handlers cannot wake condition variables; observe the flag on the main thread.
+                if (AbrEncoder::isInterrupted())
+                {
+                    abrEnc->abortQueues();
+                    ret = 4;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                threadsActive = abrEnc->m_numActiveEncodes.get();
+                for (uint32_t idx = 0; idx < numEncodes; idx++)
+                {
+                    if (!abrEnc->m_passEnc[idx])
+                    {
+                        if (isAbrLadder)
+                            x265_log(nullptr, X265_LOG_INFO, "Error generating ABR-ladder \n");
+                        ret = 4;
+                        threadsActive = 0;
+                        break;
+                    }
+                    if (abrEnc->m_passEnc[idx]->m_ret)
+                    {
+                        if (isAbrLadder)
+                            x265_log(nullptr, X265_LOG_INFO, "Error generating ABR-ladder \n");
+                        ret = abrEnc->m_passEnc[idx]->m_ret;
+                        threadsActive = 0;
+                        break;
+                    }
+                }
+                if (abortRequested())
+                    break;
+            }
+        }
+
+    }
+    catch (...)
+    {
+        x265_log(nullptr, X265_LOG_ERROR, "Unable to complete CLI setup or encoding\n");
+        ret = 4;
     }
 
 cleanup:
@@ -811,7 +857,7 @@ cleanup:
     {
         if (!ret && abrEnc->m_abortQueues.load())
             ret = 4;
-        abrEnc->destroy();
+        abrEnc->destroy(ret);
         delete abrEnc;
     }
 
@@ -827,6 +873,8 @@ cleanup:
 
     delete[] cliopt;
 
+    if (AbrEncoder::isInterrupted())
+        ret = 4;
     if (!ret && numErrorsDuringEncoding > 0)
         ret = 1;
 

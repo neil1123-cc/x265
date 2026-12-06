@@ -40,10 +40,21 @@ using namespace X265_NS;
 
 /* Ctrl-C handler */
 static AtomicBool b_ctrl_c /* = 0 */;
+static_assert(AtomicBool::is_always_lock_free, "Ctrl-C handler requires lock-free state");
+#ifdef _WIN32
+static BOOL WINAPI console_ctrl_handler(DWORD event)
+{
+    if (event != CTRL_C_EVENT)
+        return FALSE;
+    b_ctrl_c = true;
+    return TRUE;
+}
+#else
 static void sigint_handler(int)
 {
     b_ctrl_c = true;
 }
+#endif
 
 namespace X265_NS {
     // private namespace
@@ -99,103 +110,112 @@ namespace X265_NS {
         m_analysisReadCnt = nullptr;
         m_analysisWrite = nullptr;
         m_analysisRead = nullptr;
-        m_passEnc = X265_MALLOC(PassEncoder*, m_numEncodes);
-        if (!m_passEnc)
+        try
         {
-            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for ABR pass list\n");
-            m_numActiveEncodes.set(0);
-            ret = 4;
-            return;
-        }
-        std::fill_n(m_passEnc, m_numEncodes, nullptr);
-        m_param = X265_MALLOC(x265_param, m_numEncodes);
-        if (!m_param)
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for ABR parameter list\n");
-            m_numActiveEncodes.set(0);
-            ret = 4;
-            return;
-        }
-        std::fill_n(m_param, m_numEncodes, x265_param{});
-
-        for (uint8_t i = 0; i < m_numEncodes; i++)
-        {
-            m_passEnc[i] = new (std::nothrow) PassEncoder(i, cliopt[i], this);
-            if (!m_passEnc[i])
+            m_passEnc = X265_MALLOC(PassEncoder*, m_numEncodes);
+            if (!m_passEnc)
             {
-                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for passEncoder\n");
+                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for ABR pass list\n");
+                m_numActiveEncodes.set(0);
                 ret = 4;
-                m_numActiveEncodes.decr();
-                continue;
+                return;
             }
-            m_passEnc[i]->init(ret);
-            if (m_passEnc[i]->m_ret)
+            std::fill_n(m_passEnc, m_numEncodes, nullptr);
+            m_param = X265_MALLOC(x265_param, m_numEncodes);
+            if (!m_param)
             {
-                if (!ret)
-                    ret = m_passEnc[i]->m_ret;
-                m_numActiveEncodes.decr();
+                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for ABR parameter list\n");
+                m_numActiveEncodes.set(0);
+                ret = 4;
+                return;
             }
-        }
+            std::fill_n(m_param, m_numEncodes, x265_param{});
 
-        if (ret)
-        {
-            m_numActiveEncodes.set(0);
-            return;
-        }
-
-        PassEncoder *primaryPass = (m_numEncodes && m_passEnc) ? m_passEnc[0] : nullptr;
-        x265_param *primaryParam = primaryPass ? primaryPass->m_param : nullptr;
-        if (!primaryParam)
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Missing primary ABR parameters\n");
-            m_numActiveEncodes.set(0);
-            ret = 4;
-            return;
-        }
-
-        m_numInputViews = primaryParam->numViews > 1 ? getConfiguredViewCount(*primaryParam) : 0;
-        if (!allocBuffers())
-        {
-            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for buffers\n");
-            m_numActiveEncodes.set(0);
-            ret = 4;
-            return;
-        }
-
-        /* start passEncoder worker threads */
-        for (uint8_t pass = 0; pass < m_numEncodes; pass++)
-        {
-            if (!m_passEnc[pass])
-                continue;
-
-            if (m_passEnc[pass]->m_ret)
-                continue;
-
-            if (m_abortQueues.load())
+            for (uint8_t i = 0; i < m_numEncodes; i++)
             {
-                m_numActiveEncodes.decr();
-                continue;
-            }
-
-            if (usesAbrScalerMode(m_passEnc[pass]->m_cliopt, pass))
-            {
-                PassEncoder *srcPass = m_passEnc[pass - 1];
-                if (!srcPass || srcPass->m_ret)
+                m_passEnc[i] = new PassEncoder(i, cliopt[i], this);
+                if (!m_passEnc[i])
                 {
-                    m_passEnc[pass]->m_ret = srcPass ? srcPass->m_ret.load() : 4;
-                    if (!ret)
-                        ret = m_passEnc[pass]->m_ret;
-                    abortQueues();
+                    x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for passEncoder\n");
+                    ret = 4;
                     m_numActiveEncodes.decr();
                     continue;
                 }
+                m_passEnc[i]->init(ret);
+                if (m_passEnc[i]->m_ret)
+                {
+                    if (!ret)
+                        ret = m_passEnc[i]->m_ret;
+                    m_numActiveEncodes.decr();
+                }
             }
 
-            if (!m_passEnc[pass]->m_ret && !m_passEnc[pass]->startThreads() && !ret)
+            if (ret)
             {
-                const int startError = m_passEnc[pass]->m_ret.load();
-                ret = startError ? startError : 4;
+                m_numActiveEncodes.set(0);
+                return;
             }
+
+            PassEncoder *primaryPass = (m_numEncodes && m_passEnc) ? m_passEnc[0] : nullptr;
+            x265_param *primaryParam = primaryPass ? primaryPass->m_param : nullptr;
+            if (!primaryParam)
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Missing primary ABR parameters\n");
+                m_numActiveEncodes.set(0);
+                ret = 4;
+                return;
+            }
+
+            m_numInputViews = primaryParam->numViews > 1 ? getConfiguredViewCount(*primaryParam) : 0;
+            if (!allocBuffers())
+            {
+                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate memory for buffers\n");
+                m_numActiveEncodes.set(0);
+                ret = 4;
+                return;
+            }
+
+            /* start passEncoder worker threads */
+            for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+            {
+                if (!m_passEnc[pass])
+                    continue;
+
+                if (m_passEnc[pass]->m_ret)
+                    continue;
+
+                if (m_abortQueues.load())
+                {
+                    m_numActiveEncodes.decr();
+                    continue;
+                }
+
+                if (usesAbrScalerMode(m_passEnc[pass]->m_cliopt, pass))
+                {
+                    PassEncoder *srcPass = m_passEnc[pass - 1];
+                    if (!srcPass || srcPass->m_ret)
+                    {
+                        m_passEnc[pass]->m_ret = srcPass ? srcPass->m_ret.load() : 4;
+                        if (!ret)
+                            ret = m_passEnc[pass]->m_ret;
+                        abortQueues();
+                        m_numActiveEncodes.decr();
+                        continue;
+                    }
+                }
+
+                if (!m_passEnc[pass]->m_ret && !m_passEnc[pass]->startThreads() && !ret)
+                {
+                    const int startError = m_passEnc[pass]->m_ret.load();
+                    ret = startError ? startError : 4;
+                }
+            }
+        }
+        catch (...)
+        {
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to initialize ABR encoders\n");
+            ret = 4;
+            abortQueues();
         }
     }
 
@@ -396,6 +416,10 @@ namespace X265_NS {
             return;
         for (uint8_t pass = 0; pass < m_numEncodes; pass++)
         {
+            if (m_passEnc && m_passEnc[pass])
+                for (int view = 0; view < MAX_VIEWS; view++)
+                    if (m_passEnc[pass]->m_input[view])
+                        m_passEnc[pass]->m_input[view]->stopReader();
             if (m_picWriteCnt)
                 m_picWriteCnt[pass].poke();
             if (m_analysisWriteCnt)
@@ -409,14 +433,42 @@ namespace X265_NS {
         m_numActiveEncodes.poke();
     }
 
+    void AbrEncoder::installSignalHandler()
+    {
+#ifdef _WIN32
+        // The CRT resets SIGINT after one event, bypassing cleanup on a second Ctrl-C.
+        if (!SetConsoleCtrlHandler(console_ctrl_handler, TRUE))
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to register CTRL+C handler: %lu\n", GetLastError());
+#else
+        if (signal(SIGINT, sigint_handler) == SIG_ERR)
+            x265_log(nullptr, X265_LOG_ERROR, "Unable to register CTRL+C handler: %s\n", strerror(errno));
+#endif
+    }
+
     bool AbrEncoder::isInterrupted()
     {
         return b_ctrl_c;
     }
 
-    void AbrEncoder::destroy()
+    void AbrEncoder::destroy(int& result)
     {
         abortQueues();
+        for (uint8_t pass = 0; pass < m_numEncodes; pass++)
+        {
+            PassEncoder* enc = m_passEnc ? m_passEnc[pass] : nullptr;
+            if (!enc)
+                continue;
+            enc->stop();
+            if (enc->m_reader)
+                enc->m_reader->stop();
+            if (enc->m_scaler)
+                enc->m_scaler->stop();
+            if (!result && enc->m_ret)
+                result = enc->m_ret;
+            for (int layer = 0; layer < MAX_LAYERS; layer++)
+                if (enc->m_cliopt.recon[layer] && !enc->m_cliopt.recon[layer]->finalize() && !result)
+                    result = 3;
+        }
         for (uint8_t pass = 0; pass < m_numEncodes; pass++)
             if (m_passEnc && m_passEnc[pass])
                 m_passEnc[pass]->destroy();
@@ -1428,396 +1480,411 @@ ret:
                 if (m_parent && m_parent->m_clioptArray)
                     m_parent->m_clioptArray[m_id].dolbyVisionRpu = nullptr;
             };
-            if (m_cliopt.reconPlayCmd)
+            try
             {
-                reconPlay = new (std::nothrow) ReconPlay(m_cliopt.reconPlayCmd, *m_param);
-                if (!reconPlay)
+                if (m_cliopt.reconPlayCmd)
                 {
-                    x265_log(m_param, X265_LOG_ERROR, "Unable to allocate recon playback helper in %s\n",
+                    reconPlay = new (std::nothrow) ReconPlay(m_cliopt.reconPlayCmd, *m_param);
+                    if (!reconPlay)
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "Unable to allocate recon playback helper in %s\n",
+                            m_cliopt.encName[0] ? m_cliopt.encName : "x265");
+                        m_ret = 4;
+                        goto fail;
+                    }
+                }
+
+                for (int view = 0; view < viewCount; view++)
+                    pic_in[view] = &pic_orig[view];
+                /* Allocate recon picture if analysis save/load is enabled */
+                pts_queue = m_cliopt.output->needPTS() ? new (std::nothrow) std::priority_queue<int64_t>() : nullptr;
+                if (m_cliopt.output->needPTS() && !pts_queue)
+                {
+                    x265_log(m_param, X265_LOG_ERROR, "Unable to allocate PTS queue in %s\n",
                         m_cliopt.encName[0] ? m_cliopt.encName : "x265");
                     m_ret = 4;
                     goto fail;
                 }
-            }
+                hasReconOutput = m_cliopt.recon[0] != nullptr;
+                hasAnalysisData = std::strlen(m_param->analysisSave) != 0 || std::strlen(m_param->analysisLoad) != 0;
+                needsPtsQueue = pts_queue != nullptr;
+                hasReconPlay = reconPlay != nullptr;
+                hasCsvLog = m_param->csvLogLevel != 0;
+                needsReconPicture = hasReconOutput || hasAnalysisData || needsPtsQueue || hasReconPlay || hasCsvLog;
+                pic_recon = needsReconPicture ? pic_out : nullptr;
 
-            if (signal(SIGINT, sigint_handler) == SIG_ERR)
-                x265_log(m_param, X265_LOG_ERROR, "Unable to register CTRL+C handler: %s in %s\n",
-                    strerror(errno), profileName);
-
-            for (int view = 0; view < viewCount; view++)
-                pic_in[view] = &pic_orig[view];
-            /* Allocate recon picture if analysis save/load is enabled */
-            pts_queue = m_cliopt.output->needPTS() ? new (std::nothrow) std::priority_queue<int64_t>() : nullptr;
-            if (m_cliopt.output->needPTS() && !pts_queue)
-            {
-                x265_log(m_param, X265_LOG_ERROR, "Unable to allocate PTS queue in %s\n",
-                    m_cliopt.encName[0] ? m_cliopt.encName : "x265");
-                m_ret = 4;
-                goto fail;
-            }
-            hasReconOutput = m_cliopt.recon[0] != nullptr;
-            hasAnalysisData = std::strlen(m_param->analysisSave) != 0 || std::strlen(m_param->analysisLoad) != 0;
-            needsPtsQueue = pts_queue != nullptr;
-            hasReconPlay = reconPlay != nullptr;
-            hasCsvLog = m_param->csvLogLevel != 0;
-            needsReconPicture = hasReconOutput || hasAnalysisData || needsPtsQueue || hasReconPlay || hasCsvLog;
-            pic_recon = needsReconPicture ? pic_out : nullptr;
-
-            if (m_param->numViews > 1 && m_param->bField && m_param->interlaceMode)
-            {
-                x265_log(m_param, X265_LOG_ERROR, "Multiview field/interlace encoding is not supported in %s\n",
-                    profileName);
-                m_ret = 4;
-                goto fail;
-            }
-
-            if (!m_param->bRepeatHeaders && !m_param->bEnableSvtHevc)
-            {
-                if (api->encoder_headers(m_encoder, &p_nal, &nal) < 0)
+                if (m_param->numViews > 1 && m_param->bField && m_param->interlaceMode)
                 {
-                    x265_log(m_param, X265_LOG_ERROR, "Failure generating stream headers in %s\n", profileName);
-                    m_ret = 3;
+                    x265_log(m_param, X265_LOG_ERROR, "Multiview field/interlace encoding is not supported in %s\n",
+                        profileName);
+                    m_ret = 4;
                     goto fail;
                 }
-                else
+
+                if (!m_param->bRepeatHeaders && !m_param->bEnableSvtHevc)
                 {
-                    m_cliopt.output->setPS(m_encoder);
-                    int headerBytes = m_cliopt.output->writeHeaders(p_nal, nal);
-                    if (headerBytes < 0)
+                    if (api->encoder_headers(m_encoder, &p_nal, &nal) < 0)
                     {
+                        x265_log(m_param, X265_LOG_ERROR, "Failure generating stream headers in %s\n", profileName);
                         m_ret = 3;
                         goto fail;
                     }
-                    m_cliopt.totalbytes += headerBytes;
-                }
-            }
-
-            for (int view = 0; view < viewCount; view++)
-            {
-                if (m_param->bField && m_param->interlaceMode)
-                {
-                    api->picture_init(m_param, &picField1);
-                    api->picture_init(m_param, &picField2);
-                    // return back the original height of input
-                    m_param->sourceHeight *= 2;
-                    api->picture_init(m_param, &pic_orig[view]);
-                }
-                else
-                    api->picture_init(m_param, &pic_orig[view]);
-            }
-
-            if (m_param->dolbyProfile && m_cliopt.dolbyVisionRpu)
-            {
-                if (m_param->bField && m_param->interlaceMode)
-                {
-                    fieldRpuPayloads[0] = X265_MALLOC(uint8_t, 1024);
-                    fieldRpuPayloads[1] = X265_MALLOC(uint8_t, 1024);
-                    if (!fieldRpuPayloads[0] || !fieldRpuPayloads[1])
+                    else
                     {
-                        x265_log(m_param, X265_LOG_ERROR, "Unable to allocate Dolby Vision RPU payload buffers for field input\n");
-                        m_ret = 4;
-                        goto fail;
+                        m_cliopt.output->setPS(m_encoder);
+                        int headerBytes = m_cliopt.output->writeHeaders(p_nal, nal);
+                        if (headerBytes < 0)
+                        {
+                            m_ret = 3;
+                            goto fail;
+                        }
+                        m_cliopt.totalbytes += headerBytes;
                     }
-                    picField1.rpu.payload = fieldRpuPayloads[0];
-                    picField2.rpu.payload = fieldRpuPayloads[1];
                 }
-                else
+
+                for (int view = 0; view < viewCount; view++)
+                {
+                    if (m_param->bField && m_param->interlaceMode)
+                    {
+                        api->picture_init(m_param, &picField1);
+                        api->picture_init(m_param, &picField2);
+                        // return back the original height of input
+                        m_param->sourceHeight *= 2;
+                        api->picture_init(m_param, &pic_orig[view]);
+                    }
+                    else
+                        api->picture_init(m_param, &pic_orig[view]);
+                }
+
+                if (m_param->dolbyProfile && m_cliopt.dolbyVisionRpu)
+                {
+                    if (m_param->bField && m_param->interlaceMode)
+                    {
+                        fieldRpuPayloads[0] = X265_MALLOC(uint8_t, 1024);
+                        fieldRpuPayloads[1] = X265_MALLOC(uint8_t, 1024);
+                        if (!fieldRpuPayloads[0] || !fieldRpuPayloads[1])
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "Unable to allocate Dolby Vision RPU payload buffers for field input\n");
+                            m_ret = 4;
+                            goto fail;
+                        }
+                        picField1.rpu.payload = fieldRpuPayloads[0];
+                        picField2.rpu.payload = fieldRpuPayloads[1];
+                    }
+                    else
+                    {
+                        for (int view = 0; view < viewCount; view++)
+                        {
+                            rpuPayloads[view] = X265_MALLOC(uint8_t, 1024);
+                            if (!rpuPayloads[view])
+                            {
+                                x265_log(m_param, X265_LOG_ERROR, "Unable to allocate Dolby Vision RPU payload buffer for view %d\n", view);
+                                m_ret = 4;
+                                goto fail;
+                            }
+                            pic_in[view]->rpu.payload = rpuPayloads[view];
+                        }
+                    }
+                    bDolbyVisionRPU = true;
+                }
+
+                if (m_cliopt.bDither)
+                {
+                    errorBuf = X265_MALLOC(int16_t, m_param->sourceWidth + 1);
+                    if (errorBuf)
+                        std::fill_n(errorBuf, m_param->sourceWidth + 1, int16_t(0));
+                    else
+                        m_cliopt.bDither = false;
+                }
+
+                if (m_cliopt.bProgress && m_param->bStylish)
+                {
+                    if (m_cliopt.framesToBeEncoded)
+                        std::fprintf(stderr, " %6s   %13s  %5s  %6s  %9s  %9s  %7s  %10s\n",
+                            "", "frames   ", "fps ", "kb/s ", "elapsed", "remain ", "size", "est.size");
+                    else
+                        std::fprintf(stderr, "%6s  %5s  %6s  %9s  %7s\n",
+                            "frames", "fps ", "kb/s ", "elapsed", "size");
+                }
+
+                // main encoder loop
+                while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())
                 {
                     for (int view = 0; view < viewCount; view++)
                     {
-                        rpuPayloads[view] = X265_MALLOC(uint8_t, 1024);
-                        if (!rpuPayloads[view])
+                        pic_in[view] = &pic_orig[view];
+                        pic_orig[view].poc = (m_param->bField && m_param->interlaceMode) ? inFrameCount * 2 : inFrameCount;
+                        if (m_cliopt.qpfile)
                         {
-                            x265_log(m_param, X265_LOG_ERROR, "Unable to allocate Dolby Vision RPU payload buffer for view %d\n", view);
-                            m_ret = 4;
-                            goto fail;
-                        }
-                        pic_in[view]->rpu.payload = rpuPayloads[view];
-                    }
-                }
-                bDolbyVisionRPU = true;
-            }
-
-            if (m_cliopt.bDither)
-            {
-                errorBuf = X265_MALLOC(int16_t, m_param->sourceWidth + 1);
-                if (errorBuf)
-                    std::fill_n(errorBuf, m_param->sourceWidth + 1, int16_t(0));
-                else
-                    m_cliopt.bDither = false;
-            }
-
-            if (m_cliopt.bProgress && m_param->bStylish)
-            {
-                if (m_cliopt.framesToBeEncoded)
-                    fprintf(stderr, " %6s   %13s  %5s  %6s  %9s  %9s  %7s  %10s\n",
-                        "", "frames   ", "fps ", "kb/s ", "elapsed", "remain ", "size", "est.size");
-                else
-                    fprintf(stderr, "%6s  %5s  %6s  %9s  %7s\n", "frames", "fps ", "kb/s ", "elapsed", "size");
-            }
-
-            // main encoder loop
-            while (pic_in[0] && !b_ctrl_c && !m_parent->m_abortQueues.load())
-            {
-                for (int view = 0; view < viewCount; view++)
-                {
-                    pic_in[view] = &pic_orig[view];
-                    pic_orig[view].poc = (m_param->bField && m_param->interlaceMode) ? inFrameCount * 2 : inFrameCount;
-                    if (m_cliopt.qpfile)
-                    {
-                        if (!m_cliopt.parseQPFile(pic_orig[view]))
-                        {
-                            x265_log(nullptr, X265_LOG_ERROR, "can't parse qpfile for frame %d in %s\n",
-                                pic_orig[view].poc, profileName);
-                            bool closeFailed = std::ferror(m_cliopt.qpfile) != 0;
-                            if (std::fclose(m_cliopt.qpfile))
-                                closeFailed = true;
-                            if (closeFailed)
-                                x265_log(m_param, X265_LOG_WARNING, "Unable to close qpfile after parse failure in %s\n",
-                                    profileName);
-                            m_cliopt.qpfile = nullptr;
-                            if (m_parent && m_parent->m_clioptArray)
-                                m_parent->m_clioptArray[m_id].qpfile = nullptr;
-                            m_ret = 1;
-                            goto fail;
-                        }
-                    }
-
-                    if (m_cliopt.framesToBeEncoded && inFrameCount >= m_cliopt.framesToBeEncoded)
-                        pic_in[view] = nullptr;
-                    else if (readPicture(pic_in[view], view)){
-                        if(view == viewCount - 1)
-                            inFrameCount++;
-                    }
-                    else if (m_ret || m_parent->m_abortQueues.load())
-                        goto fail;
-                    else
-                        pic_in[view] = nullptr;
-                    if (pic_in[view])
-                    {
-                        if (pic_in[view]->bitDepth > m_param->internalBitDepth && m_cliopt.bDither)
-                        {
-                            if (!m_cliopt.input[view])
+                            if (!m_cliopt.parseQPFile(pic_orig[view]))
                             {
-                                x265_log(m_param, X265_LOG_ERROR, "Missing dither input state for view %d in %s\n",
-                                    view, profileName);
-                                m_ret = 4;
+                                x265_log(nullptr, X265_LOG_ERROR, "can't parse qpfile for frame %d in %s\n",
+                                    pic_orig[view].poc, profileName);
+                                bool closeFailed = std::ferror(m_cliopt.qpfile) != 0;
+                                if (std::fclose(m_cliopt.qpfile))
+                                    closeFailed = true;
+                                if (closeFailed)
+                                    x265_log(m_param, X265_LOG_WARNING, "Unable to close qpfile after parse failure in %s\n",
+                                        profileName);
+                                m_cliopt.qpfile = nullptr;
+                                if (m_parent && m_parent->m_clioptArray)
+                                    m_parent->m_clioptArray[m_id].qpfile = nullptr;
+                                m_ret = 1;
                                 goto fail;
                             }
-                            x265_dither_image(pic_in[view], m_cliopt.input[view]->getWidth(), m_cliopt.input[view]->getHeight(), errorBuf, m_param->internalBitDepth);
-                            pic_in[view]->bitDepth = m_param->internalBitDepth;
                         }
-                        /* Overwrite PTS */
-                        pic_in[view]->pts = pic_in[view]->poc;
 
-                        // convert to field
-                        if (m_param->bField && m_param->interlaceMode)
+                        if (m_cliopt.framesToBeEncoded && inFrameCount >= m_cliopt.framesToBeEncoded)
+                            pic_in[view] = nullptr;
+                        else if (readPicture(pic_in[view], view)){
+                            if(view == viewCount - 1)
+                                inFrameCount++;
+                        }
+                        else if (m_ret || m_parent->m_abortQueues.load())
+                            goto fail;
+                        else
+                            pic_in[view] = nullptr;
+                        if (pic_in[view])
                         {
-                            int height = pic_in[view]->height >> 1;
-
-                            if (!fieldBuffersCreated)
+                            if (pic_in[view]->bitDepth > m_param->internalBitDepth && m_cliopt.bDither)
                             {
-                                inputPicNum = 2;
-                                picField1.fieldNum = 1;
-                                picField2.fieldNum = 2;
-
-                                picField1.bitDepth = picField2.bitDepth = pic_in[view]->bitDepth;
-                                picField1.colorSpace = picField2.colorSpace = pic_in[view]->colorSpace;
-                                picField1.height = picField2.height = pic_in[view]->height >> 1;
-                                picField1.framesize = picField2.framesize = pic_in[view]->framesize >> 1;
-
-                                size_t fieldFrameSize = (size_t)pic_in[view]->framesize >> 1;
-                                char* field1Buf = X265_MALLOC(char, fieldFrameSize);
-                                char* field2Buf = X265_MALLOC(char, fieldFrameSize);
-                                if (!field1Buf || !field2Buf)
+                                if (!m_cliopt.input[view])
                                 {
-                                    X265_FREE(field1Buf);
-                                    X265_FREE(field2Buf);
-                                    x265_log(m_param, X265_LOG_ERROR, "Unable to allocate field picture buffers for view %d in %s\n",
+                                    x265_log(m_param, X265_LOG_ERROR, "Missing dither input state for view %d in %s\n",
                                         view, profileName);
                                     m_ret = 4;
                                     goto fail;
                                 }
-
-                                uint64_t requiredFieldFrameSize = pic_in[view]->stride[0] *
-                                    (height >> x265_cli_csps[pic_in[view]->colorSpace].height[0]);
-                                for (int i = 1; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
-                                    requiredFieldFrameSize += pic_in[view]->stride[i] *
-                                        (height >> x265_cli_csps[pic_in[view]->colorSpace].height[i]);
-                                if (requiredFieldFrameSize != fieldFrameSize || requiredFieldFrameSize != picField1.framesize)
-                                {
-                                    X265_FREE(field1Buf);
-                                    X265_FREE(field2Buf);
-                                    x265_log(m_param, X265_LOG_ERROR, "Field picture layout mismatch for view %d in %s\n",
-                                        view, profileName);
-                                    m_ret = 4;
-                                    goto fail;
-                                }
-
-                                int stride = picField1.stride[0] = picField2.stride[0] = pic_in[view]->stride[0];
-                                uint64_t framesize = stride * (height >> x265_cli_csps[pic_in[view]->colorSpace].height[0]);
-                                picField1.planes[0] = field1Buf;
-                                picField2.planes[0] = field2Buf;
-                                for (int i = 1; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
-                                {
-                                    picField1.planes[i] = field1Buf + framesize;
-                                    picField2.planes[i] = field2Buf + framesize;
-
-                                    stride = picField1.stride[i] = picField2.stride[i] = pic_in[view]->stride[i];
-                                    framesize += (stride * (height >> x265_cli_csps[pic_in[view]->colorSpace].height[i]));
-                                }
-                                assert(framesize == requiredFieldFrameSize);
-                                fieldBuffersCreated = true;
+                                x265_dither_image(pic_in[view], m_cliopt.input[view]->getWidth(), m_cliopt.input[view]->getHeight(), errorBuf, m_param->internalBitDepth);
+                                pic_in[view]->bitDepth = m_param->internalBitDepth;
                             }
-                            else if (picField1.bitDepth != pic_in[view]->bitDepth ||
-                                picField1.colorSpace != pic_in[view]->colorSpace ||
-                                picField1.height != (pic_in[view]->height >> 1) ||
-                                picField1.framesize != (pic_in[view]->framesize >> 1))
-                            {
-                                x265_log(m_param, X265_LOG_ERROR, "Mismatched field buffer metadata for view %d in %s\n",
-                                    view, profileName);
-                                m_ret = 4;
-                                goto fail;
-                            }
-                            else
-                            {
-                                for (int i = 0; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
-                                {
-                                    if (picField1.stride[i] != pic_in[view]->stride[i] || picField2.stride[i] != pic_in[view]->stride[i])
-                                    {
-                                        x265_log(m_param, X265_LOG_ERROR, "Mismatched field buffer stride for view %d plane %d in %s\n",
-                                            view, i, profileName);
-                                        m_ret = 4;
-                                        goto fail;
-                                    }
-                                }
-                            }
+                            /* Overwrite PTS */
+                            pic_in[view]->pts = pic_in[view]->poc;
 
-                            picField1.pts = picField1.poc = pic_in[view]->poc;
-                            picField2.pts = picField2.poc = pic_in[view]->poc + 1;
-
-                            picField1.userSEI = picField2.userSEI = pic_in[view]->userSEI;
-
-                            //if (pic_in->userData)
-                            //{
-                            //    // Have to handle userData here
-                            //}
-
-                            if (pic_in[view]->framesize)
-                            {
-                                for (int i = 0; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
-                                {
-                                    if (!pic_in[view]->planes[i] || !picField1.planes[i] || !picField2.planes[i])
-                                    {
-                                        x265_log(m_param, X265_LOG_ERROR, "Missing field plane state for view %d plane %d in %s\n",
-                                            view, i, profileName);
-                                        m_ret = 4;
-                                        goto fail;
-                                    }
-                                    char* srcP1 = (char*)pic_in[view]->planes[i];
-                                    char* srcP2 = (char*)pic_in[view]->planes[i] + pic_in[view]->stride[i];
-                                    char* p1 = (char*)picField1.planes[i];
-                                    char* p2 = (char*)picField2.planes[i];
-
-                                    int stride = picField1.stride[i];
-
-                                    for (int y = 0; y < (height >> x265_cli_csps[pic_in[view]->colorSpace].height[i]); y++)
-                                    {
-                                        std::memcpy(p1, srcP1, stride);
-                                        std::memcpy(p2, srcP2, stride);
-                                        srcP1 += 2 * stride;
-                                        srcP2 += 2 * stride;
-                                        p1 += stride;
-                                        p2 += stride;
-                                    }
-                                }
-                            }
-                        }
-
-                        if (bDolbyVisionRPU)
-                        {
-
+                            // convert to field
                             if (m_param->bField && m_param->interlaceMode)
                             {
-                                if (m_cliopt.rpuParser(&picField1) > 0)
+                                int height = pic_in[view]->height >> 1;
+
+                                if (!fieldBuffersCreated)
                                 {
-                                    if (m_cliopt.dolbyVisionRpu && std::ferror(m_cliopt.dolbyVisionRpu))
-                                        failDolbyVisionRpu();
+                                    inputPicNum = 2;
+                                    picField1.fieldNum = 1;
+                                    picField2.fieldNum = 2;
+
+                                    picField1.bitDepth = picField2.bitDepth = pic_in[view]->bitDepth;
+                                    picField1.colorSpace = picField2.colorSpace = pic_in[view]->colorSpace;
+                                    picField1.height = picField2.height = pic_in[view]->height >> 1;
+                                    picField1.framesize = picField2.framesize = pic_in[view]->framesize >> 1;
+
+                                    size_t fieldFrameSize = (size_t)pic_in[view]->framesize >> 1;
+                                    char* field1Buf = X265_MALLOC(char, fieldFrameSize);
+                                    char* field2Buf = X265_MALLOC(char, fieldFrameSize);
+                                    if (!field1Buf || !field2Buf)
+                                    {
+                                        X265_FREE(field1Buf);
+                                        X265_FREE(field2Buf);
+                                        x265_log(m_param, X265_LOG_ERROR, "Unable to allocate field picture buffers for view %d in %s\n",
+                                            view, profileName);
+                                        m_ret = 4;
+                                        goto fail;
+                                    }
+
+                                    uint64_t requiredFieldFrameSize = pic_in[view]->stride[0] *
+                                        (height >> x265_cli_csps[pic_in[view]->colorSpace].height[0]);
+                                    for (int i = 1; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
+                                        requiredFieldFrameSize += pic_in[view]->stride[i] *
+                                            (height >> x265_cli_csps[pic_in[view]->colorSpace].height[i]);
+                                    if (requiredFieldFrameSize != fieldFrameSize || requiredFieldFrameSize != picField1.framesize)
+                                    {
+                                        X265_FREE(field1Buf);
+                                        X265_FREE(field2Buf);
+                                        x265_log(m_param, X265_LOG_ERROR, "Field picture layout mismatch for view %d in %s\n",
+                                            view, profileName);
+                                        m_ret = 4;
+                                        goto fail;
+                                    }
+
+                                    int stride = picField1.stride[0] = picField2.stride[0] = pic_in[view]->stride[0];
+                                    uint64_t framesize = stride * (height >> x265_cli_csps[pic_in[view]->colorSpace].height[0]);
+                                    picField1.planes[0] = field1Buf;
+                                    picField2.planes[0] = field2Buf;
+                                    for (int i = 1; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
+                                    {
+                                        picField1.planes[i] = field1Buf + framesize;
+                                        picField2.planes[i] = field2Buf + framesize;
+
+                                        stride = picField1.stride[i] = picField2.stride[i] = pic_in[view]->stride[i];
+                                        framesize += (stride * (height >> x265_cli_csps[pic_in[view]->colorSpace].height[i]));
+                                    }
+                                    assert(framesize == requiredFieldFrameSize);
+                                    fieldBuffersCreated = true;
+                                }
+                                else if (picField1.bitDepth != pic_in[view]->bitDepth ||
+                                    picField1.colorSpace != pic_in[view]->colorSpace ||
+                                    picField1.height != (pic_in[view]->height >> 1) ||
+                                    picField1.framesize != (pic_in[view]->framesize >> 1))
+                                {
+                                    x265_log(m_param, X265_LOG_ERROR, "Mismatched field buffer metadata for view %d in %s\n",
+                                        view, profileName);
                                     m_ret = 4;
                                     goto fail;
                                 }
-                                if (m_cliopt.rpuParser(&picField2) > 0)
+                                else
                                 {
-                                    if (m_cliopt.dolbyVisionRpu && std::ferror(m_cliopt.dolbyVisionRpu))
-                                        failDolbyVisionRpu();
-                                    m_ret = 4;
-                                    goto fail;
+                                    for (int i = 0; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
+                                    {
+                                        if (picField1.stride[i] != pic_in[view]->stride[i] || picField2.stride[i] != pic_in[view]->stride[i])
+                                        {
+                                            x265_log(m_param, X265_LOG_ERROR, "Mismatched field buffer stride for view %d plane %d in %s\n",
+                                                view, i, profileName);
+                                            m_ret = 4;
+                                            goto fail;
+                                        }
+                                    }
+                                }
+
+                                picField1.pts = picField1.poc = pic_in[view]->poc;
+                                picField2.pts = picField2.poc = pic_in[view]->poc + 1;
+
+                                picField1.userSEI = picField2.userSEI = pic_in[view]->userSEI;
+
+                                //if (pic_in->userData)
+                                //{
+                                //    // Have to handle userData here
+                                //}
+
+                                if (pic_in[view]->framesize)
+                                {
+                                    for (int i = 0; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
+                                    {
+                                        if (!pic_in[view]->planes[i] || !picField1.planes[i] || !picField2.planes[i])
+                                        {
+                                            x265_log(m_param, X265_LOG_ERROR, "Missing field plane state for view %d plane %d in %s\n",
+                                                view, i, profileName);
+                                            m_ret = 4;
+                                            goto fail;
+                                        }
+                                        char* srcP1 = (char*)pic_in[view]->planes[i];
+                                        char* srcP2 = (char*)pic_in[view]->planes[i] + pic_in[view]->stride[i];
+                                        char* p1 = (char*)picField1.planes[i];
+                                        char* p2 = (char*)picField2.planes[i];
+
+                                        int stride = picField1.stride[i];
+
+                                        for (int y = 0; y < (height >> x265_cli_csps[pic_in[view]->colorSpace].height[i]); y++)
+                                        {
+                                            std::memcpy(p1, srcP1, stride);
+                                            std::memcpy(p2, srcP2, stride);
+                                            srcP1 += 2 * stride;
+                                            srcP2 += 2 * stride;
+                                            p1 += stride;
+                                            p2 += stride;
+                                        }
+                                    }
                                 }
                             }
-                            else
+
+                            if (bDolbyVisionRPU)
                             {
-                                if (m_cliopt.rpuParser(pic_in[view]) > 0)
+
+                                if (m_param->bField && m_param->interlaceMode)
                                 {
-                                    if (m_cliopt.dolbyVisionRpu && std::ferror(m_cliopt.dolbyVisionRpu))
-                                        failDolbyVisionRpu();
-                                    m_ret = 4;
-                                    goto fail;
+                                    if (m_cliopt.rpuParser(&picField1) > 0)
+                                    {
+                                        if (m_cliopt.dolbyVisionRpu && std::ferror(m_cliopt.dolbyVisionRpu))
+                                            failDolbyVisionRpu();
+                                        m_ret = 4;
+                                        goto fail;
+                                    }
+                                    if (m_cliopt.rpuParser(&picField2) > 0)
+                                    {
+                                        if (m_cliopt.dolbyVisionRpu && std::ferror(m_cliopt.dolbyVisionRpu))
+                                            failDolbyVisionRpu();
+                                        m_ret = 4;
+                                        goto fail;
+                                    }
+                                }
+                                else
+                                {
+                                    if (m_cliopt.rpuParser(pic_in[view]) > 0)
+                                    {
+                                        if (m_cliopt.dolbyVisionRpu && std::ferror(m_cliopt.dolbyVisionRpu))
+                                            failDolbyVisionRpu();
+                                        m_ret = 4;
+                                        goto fail;
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                if (m_param->numViews > 1)
-                {
-                    bool hasPrimaryView = pic_in[0] != nullptr;
-                    for (int view = 1; view < viewCount; view++)
+                    if (m_param->numViews > 1)
                     {
-                        if (hasPrimaryView != (pic_in[view] != nullptr))
+                        bool hasPrimaryView = pic_in[0] != nullptr;
+                        for (int view = 1; view < viewCount; view++)
                         {
-                            x265_log(m_param, X265_LOG_ERROR, "Mismatched multiview input state for view %d in %s\n",
-                                view, profileName);
+                            if (hasPrimaryView != (pic_in[view] != nullptr))
+                            {
+                                x265_log(m_param, X265_LOG_ERROR, "Mismatched multiview input state for view %d in %s\n",
+                                    view, profileName);
+                                m_ret = 4;
+                                goto fail;
+                            }
+                        }
+                    }
+
+                    for (int inputNum = 0; inputNum < inputPicNum; inputNum++)
+                    {
+                        x265_picture* picInput = nullptr;
+                        if (inputPicNum == 2)
+                            picInput = *pic_in ? (inputNum ? &picField2 : &picField1) : nullptr;
+                        else
+                            picInput = *pic_in;
+
+                        int numEncoded = api->encoder_encode(m_encoder, &p_nal, &nal, picInput, pic_recon);
+
+                        int idx = (inFrameCount - 1) % m_parent->m_queueSize;
+                        if (!m_parent->m_picIdxReadCnt || !m_parent->m_picIdxReadCnt[m_id] || !m_parent->m_picReadCnt)
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "Missing encoder queue counter state for encoder %u\n", m_id);
                             m_ret = 4;
                             goto fail;
                         }
+                        m_parent->m_picIdxReadCnt[m_id][idx].incr();
+                        m_parent->m_picReadCnt[m_id].incr();
+                        if (m_cliopt.loadLevel && picInput)
+                        {
+                            if (m_lastIdx < 0 || !m_parent->m_analysisRead || !m_parent->m_analysisRead[m_cliopt.refId] ||
+                                !m_parent->m_analysisReadCnt)
+                            {
+                                x265_log(m_param, X265_LOG_ERROR, "Missing analysis read state for encoder %u\n", m_id);
+                                m_ret = 4;
+                                goto fail;
+                            }
+                            m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();
+                            m_parent->m_analysisReadCnt[m_cliopt.refId].incr();
+                        }
+
+                        if (numEncoded < 0)
+                        {
+                            b_ctrl_c = true;
+                            m_ret = 4;
+                            break;
+                        }
+
+                        if (!handleEncodedOutput(numEncoded, pic_recon, pic_out, reconPlay, analysisInfo,
+                                                 p_nal, nal, outFrameCount, pts_queue, isAbrSave))
+                            goto fail;
                     }
                 }
 
-                for (int inputNum = 0; inputNum < inputPicNum; inputNum++)
+                /* Flush the encoder */
+                while (!b_ctrl_c && !m_parent->m_abortQueues.load())
                 {
-                    x265_picture* picInput = nullptr;
-                    if (inputPicNum == 2)
-                        picInput = *pic_in ? (inputNum ? &picField2 : &picField1) : nullptr;
-                    else
-                        picInput = *pic_in;
-
-                    int numEncoded = api->encoder_encode(m_encoder, &p_nal, &nal, picInput, pic_recon);
-
-                    int idx = (inFrameCount - 1) % m_parent->m_queueSize;
-                    if (!m_parent->m_picIdxReadCnt || !m_parent->m_picIdxReadCnt[m_id] || !m_parent->m_picReadCnt)
-                    {
-                        x265_log(m_param, X265_LOG_ERROR, "Missing encoder queue counter state for encoder %u\n", m_id);
-                        m_ret = 4;
-                        goto fail;
-                    }
-                    m_parent->m_picIdxReadCnt[m_id][idx].incr();
-                    m_parent->m_picReadCnt[m_id].incr();
-                    if (m_cliopt.loadLevel && picInput)
-                    {
-                        if (m_lastIdx < 0 || !m_parent->m_analysisRead || !m_parent->m_analysisRead[m_cliopt.refId] ||
-                            !m_parent->m_analysisReadCnt)
-                        {
-                            x265_log(m_param, X265_LOG_ERROR, "Missing analysis read state for encoder %u\n", m_id);
-                            m_ret = 4;
-                            goto fail;
-                        }
-                        m_parent->m_analysisRead[m_cliopt.refId][m_lastIdx].incr();
-                        m_parent->m_analysisReadCnt[m_cliopt.refId].incr();
-                    }
-
+                    int numEncoded = api->encoder_encode(m_encoder, &p_nal, &nal, nullptr, pic_recon);
                     if (numEncoded < 0)
                     {
-                        b_ctrl_c = true;
                         m_ret = 4;
                         break;
                     }
@@ -1825,67 +1892,58 @@ ret:
                     if (!handleEncodedOutput(numEncoded, pic_recon, pic_out, reconPlay, analysisInfo,
                                              p_nal, nal, outFrameCount, pts_queue, isAbrSave))
                         goto fail;
+
+                    if (!numEncoded)
+                        break;
                 }
+
+                if (bDolbyVisionRPU)
+                {
+                    if (!m_cliopt.dolbyVisionRpu)
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "Missing Dolby Vision RPU stream state in %s\n",
+                            profileName);
+                        m_ret = 4;
+                        goto fail;
+                    }
+
+                    int nextRpuByte = fgetc(m_cliopt.dolbyVisionRpu);
+                    if (nextRpuByte != EOF)
+                        x265_log(nullptr, X265_LOG_WARNING, "Dolby Vision RPU count is greater than frame count in %s\n",
+                            profileName);
+                    else if (ferror(m_cliopt.dolbyVisionRpu))
+                    {
+                        x265_log(m_param, X265_LOG_ERROR, "Unable to finalize Dolby Vision RPU stream state in %s\n",
+                            profileName);
+                        failDolbyVisionRpu();
+                        m_ret = 4;
+                        goto fail;
+                    }
+                    else
+                        x265_log(nullptr, X265_LOG_INFO, "VES muxing with Dolby Vision RPU file successful in %s\n",
+                            profileName);
+                }
+
+                /* clear progress report */
+                if (m_cliopt.bProgress)
+                {
+                    if (outFrameCount)
+                    {
+                        m_cliopt.prevUpdateTime = 0;
+                        m_cliopt.prevUpdateTimeFile = 0;
+                        m_cliopt.printStatus(outFrameCount);
+                    }
+                    if (m_param->bStylish)
+                        std::fprintf(stderr, "\n");
+                    else
+                        std::fprintf(stderr, "%*s\r", 100, " ");
+                }
+
             }
-
-            /* Flush the encoder */
-            while (!b_ctrl_c && !m_parent->m_abortQueues.load())
+            catch (...)
             {
-                int numEncoded = api->encoder_encode(m_encoder, &p_nal, &nal, nullptr, pic_recon);
-                if (numEncoded < 0)
-                {
-                    m_ret = 4;
-                    break;
-                }
-
-                if (!handleEncodedOutput(numEncoded, pic_recon, pic_out, reconPlay, analysisInfo,
-                                         p_nal, nal, outFrameCount, pts_queue, isAbrSave))
-                    goto fail;
-
-                if (!numEncoded)
-                    break;
-            }
-
-            if (bDolbyVisionRPU)
-            {
-                if (!m_cliopt.dolbyVisionRpu)
-                {
-                    x265_log(m_param, X265_LOG_ERROR, "Missing Dolby Vision RPU stream state in %s\n",
-                        profileName);
-                    m_ret = 4;
-                    goto fail;
-                }
-
-                int nextRpuByte = fgetc(m_cliopt.dolbyVisionRpu);
-                if (nextRpuByte != EOF)
-                    x265_log(nullptr, X265_LOG_WARNING, "Dolby Vision RPU count is greater than frame count in %s\n",
-                        profileName);
-                else if (ferror(m_cliopt.dolbyVisionRpu))
-                {
-                    x265_log(m_param, X265_LOG_ERROR, "Unable to finalize Dolby Vision RPU stream state in %s\n",
-                        profileName);
-                    failDolbyVisionRpu();
-                    m_ret = 4;
-                    goto fail;
-                }
-                else
-                    x265_log(nullptr, X265_LOG_INFO, "VES muxing with Dolby Vision RPU file successful in %s\n",
-                        profileName);
-            }
-
-            /* clear progress report */
-            if (m_cliopt.bProgress)
-            {
-                if (outFrameCount)
-                {
-                    m_cliopt.prevUpdateTime = 0;
-                    m_cliopt.prevUpdateTimeFile = 0;
-                    m_cliopt.printStatus(outFrameCount);
-                }
-                if (m_param->bStylish)
-                    fprintf(stderr, "\n");
-                else
-                    fprintf(stderr, "%*s\r", 100, " ");
+                x265_log(m_param, X265_LOG_ERROR, "Unexpected failure in encoder %u\n", m_id);
+                m_ret = 4;
             }
 
         fail:
@@ -1894,30 +1952,36 @@ ret:
                 m_parent->abortQueues();
             delete reconPlay;
 
-            if (m_encoder)
+            try
             {
-                api->encoder_get_stats(m_encoder, &stats, sizeof(stats));
-                if (std::strlen(m_param->csvfn) && !b_ctrl_c)
-#if ENABLE_LIBVMAF
+                if (m_encoder)
                 {
-                    if (!m_ret && (!m_cliopt.recon[0] || !m_cliopt.recon[0]->finalize()))
+                    api->encoder_get_stats(m_encoder, &stats, sizeof(stats));
+                    if (std::strlen(m_param->csvfn) && !b_ctrl_c)
+#if ENABLE_LIBVMAF
                     {
-                        x265_log(m_param, X265_LOG_ERROR, "Unable to finalize recon output for VMAF in %s\n", profileName);
-                        m_ret = 3;
+                        if (!m_ret && (!m_cliopt.recon[0] || !m_cliopt.recon[0]->finalize()))
+                        {
+                            x265_log(m_param, X265_LOG_ERROR, "Unable to finalize recon output for VMAF in %s\n", profileName);
+                            m_ret = 3;
+                        }
+                        if (!m_ret)
+                        {
+                            api->vmaf_encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString, m_cliopt.param, vmafdata);
+                            m_cliopt.vmafData = nullptr;
+                            if (m_parent && m_parent->m_clioptArray)
+                                m_parent->m_clioptArray[m_id].vmafData = nullptr;
+                        }
                     }
-                    if (!m_ret)
-                    {
-                        api->vmaf_encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString, m_cliopt.param, vmafdata);
-                        m_cliopt.vmafData = nullptr;
-                        if (m_parent && m_parent->m_clioptArray)
-                            m_parent->m_clioptArray[m_id].vmafData = nullptr;
-                    }
-                }
 #else
-                    api->encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString);
+                        api->encoder_log(m_encoder, m_cliopt.argCnt, m_cliopt.argString);
 #endif
-                api->encoder_close(m_encoder);
-                m_encoder = nullptr;
+                }
+            }
+            catch (...)
+            {
+                x265_log(m_param, X265_LOG_ERROR, "Unable to finalize encoder log for encoder %u\n", m_id);
+                m_ret = 4;
             }
 
             int64_t second_largest_pts = 0;
@@ -2113,120 +2177,128 @@ ret:
         }
         int QDepth = m_parentEnc->m_parent->m_queueSize;
         auto stopped = [this] { return m_parentEnc->m_parent->m_abortQueues.load(); };
-        while (!stopped())
+        try
         {
-
-            uint32_t scaledWritten = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
-
-            if (m_parentEnc->m_cliopt.framesToBeEncoded && scaledWritten >= m_parentEnc->m_cliopt.framesToBeEncoded)
-                break;
-
-            if (m_threadTotal > 1 && (m_threadId != scaledWritten % m_threadTotal))
-            {
-                continue;
-            }
-            uint32_t written = m_parentEnc->m_parent->m_picWriteCnt[srcId].get();
-
-            /*If all the input pictures are scaled by the current scale worker thread wait for input pictures*/
-            if (scaledWritten == written)
-                written = m_parentEnc->m_parent->m_picWriteCnt[srcId].waitForChange(written, [&stopped, srcPass] {
-                    return stopped() || srcPass->m_inputOver.load();
-                });
-            if (stopped() || scaledWritten == written)
-                break;
-
-            if (scaledWritten < written)
+            while (!stopped())
             {
 
-                int scaledWriteIdx = scaledWritten % QDepth;
-                int overWritePicBuffer = scaledWritten / QDepth;
-                int read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].get();
+                uint32_t scaledWritten = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
 
-                while (!stopped() && overWritePicBuffer && read < overWritePicBuffer)
-                {
-                    read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].waitForChange(read, stopped);
-                }
-                if (stopped())
+                if (m_parentEnc->m_cliopt.framesToBeEncoded && scaledWritten >= m_parentEnc->m_cliopt.framesToBeEncoded)
                     break;
 
-                if (!m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx])
+                if (m_threadTotal > 1 && (m_threadId != scaledWritten % m_threadTotal))
                 {
-                    x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate scaled input picture slot\n");
-                    m_parentEnc->m_ret = 4;
+                    continue;
+                }
+                uint32_t written = m_parentEnc->m_parent->m_picWriteCnt[srcId].get();
+
+                /*If all the input pictures are scaled by the current scale worker thread wait for input pictures*/
+                if (scaledWritten == written)
+                    written = m_parentEnc->m_parent->m_picWriteCnt[srcId].waitForChange(written, [&stopped, srcPass] {
+                        return stopped() || srcPass->m_inputOver.load();
+                    });
+                if (stopped() || scaledWritten == written)
                     break;
-                }
 
-                x265_picture* scaledPic = m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx];
-                int csp = m_dstFormat->m_csp;
-                int pixelBytes = m_dstFormat->m_inputDepth > 8 ? 2 : 1;
-                int planeSize[3] = { 0, 0, 0 };
-                int stride[3] = { m_dstFormat->m_width * pixelBytes, 0, 0 };
-                int frameSize = 0;
-                stride[1] = stride[0] >> x265_cli_csps[csp].width[1];
-                stride[2] = stride[0] >> x265_cli_csps[csp].width[2];
-                for (int i = 0; i < x265_cli_csps[csp].planes; i++)
+                if (scaledWritten < written)
                 {
-                    uint32_t h = m_dstFormat->m_height >> x265_cli_csps[csp].height[i];
-                    planeSize[i] = h * stride[i];
-                    frameSize += planeSize[i];
-                }
 
-                if (!scaledPic->planes[0] || scaledPic->framesize != (size_t)frameSize)
-                {
-                    X265_FREE(scaledPic->planes[0]);
-                    scaledPic->planes[0] = X265_MALLOC(char, frameSize);
-                    if (!scaledPic->planes[0])
+                    int scaledWriteIdx = scaledWritten % QDepth;
+                    int overWritePicBuffer = scaledWritten / QDepth;
+                    int read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].get();
+
+                    while (!stopped() && overWritePicBuffer && read < overWritePicBuffer)
                     {
-                        x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate scaled input plane\n");
-                        scaledPic->planes[1] = nullptr;
-                        scaledPic->planes[2] = nullptr;
-                        scaledPic->planes[3] = nullptr;
-                        scaledPic->framesize = 0;
+                        read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][scaledWriteIdx].waitForChange(read, stopped);
+                    }
+                    if (stopped())
+                        break;
+
+                    if (!m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx])
+                    {
+                        x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate scaled input picture slot\n");
                         m_parentEnc->m_ret = 4;
                         break;
                     }
-                }
-                scaledPic->framesize = frameSize;
-                scaledPic->stride[0] = stride[0];
-                scaledPic->stride[1] = stride[1];
-                scaledPic->stride[2] = stride[2];
-                scaledPic->planes[1] = (char*)scaledPic->planes[0] + planeSize[0];
-                scaledPic->planes[2] = (char*)scaledPic->planes[1] + planeSize[1];
-                scaledPic->planes[3] = nullptr;
 
-                x265_picture *srcPic = m_parentEnc->m_parent->m_inputPicBuffer[srcId][scaledWritten % QDepth];
-                x265_picture* destPic = m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx];
-                if (!srcPic || !destPic)
-                {
-                    x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing scaler queue picture at src %u dst %d\n", scaledWritten % QDepth, scaledWriteIdx);
-                    m_parentEnc->m_ret = 4;
-                    break;
-                }
+                    x265_picture* scaledPic = m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx];
+                    int csp = m_dstFormat->m_csp;
+                    int pixelBytes = m_dstFormat->m_inputDepth > 8 ? 2 : 1;
+                    int planeSize[3] = { 0, 0, 0 };
+                    int stride[3] = { m_dstFormat->m_width * pixelBytes, 0, 0 };
+                    int frameSize = 0;
+                    stride[1] = stride[0] >> x265_cli_csps[csp].width[1];
+                    stride[2] = stride[0] >> x265_cli_csps[csp].width[2];
+                    for (int i = 0; i < x265_cli_csps[csp].planes; i++)
+                    {
+                        uint32_t h = m_dstFormat->m_height >> x265_cli_csps[csp].height[i];
+                        planeSize[i] = h * stride[i];
+                        frameSize += planeSize[i];
+                    }
 
-                // Enqueue this picture up with the current encoder so that it will asynchronously encode
-                if (!scalePic(destPic, srcPic))
-                {
-                    x265_log(nullptr, X265_LOG_ERROR, "Unable to copy scaled input picture to input queue \n");
-                    m_parentEnc->m_ret = 4;
-                    break;
+                    if (!scaledPic->planes[0] || scaledPic->framesize != (size_t)frameSize)
+                    {
+                        X265_FREE(scaledPic->planes[0]);
+                        scaledPic->planes[0] = X265_MALLOC(char, frameSize);
+                        if (!scaledPic->planes[0])
+                        {
+                            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate scaled input plane\n");
+                            scaledPic->planes[1] = nullptr;
+                            scaledPic->planes[2] = nullptr;
+                            scaledPic->planes[3] = nullptr;
+                            scaledPic->framesize = 0;
+                            m_parentEnc->m_ret = 4;
+                            break;
+                        }
+                    }
+                    scaledPic->framesize = frameSize;
+                    scaledPic->stride[0] = stride[0];
+                    scaledPic->stride[1] = stride[1];
+                    scaledPic->stride[2] = stride[2];
+                    scaledPic->planes[1] = (char*)scaledPic->planes[0] + planeSize[0];
+                    scaledPic->planes[2] = (char*)scaledPic->planes[1] + planeSize[1];
+                    scaledPic->planes[3] = nullptr;
+
+                    x265_picture *srcPic = m_parentEnc->m_parent->m_inputPicBuffer[srcId][scaledWritten % QDepth];
+                    x265_picture* destPic = m_parentEnc->m_parent->m_inputPicBuffer[m_id][scaledWriteIdx];
+                    if (!srcPic || !destPic)
+                    {
+                        x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing scaler queue picture at src %u dst %d\n", scaledWritten % QDepth, scaledWriteIdx);
+                        m_parentEnc->m_ret = 4;
+                        break;
+                    }
+
+                    // Enqueue this picture up with the current encoder so that it will asynchronously encode
+                    if (!scalePic(destPic, srcPic))
+                    {
+                        x265_log(nullptr, X265_LOG_ERROR, "Unable to copy scaled input picture to input queue \n");
+                        m_parentEnc->m_ret = 4;
+                        break;
+                    }
+                    m_parentEnc->m_parent->m_picWriteCnt[m_id].incr();
+                    m_scaledWriteCnt.incr();
+                    m_parentEnc->m_parent->m_picIdxReadCnt[srcId][scaledWriteIdx].incr();
                 }
-                m_parentEnc->m_parent->m_picWriteCnt[m_id].incr();
-                m_scaledWriteCnt.incr();
-                m_parentEnc->m_parent->m_picIdxReadCnt[srcId][scaledWriteIdx].incr();
-            }
-            if (m_threadTotal > 1)
-            {
-                written = m_parentEnc->m_parent->m_picWriteCnt[srcId].get();
-                int totalWrite = written / m_threadTotal;
-                if (written % m_threadTotal > m_threadId)
-                    totalWrite++;
-                if (totalWrite == m_scaledWriteCnt.get())
+                if (m_threadTotal > 1)
                 {
-                    m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
-                    m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
-                    break;
+                    written = m_parentEnc->m_parent->m_picWriteCnt[srcId].get();
+                    int totalWrite = written / m_threadTotal;
+                    if (written % m_threadTotal > m_threadId)
+                        totalWrite++;
+                    if (totalWrite == m_scaledWriteCnt.get())
+                    {
+                        m_parentEnc->m_parent->m_picWriteCnt[srcId].poke();
+                        m_parentEnc->m_parent->m_picWriteCnt[m_id].poke();
+                        break;
+                    }
                 }
             }
+        }
+        catch (...)
+        {
+            x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Unexpected scaler failure for encoder %d\n", m_id);
+            m_parentEnc->m_ret = 4;
         }
         if (m_parentEnc->m_ret)
             m_parentEnc->m_parent->abortQueues();
@@ -2277,102 +2349,110 @@ ret:
         x265_picture_init(m_parentEnc->m_param, src);
 
         auto stopped = [this] { return m_parentEnc->m_parent->m_abortQueues.load(); };
-        while (!stopped())
+        try
         {
-            uint32_t written = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
-            uint32_t writeIdx = written % QDepth;
-            uint32_t read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][writeIdx].get();
-            uint32_t overWritePicBuffer = written / QDepth;
-
-            if (m_parentEnc->m_cliopt.framesToBeEncoded && written >= m_parentEnc->m_cliopt.framesToBeEncoded)
-                break;
-
-            while (!stopped() && overWritePicBuffer && read < overWritePicBuffer)
+            while (!stopped())
             {
-                read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][writeIdx].waitForChange(read, stopped);
-            }
-            if (stopped())
-                break;
+                uint32_t written = m_parentEnc->m_parent->m_picWriteCnt[m_id].get();
+                uint32_t writeIdx = written % QDepth;
+                uint32_t read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][writeIdx].get();
+                uint32_t overWritePicBuffer = written / QDepth;
 
-            const int viewCount = getConfiguredViewCount(*m_parentEnc->m_param);
-            for (int view = 0; view < viewCount && !stopped(); view++)
-            {
-                if (!m_input[view])
-                {
-                    x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing reader input state for view %d\n", view);
-                    m_parentEnc->m_ret = 4;
-                    m_threadActive.store(false);
+                if (m_parentEnc->m_cliopt.framesToBeEncoded && written >= m_parentEnc->m_cliopt.framesToBeEncoded)
                     break;
-                }
-                x265_picture* dest = m_parentEnc->m_parent->m_inputPicBuffer[m_id][writeIdx];
-                if (m_parentEnc->m_param->numViews > 1)
-                    dest = m_parentEnc->m_parent->m_inputPicBuffer[view][writeIdx];
-                if (!dest)
-                {
-                    x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing reader queue picture at view %d index %u\n", view, writeIdx);
-                    m_parentEnc->m_ret = 4;
-                    m_threadActive.store(false);
-                    break;
-                }
-                src->format = m_parentEnc->m_param->format;
-                if (m_input[view]->readPicture(*src))
-                {
-                    dest->poc = src->poc;
-                    dest->pts = src->pts;
-                    dest->userSEI = src->userSEI;
-                    dest->bitDepth = src->bitDepth;
-                    dest->framesize = src->framesize;
-                    dest->height = src->height;
-                    dest->width = src->width;
-                    dest->colorSpace = src->colorSpace;
-                    dest->userSEI = src->userSEI;
-                    dest->rpu.payload = src->rpu.payload;
-                    dest->picStruct = src->picStruct;
-                    dest->stride[0] = src->stride[0];
-                    dest->stride[1] = src->stride[1];
-                    dest->stride[2] = src->stride[2];
-                    dest->format = src->format;
 
-                    if (!dest->planes[0])
+                while (!stopped() && overWritePicBuffer && read < overWritePicBuffer)
+                {
+                    read = m_parentEnc->m_parent->m_picIdxReadCnt[m_id][writeIdx].waitForChange(read, stopped);
+                }
+                if (stopped())
+                    break;
+
+                const int viewCount = getConfiguredViewCount(*m_parentEnc->m_param);
+                for (int view = 0; view < viewCount && !stopped(); view++)
+                {
+                    if (!m_input[view])
                     {
-                        dest->planes[0] = X265_MALLOC(char, dest->framesize);
+                        x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing reader input state for view %d\n", view);
+                        m_parentEnc->m_ret = 4;
+                        m_threadActive.store(false);
+                        break;
+                    }
+                    x265_picture* dest = m_parentEnc->m_parent->m_inputPicBuffer[m_id][writeIdx];
+                    if (m_parentEnc->m_param->numViews > 1)
+                        dest = m_parentEnc->m_parent->m_inputPicBuffer[view][writeIdx];
+                    if (!dest)
+                    {
+                        x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Missing reader queue picture at view %d index %u\n", view, writeIdx);
+                        m_parentEnc->m_ret = 4;
+                        m_threadActive.store(false);
+                        break;
+                    }
+                    src->format = m_parentEnc->m_param->format;
+                    if (m_input[view]->readPicture(*src))
+                    {
+                        dest->poc = src->poc;
+                        dest->pts = src->pts;
+                        dest->userSEI = src->userSEI;
+                        dest->bitDepth = src->bitDepth;
+                        dest->framesize = src->framesize;
+                        dest->height = src->height;
+                        dest->width = src->width;
+                        dest->colorSpace = src->colorSpace;
+                        dest->userSEI = src->userSEI;
+                        dest->rpu.payload = src->rpu.payload;
+                        dest->picStruct = src->picStruct;
+                        dest->stride[0] = src->stride[0];
+                        dest->stride[1] = src->stride[1];
+                        dest->stride[2] = src->stride[2];
+                        dest->format = src->format;
+
                         if (!dest->planes[0])
                         {
-                            x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate reader input plane\n");
-                            m_parentEnc->m_ret = 4;
-                            m_threadActive.store(false);
-                            break;
+                            dest->planes[0] = X265_MALLOC(char, dest->framesize);
+                            if (!dest->planes[0])
+                            {
+                                x265_log(nullptr, X265_LOG_ERROR, "Unable to allocate reader input plane\n");
+                                m_parentEnc->m_ret = 4;
+                                m_threadActive.store(false);
+                                break;
+                            }
                         }
-                    }
 
-                    std::memcpy(dest->planes[0], src->planes[0], src->framesize * sizeof(char));
-                    int height = (src->height * (src->format == 2 ? 2 : 1));
-                    dest->planes[1] = (char*)dest->planes[0] + src->stride[0] * height;
-                    dest->planes[2] = (char*)dest->planes[1] + src->stride[1] * (height >> x265_cli_csps[src->colorSpace].height[1]);
+                        std::memcpy(dest->planes[0], src->planes[0], src->framesize * sizeof(char));
+                        int height = (src->height * (src->format == 2 ? 2 : 1));
+                        dest->planes[1] = (char*)dest->planes[0] + src->stride[0] * height;
+                        dest->planes[2] = (char*)dest->planes[1] + src->stride[1] * (height >> x265_cli_csps[src->colorSpace].height[1]);
 #if ENABLE_ALPHA
-                    if (m_parentEnc->m_param->numScalableLayers > 1)
-                    {
-                        dest->planes[3] = (char*)dest->planes[2] + src->stride[2] * (src->height >> x265_cli_csps[src->colorSpace].height[2]);
-                    }
+                        if (m_parentEnc->m_param->numScalableLayers > 1)
+                        {
+                            dest->planes[3] = (char*)dest->planes[2] + src->stride[2] * (height >> x265_cli_csps[src->colorSpace].height[2]);
+                        }
 #endif
-                    if (view == viewCount - 1)
-                        m_parentEnc->m_parent->m_picWriteCnt[m_id].incr();
+                        if (view == viewCount - 1)
+                            m_parentEnc->m_parent->m_picWriteCnt[m_id].incr();
+                    }
+                    else if (m_input[view]->isFail())
+                    {
+                        x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Reader input failed for view %d\n", view);
+                        m_parentEnc->m_ret = 4;
+                        m_threadActive.store(false);
+                        break;
+                    }
+                    else
+                    {
+                        m_threadActive.store(false);
+                        break;
+                    }
                 }
-                else if (m_input[view]->isFail())
-                {
-                    x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Reader input failed for view %d\n", view);
-                    m_parentEnc->m_ret = 4;
-                    m_threadActive.store(false);
+                if (!m_threadActive.load())
                     break;
-                }
-                else
-                {
-                    m_threadActive.store(false);
-                    break;
-                }
             }
-            if (!m_threadActive.load())
-                break;
+        }
+        catch (...)
+        {
+            x265_log(m_parentEnc->m_param, X265_LOG_ERROR, "Unexpected input failure for encoder %d\n", m_id);
+            m_parentEnc->m_ret = 4;
         }
         if (m_parentEnc->m_ret && m_parentEnc->m_parent->m_numEncodes > 1)
             m_parentEnc->m_parent->abortQueues();

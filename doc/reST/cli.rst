@@ -442,7 +442,20 @@ frame counts) are only applicable to the CLI application.
 
 .. option:: --input <filename>
 
-	Input filename, only raw YUV or Y4M supported. Use single dash for
+	When VapourSynth support is enabled, ``.vpy`` inputs run in an isolated
+	worker process. Ctrl-C can stop this worker even if script evaluation or a
+	frame callback never returns. Script output goes to stderr, preserving
+	stdout for the bitstream. Seeking, frame limits and script pixel formats
+	are preserved. This isolation adds a pipe copy for each input frame.
+	The legacy ``WINXP_SUPPORT`` build retains the in-process reader. Script
+	plugins that spawn additional processes must manage those processes;
+	on POSIX only the direct worker is guaranteed to be terminated.
+	The reader requires VapourSynth API 4.0 and VSScript API 4.1 or later.
+	On Windows, ``VSSCRIPT_PATH`` can specify the path to ``VSScript.dll``.
+	An explicit ``[library-path]://script-path`` input takes precedence.
+
+	Input filename. Raw YUV and Y4M are always supported; additional formats
+	depend on the enabled input modules. Use single dash for
 	stdin. This option name will be implied for the first "extra"
 	command line argument.
 
