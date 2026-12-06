@@ -12,14 +12,16 @@ on:
           - 8b-lib
           - 12b-lib
           - all
-
+      publish:
+        description: Publish the merged profile to the matching profdata branch
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-x86-64-${{ inputs.profile_target || 'all' }}
-  cancel-in-progress: false
+env:
+  PROFILE_TARGET: ${{ inputs.profile_target || 'all' }}
 
 jobs:
   validate-guardrails:
@@ -37,11 +39,17 @@ jobs:
       run: |
         set -euo pipefail
         python .github/scripts/run_python_ci_guard_bundle.py --suite pgo
+        bash -n .github/scripts/package_pgo_tools.sh
+        python -B .github/scripts/test_pgo_training.py
 
   generate:
     needs: validate-guardrails
     runs-on: windows-latest
-    timeout-minutes: 360
+    timeout-minutes: 35
+    outputs:
+      generation: ${{ steps.bundle.outputs.generation }}
+      source_commit: ${{ steps.bundle.outputs.source_commit }}
+      llvm_profdata_version: ${{ steps.bundle.outputs.llvm_profdata_version }}
     defaults:
       run:
         shell: msys2 {0}
@@ -77,6 +85,13 @@ jobs:
             --cc=cc --cxx=c++ --cpu=x86-64
         use-mimalloc: 'true'
 
+    - name: Cache Windows compilation
+      id: compiler-cache
+      uses: ./x265/.github/actions/cache-windows-build
+      with:
+        target-cpu: 'x86-64'
+        kind: pgo
+
     - name: Build Profiling Binaries
       uses: ./x265/.github/actions/build-x265-profiling
       with:
@@ -86,221 +101,185 @@ jobs:
         use-mimalloc: 'ON'
         enable-lsmash: 'ON'
 
-    - name: Generate Test Videos for PGO
-      working-directory: build
+    - name: Package PGO Tools
+      run: bash x265/.github/scripts/package_pgo_tools.sh "$PROFILE_TARGET"
+
+    - name: Verify PGO Tool Bundle
+      id: bundle
+      shell: bash
+      env:
+        BUNDLE_GENERATION: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
-        mkdir -p test-videos
+        set -euo pipefail
+        source_commit=$(git -C x265 rev-parse HEAD)
+        test "$source_commit" = "$GITHUB_SHA"
+        llvm_version=$(python x265/.github/scripts/pgo_training.py record-tools pgo-tools)
+        ./pgo-tools/ffmpeg.exe -version
+        LLVM_PROFILE_FILE="$RUNNER_TEMP/pgo-version-%p.profraw" ./pgo-tools/x265.exe --version
+        {
+          echo "generation=$BUNDLE_GENERATION"
+          echo "source_commit=$source_commit"
+          echo "llvm_profdata_version=$llvm_version"
+        } >> "$GITHUB_OUTPUT"
 
-        echo "=== Generating representative test videos for PGO ==="
+    - name: Upload PGO Tool Bundle
+      uses: actions/upload-artifact@v7
+      with:
+        name: pgo-tools-${{ steps.bundle.outputs.generation }}
+        path: pgo-tools/
+        if-no-files-found: error
+        retention-days: 7
 
-        ffmpeg -f lavfi -i "mandelbrot=size=3840x2160:rate=30" -t 5 -c:v rawvideo -pix_fmt yuv420p test-videos/4k_mandelbrot.y4m
-        ffmpeg -f lavfi -i "testsrc=duration=5:size=3840x2160:rate=30" -c:v rawvideo -pix_fmt yuv420p test-videos/4k_30fps.y4m
-        ffmpeg -f lavfi -i "testsrc=duration=6:size=1920x1080:rate=30,zoompan=z='min(zoom+0.0015,1.5)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1920x1080:fps=30" -c:v rawvideo -pix_fmt yuv420p test-videos/1080p_motion.y4m
-        ffmpeg -f lavfi -i "testsrc=duration=5:size=1920x1080:rate=30" -c:v rawvideo -pix_fmt yuv420p test-videos/1080p_30fps.y4m
-        ffmpeg -f lavfi -i "testsrc2=duration=4:size=1920x1080:rate=24,noise=alls=18:allf=t,hue=s=0.85" -c:v rawvideo -pix_fmt yuv420p test-videos/1080p_grain_24fps.y4m
-        ffmpeg -f lavfi -i "nullsrc=s=1920x1080:r=24,drawbox=x=0:y=0:w=1920:h=1080:color=0x9fc0ff:t=fill,drawbox=x=0:y=760:w=1920:h=320:color=0x38598c:t=fill,drawbox=x=220:y=180:w=420:h=720:color=0xffd7c2:t=fill,drawbox=x=900:y=220:w=200:h=200:color=0xffffff:t=fill,drawbox=x=940:y=280:w=28:h=28:color=0x202020:t=fill,drawbox=x=1025:y=280:w=28:h=28:color=0x202020:t=fill,drawbox=x=860:y=620:w=360:h=18:color=0xd51f2a:t=fill" -t 4 -c:v rawvideo -pix_fmt yuv420p test-videos/1080p_anime_24fps.y4m
-        ffmpeg -f lavfi -i "testsrc2=duration=4:size=1920x1080:rate=60,zoompan=z='min(zoom+0.0020,1.6)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1920x1080:fps=60" -c:v rawvideo -pix_fmt yuv420p test-videos/1080p_tracking_60fps.y4m
-        ffmpeg -f lavfi -i "nullsrc=s=1280x720:r=24,drawbox=x=0:y=0:w=1280:h=720:color=0x06090f:t=fill,drawbox=x=120:y=80:w=320:h=240:color=0x101722:t=fill,drawbox=x=620:y=140:w=220:h=420:color=0x141012:t=fill,drawbox=x=980:y=100:w=180:h=300:color=0x181820:t=fill,noise=alls=5:allf=t" -t 4 -c:v rawvideo -pix_fmt yuv420p test-videos/720p_dark_24fps.y4m
-        ffmpeg -f lavfi -i "testsrc=duration=4:size=1280x720:rate=24,noise=alls=15:allf=t" -c:v rawvideo -pix_fmt yuv420p test-videos/720p_film.y4m
-        ffmpeg -f lavfi -i "testsrc=duration=4:size=1280x720:rate=24" -c:v rawvideo -pix_fmt yuv420p test-videos/720p_24fps.y4m
-        ffmpeg -f lavfi -i "testsrc=duration=4:size=1280x720:rate=30,hue=s=1:h='t*20'" -c:v rawvideo -pix_fmt yuv420p test-videos/720p_color.y4m
-        ffmpeg -f lavfi -i "nullsrc=s=1280x720:r=30,geq=random(1)*255:random(1)*255:random(1)*255" -t 4 -c:v rawvideo -pix_fmt yuv420p test-videos/noise_color.y4m
-        ffmpeg -f lavfi -i "life=s=1280x720:r=30:mold=10:ratio=0.4" -t 4 -c:v rawvideo -pix_fmt yuv420p test-videos/life_pattern.y4m
+    - name: Compiler cache statistics
+      if: always() && env.CCACHE_DIR != ''
+      run: ccache --show-stats --verbose
 
-        echo "=== Test videos generated ==="
-        ls -la test-videos/
+    - name: Save compiler cache
+      if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          .ccache
+          .thinlto-cache
+        key: ${{ steps.compiler-cache.outputs.key }}
+
+    - name: Save shared NASM cache
+      if: success() && steps.compiler-cache.outputs.nasm-key != '' && steps.compiler-cache.outputs.nasm-cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: .nasm-cache
+        key: ${{ steps.compiler-cache.outputs.nasm-key }}
+
+  train:
+    needs: generate
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        depth: ${{ fromJSON(inputs.profile_target == '8b-lib' && '[8]' || inputs.profile_target == '12b-lib' && '[12]' || '[8,10,12]') }}
+    env:
+      BUNDLE_GENERATION: ${{ needs.generate.outputs.generation }}
+      EXPECTED_BUILD_SHA: ${{ needs.generate.outputs.source_commit }}
+      EXPECTED_PROFDATA_VERSION: ${{ needs.generate.outputs.llvm_profdata_version }}
+    steps:
+    - name: Checkout X265
+      uses: actions/checkout@v6
+      with:
+        path: x265
+        persist-credentials: false
+
+    - name: Download PGO Tool Bundle
+      uses: actions/download-artifact@v7
+      with:
+        name: pgo-tools-${{ needs.generate.outputs.generation }}
+        path: pgo-tools
 
     - name: Run PGO Profiling Workload
+      shell: bash
+      run: python x265/.github/scripts/pgo_training.py train pgo-tools ${{ matrix.depth }} pgo-raw
+
+    - name: Upload Raw PGO Profiles
+      uses: actions/upload-artifact@v7
+      with:
+        name: pgo-raw-${{ needs.generate.outputs.generation }}-${{ matrix.depth }}
+        path: pgo-raw/
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 7
+
+  merge:
+    needs: [generate, train]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.profiles.outputs.artifact }}
+    env:
+      BUNDLE_GENERATION: ${{ needs.generate.outputs.generation }}
+      EXPECTED_BUILD_SHA: ${{ needs.generate.outputs.source_commit }}
+      EXPECTED_PROFDATA_VERSION: ${{ needs.generate.outputs.llvm_profdata_version }}
+    steps:
+    - name: Checkout X265
+      uses: actions/checkout@v6
+      with:
+        path: x265
+        persist-credentials: false
+
+    - name: Download PGO Tool Bundle
+      uses: actions/download-artifact@v7
+      with:
+        name: pgo-tools-${{ needs.generate.outputs.generation }}
+        path: pgo-tools
+
+    - name: Download Raw PGO Profiles
+      uses: actions/download-artifact@v7
+      with:
+        pattern: pgo-raw-${{ needs.generate.outputs.generation }}-*
+        path: pgo-shards
+        merge-multiple: false
+
+    - name: Merge PGO Raw Profiles
+      id: profiles
+      shell: bash
       run: |
-        profile_target="${{ github.event.inputs.profile_target || 'all' }}"
-        case "$profile_target" in
-          8b-lib)
-            profile_build_dir="build/8b"
-            profile_depth=8
-            ;;
-          12b-lib)
-            profile_build_dir="build/12b"
-            profile_depth=12
-            ;;
-          all)
-            profile_build_dir="build/10b"
-            profile_depth=10
-            ;;
-          *)
-            echo "Unsupported profile_target: $profile_target" >&2
-            exit 1
-            ;;
-        esac
+        set -euo pipefail
+        python x265/.github/scripts/pgo_training.py merge pgo-tools pgo-shards pgo-merged
+        echo "artifact=pgo-merged-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
-        source x265/.github/scripts/cxx20_scan_helpers.sh
-        profile_exe="x265-profiling-win64-x86-64-${{ inputs.profile_target || 'all' }}.exe"
-        check_cxx20_commands_profiling "$profile_build_dir"
-        cd "$profile_build_dir"
+    - name: Upload Merged PGO Profile
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.profiles.outputs.artifact }}
+        path: pgo-merged/
+        if-no-files-found: error
+        retention-days: 7
 
-        create_opts() {
-          local depth="$1"
-          OPT_ULTRAFAST="--output-depth $depth --crf 28 --preset ultrafast"
-          OPT_FASTER="--output-depth $depth --crf 26 --preset faster"
-          OPT_FAST="--output-depth $depth --crf 24 --preset fast"
-          OPT_MEDIUM="--output-depth $depth --crf 22 --preset medium"
-          OPT_MEDIUM_MT="--output-depth $depth --crf 22 --preset medium --frame-threads 2 --lookahead-threads 2"
-          OPT_MEDIUM_AQ="--output-depth $depth --crf 24 --preset medium --aq-mode 2"
-          OPT_MEDIUM_AQ3="--output-depth $depth --crf 22 --preset medium --aq-mode 3"
-          OPT_SLOW="--output-depth $depth --crf 20 --preset slow"
-          OPT_SLOW_MT="--output-depth $depth --crf 20 --preset slow --frame-threads 2 --lookahead-threads 2"
-          OPT_SLOWER="--output-depth $depth --crf 22 --preset slower"
-          OPT_VERYSLOW="--output-depth $depth --crf 20 --preset veryslow"
-          OPT_PSY="--output-depth $depth --crf 22 --preset medium --psy-rd 1.0 --psy-rdoq 0.15 --aq-mode 3"
-          OPT_PSY_STRONG="--output-depth $depth --crf 20 --preset slow --psy-rd 1.5 --psy-rdoq 0.2 --aq-mode 3"
-          OPT_BFRAME="--output-depth $depth --crf 22 --preset medium --bframes 8 --b-adapt 2"
-          OPT_LOOKAHEAD="--output-depth $depth --crf 22 --preset medium --rc-lookahead 40 --bframes 8 --b-adapt 2"
-          OPT_THREAD_HEAVY="--output-depth $depth --crf 22 --preset medium --frame-threads 3 --wpp --lookahead-threads 3"
-          OPT_ANALYSIS="--output-depth $depth --crf 22 --preset slow --aq-mode 3 --limit-modes --rect --amp"
-          OPT_SCENECUT_HIST="--output-depth $depth --crf 22 --preset medium --hist-scenecut --rc-lookahead 60 --lookahead-slices 4 --lookahead-threads 2 --bframes 8 --b-adapt 2 --radl 2"
-          OPT_HME_LIMITS="--output-depth $depth --crf 22 --preset slow --hme --hme-search umh,umh,umh --hme-range 24,32,48 --limit-refs 3 --limit-modes --rect --amp --subme 5 --merange 44"
-          OPT_AVX2_QG8="--output-depth $depth --crf 24 --preset medium --asm AVX2 --aq-mode 3 --qg-size 8"
-          OPT_SCENECUT_DEEP="--output-depth $depth --crf 22 --preset slow --hist-scenecut --scenecut 60 --scenecut-bias 10 --rc-lookahead 80 --lookahead-slices 0 --lookahead-threads 3 --bframes 8 --b-adapt 2 --radl 2"
-        }
+  publish:
+    needs: [generate, merge]
+    if: inputs.publish
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: profdata-x86-64-${{ inputs.profile_target || 'all' }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      BUNDLE_GENERATION: ${{ needs.generate.outputs.generation }}
+      EXPECTED_BUILD_SHA: ${{ needs.generate.outputs.source_commit }}
+      EXPECTED_PROFDATA_VERSION: ${{ needs.generate.outputs.llvm_profdata_version }}
+    steps:
+    - name: Checkout X265
+      uses: actions/checkout@v6
+      with:
+        path: x265
+        persist-credentials: false
 
-        profile_run_id=0
-        format_duration() {
-          local total_seconds="$1"
-          local hours=$((total_seconds / 3600))
-          local minutes=$(((total_seconds % 3600) / 60))
-          local seconds=$((total_seconds % 60))
-          printf '%02dh:%02dm:%02ds\n' "$hours" "$minutes" "$seconds"
-        }
+    - name: Download PGO Tool Bundle
+      uses: actions/download-artifact@v7
+      with:
+        name: pgo-tools-${{ needs.generate.outputs.generation }}
+        path: pgo-tools
 
-        run_profile() {
-          local label="$1"
-          local opt="$2"
-          local input="$3"
-          local safe_label="${label//[^A-Za-z0-9_.-]/_}"
-          profile_run_id=$((profile_run_id + 1))
-          local profraw="${profile_run_id}_${safe_label}.profraw"
-          echo ">>> [$label] ./$profile_exe $opt $input -o /dev/null"
-          LLVM_PROFILE_FILE="$profraw" ./$profile_exe $opt "$input" -o /dev/null
-          if [ ! -s "$profraw" ]; then
-            echo "PGO workload did not produce profile data: $label -> $profraw" >&2
-            exit 1
-          fi
-        }
-
-        run_workload_suite() {
-          local suite="$1"
-          local depth="$2"
-          local section_start section_elapsed
-          create_opts "$depth"
-
-          echo "=== $suite: 4K Tests (Primary x265 use case) ==="
-          section_start=$(date +%s)
-          run_profile "$suite-4k_mandelbrot" "$OPT_MEDIUM" ../test-videos/4k_mandelbrot.y4m
-          run_profile "$suite-4k_30fps" "$OPT_FAST" ../test-videos/4k_30fps.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite 4K $(format_duration "$section_elapsed")"
-
-          echo "=== $suite: 1080p Tests (Most common resolution) ==="
-          section_start=$(date +%s)
-          for opt in "$OPT_MEDIUM" "$OPT_MEDIUM_AQ" "$OPT_PSY" "$OPT_BFRAME" "$OPT_LOOKAHEAD"; do
-            run_profile "$suite-1080p_motion" "$opt" ../test-videos/1080p_motion.y4m
-          done
-          run_profile "$suite-1080p_grain" "$OPT_PSY_STRONG" ../test-videos/1080p_grain_24fps.y4m
-          run_profile "$suite-1080p_anime" "$OPT_MEDIUM_AQ3" ../test-videos/1080p_anime_24fps.y4m
-          run_profile "$suite-1080p_tracking" "$OPT_THREAD_HEAVY" ../test-videos/1080p_tracking_60fps.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite 1080p $(format_duration "$section_elapsed")"
-
-          echo "=== $suite: 720p Tests ==="
-          section_start=$(date +%s)
-          run_profile "$suite-720p_film" "$OPT_MEDIUM" ../test-videos/720p_film.y4m
-          run_profile "$suite-720p_dark" "$OPT_MEDIUM_AQ" ../test-videos/720p_dark_24fps.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite 720p $(format_duration "$section_elapsed")"
-
-          echo "=== $suite: Stress Tests ==="
-          section_start=$(date +%s)
-          for opt in "$OPT_ANALYSIS" "$OPT_HME_LIMITS"; do
-            run_profile "$suite-noise_color" "$opt" ../test-videos/noise_color.y4m
-          done
-          run_profile "$suite-life_pattern" "$OPT_SCENECUT_HIST" ../test-videos/life_pattern.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite stress $(format_duration "$section_elapsed")"
-
-          echo "=== $suite: Primitive and CPU Dispatch Tests ==="
-          section_start=$(date +%s)
-          run_profile "$suite-720p_color_dispatch" "$OPT_AVX2_QG8" ../test-videos/720p_color.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite dispatch $(format_duration "$section_elapsed")"
-
-          echo "=== $suite: Preset Coverage Tests ==="
-          section_start=$(date +%s)
-          for opt in "$OPT_ULTRAFAST" "$OPT_FAST"; do
-            run_profile "$suite-preset_1080p_30fps" "$opt" ../test-videos/1080p_30fps.y4m
-          done
-          run_profile "$suite-preset_720p_24fps" "$OPT_SLOWER" ../test-videos/720p_24fps.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite presets $(format_duration "$section_elapsed")"
-
-          echo "=== $suite: Multi-threading Tests ==="
-          section_start=$(date +%s)
-          run_profile "$suite-mt_1080p_motion" "$OPT_SLOW_MT" ../test-videos/1080p_motion.y4m
-          run_profile "$suite-mt_720p_24fps" "$OPT_THREAD_HEAVY" ../test-videos/720p_24fps.y4m
-          section_elapsed=$(( $(date +%s) - section_start ))
-          echo "=== Section timing: $suite multithread $(format_duration "$section_elapsed")"
-        }
-
-        run_mixed_workloads() {
-          run_workload_suite "linked8bit" 8
-          run_workload_suite "linked10bit" 10
-          run_workload_suite "linked12bit" 12
-        }
-
-        run_target_workloads() {
-          local profile_target="$1"
-
-          case "$profile_target" in
-            8b-lib)
-              echo "=== target workload: 8b-lib ==="
-              run_workload_suite "linked8bit" 8
-              ;;
-            12b-lib)
-              echo "=== target workload: 12b-lib ==="
-              run_workload_suite "linked12bit" 12
-              ;;
-            all)
-              echo "=== target workload: all ==="
-              run_mixed_workloads
-              ;;
-            *)
-              echo "Unsupported profile_target: $profile_target" >&2
-              exit 1
-              ;;
-          esac
-        }
-
-        shopt -s nullglob
-        rm -f ./*.profraw ../x265.profdata
-
-        run_target_workloads "${{ github.event.inputs.profile_target || 'all' }}"
-
-        profraw_files=(./*.profraw)
-        echo "Generated total profraw files: ${#profraw_files[@]}"
-        test "${#profraw_files[@]}" -gt 0
-
-        llvm-profdata merge -output=../x265.profdata "${profraw_files[@]}"
-        echo "=== Profile data generated ==="
-        ls -la ../x265.profdata
-        llvm-profdata show --summary ../x265.profdata || llvm-profdata show --detailed-summary ../x265.profdata
+    - name: Download Merged PGO Profile
+      uses: actions/download-artifact@v7
+      with:
+        name: ${{ needs.merge.outputs.artifact }}
+        path: pgo-merged
 
     - name: Push Profdata to Branch
+      shell: bash
       run: |
         set -euo pipefail
 
-        llvm_profdata_version=$(llvm-profdata --version | sed -nE 's/.*LLVM version ([0-9]+\.[0-9]+).*/\1/p' | head -1)
+        python x265/.github/scripts/pgo_training.py verify-merged pgo-tools pgo-merged
+        llvm_profdata="$PWD/pgo-tools/llvm-profdata.exe"
+        llvm_profdata_version=$("$llvm_profdata" --version | sed -nE 's/.*LLVM version ([0-9]+\.[0-9]+).*/\1/p' | head -1)
         test -n "$llvm_profdata_version"
         profdata_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"
         target_cpu=x86-64
-        profile_target="${{ github.event.inputs.profile_target || 'all' }}"
+        profile_target="$PROFILE_TARGET"
         profdata_branch="profdata-x86-64-${profile_target}"
         profdata_push_dir=$(mktemp -d)
         remote_url="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
@@ -340,8 +319,12 @@ jobs:
           fi
         }
 
-        fresh_profdata="$GITHUB_WORKSPACE/build/x265.profdata"
+        fresh_profdata="$PWD/pgo-merged/x265.profdata"
         test -f "$fresh_profdata"
+        if cmp -s "$fresh_profdata" "$profdata_push_dir/profiles/0.profdata"; then
+          echo "This fresh profile is already in slot 0 for $profile_target"
+          exit 0
+        fi
 
         copy_if_exists "profiles/0.profdata" "$profiles_dir/1.profdata"
         copy_if_exists "profiles/1.profdata" "$profiles_dir/2.profdata"
@@ -358,8 +341,8 @@ jobs:
           done
 
           test "${#merge_args[@]}" -gt 0
-          llvm-profdata merge -o x265.profdata "${merge_args[@]}"
-          llvm-profdata show x265.profdata >/dev/null
+          "$llvm_profdata" merge -o x265.profdata "${merge_args[@]}"
+          "$llvm_profdata" show x265.profdata >/dev/null
         )
 
         if [ "$branch_exists" = true ]; then

@@ -5360,7 +5360,7 @@ def validate_required_snippets(repo_root, bash):
         'Build PGO workflow guard bundle must run the exact Python CI guard bundle runner with --suite pgo without softening wrappers or extra flags',
     )
     pgo_publish_lines = shell_active_logical_lines(
-        workflow_step_run(build_pgo, build_pgo_path, 'generate', 'Push Profdata to Branch')
+        workflow_step_run(build_pgo, build_pgo_path, 'publish', 'Push Profdata to Branch')
     )
     require_active_exact_command(
         pgo_publish_lines,
@@ -5435,13 +5435,47 @@ def validate_required_snippets(repo_root, bash):
     if profile_target.get('options') != ['8b-lib', '12b-lib', 'all']:
         fail('Build PGO profile_target input must offer 8b-lib, 12b-lib, and all in order', build_pgo_path)
 
-    pgo_concurrency = build_pgo.get('concurrency')
+    publish_input = inputs.get('publish')
+    if not isinstance(publish_input, dict) or publish_input.get('type') != 'boolean' or publish_input.get('default') is not True:
+        fail('Build PGO publish input must be a boolean that defaults to true', build_pgo_path)
+    for job_name, expected_needs in (
+        ('train', 'generate'),
+        ('merge', ['generate', 'train']),
+        ('publish', ['generate', 'merge']),
+    ):
+        if pgo_jobs.get(job_name, {}).get('needs') != expected_needs:
+            fail(f'Build PGO {job_name} job must depend on {expected_needs}', build_pgo_path)
+    pgo_publish = pgo_jobs.get('publish', {})
+    if pgo_publish.get('if') != 'inputs.publish':
+        fail('Build PGO may publish only when inputs.publish is true', build_pgo_path)
+    if build_pgo.get('permissions') != {'contents': 'read'} or pgo_publish.get('permissions') != {'contents': 'write'}:
+        fail('Build PGO must grant contents write permission only to the publish job', build_pgo_path)
+    if any('permissions' in job for name, job in pgo_jobs.items() if name != 'publish'):
+        fail('Build PGO must grant contents write permission only to the publish job', build_pgo_path)
+    pgo_concurrency = pgo_publish.get('concurrency')
     if not isinstance(pgo_concurrency, dict):
-        fail('Build PGO workflow must declare concurrency', build_pgo_path)
-    if pgo_concurrency.get('group') != "${{ github.workflow }}-${{ github.ref }}-x86-64-${{ inputs.profile_target || 'all' }}":
-        fail('Build PGO concurrency group must serialize by ref, x86-64 baseline, and profile_target', build_pgo_path)
+        fail('Build PGO publish job must declare concurrency', build_pgo_path)
+    if pgo_concurrency.get('group') != "profdata-x86-64-${{ inputs.profile_target || 'all' }}":
+        fail('Build PGO concurrency group must serialize by destination profdata branch', build_pgo_path)
     if pgo_concurrency.get('cancel-in-progress') is not False:
         fail('Build PGO concurrency must not cancel in-progress profdata publications', build_pgo_path)
+    if pgo_concurrency.get('queue') != 'max':
+        fail('Build PGO concurrency must queue completed training results for publication', build_pgo_path)
+    pgo_matrix = pgo_jobs['train'].get('strategy', {}).get('matrix', {})
+    if pgo_matrix.get('depth') != (
+        "${{ fromJSON(inputs.profile_target == '8b-lib' && '[8]' || "
+        "inputs.profile_target == '12b-lib' && '[12]' || '[8,10,12]') }}"
+    ):
+        fail('Build PGO training matrix must run all three depths or the selected standalone depth', build_pgo_path)
+    for job_name in ('train', 'merge', 'publish'):
+        environment = pgo_jobs[job_name].get('env', {})
+        for key, output in (
+            ('BUNDLE_GENERATION', 'generation'),
+            ('EXPECTED_BUILD_SHA', 'source_commit'),
+            ('EXPECTED_PROFDATA_VERSION', 'llvm_profdata_version'),
+        ):
+            if environment.get(key) != f'${{{{ needs.generate.outputs.{output} }}}}':
+                fail(f'Build PGO {job_name} job must verify {key} against the producer', build_pgo_path)
 
     for job_name, expected_values in (
         ('validate-guardrails', {
@@ -5510,10 +5544,11 @@ def validate_required_snippets(repo_root, bash):
             fail(f'Build PGO profiling action must set {key}={value}', build_pgo_path)
 
     pgo_publish_lines = shell_active_logical_lines(
-        workflow_step_run(build_pgo, build_pgo_path, 'generate', 'Push Profdata to Branch')
+        workflow_step_run(build_pgo, build_pgo_path, 'publish', 'Push Profdata to Branch')
     )
     for required, message in (
-        ('llvm_profdata_version=$(llvm-profdata --version | sed -nE \'s/.*LLVM version ([0-9]+\\.[0-9]+).*/\\1/p\' | head -1)', 'Build PGO profdata publish must derive llvm_profdata_version from llvm-profdata --version'),
+        ('llvm_profdata="$PWD/pgo-tools/llvm-profdata.exe"', 'Build PGO profdata publish must use the verified bundled LLVM tool'),
+        ('llvm_profdata_version=$("$llvm_profdata" --version | sed -nE \'s/.*LLVM version ([0-9]+\\.[0-9]+).*/\\1/p\' | head -1)', 'Build PGO profdata publish must derive llvm_profdata_version from llvm-profdata --version'),
         ('test -n "$llvm_profdata_version"', 'Build PGO profdata publish must require a parsed llvm-profdata version before deriving the toolchain id'),
         ('profdata_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"', 'Build PGO profdata publish must derive the profdata metadata toolchain id'),
         ('target_cpu=x86-64', 'Build PGO profdata publish must hard-code target_cpu=x86-64 because this workflow generates baseline profdata only'),
@@ -5523,8 +5558,9 @@ def validate_required_snippets(repo_root, bash):
         ('copy_if_exists "profiles/0.profdata" "$profiles_dir/1.profdata"', 'Build PGO profdata publish must rotate previous fresh profile into slot 1'),
         ('copy_if_exists "profiles/1.profdata" "$profiles_dir/2.profdata"', 'Build PGO profdata publish must rotate profile slot 1 into slot 2'),
         ('copy_if_exists "profiles/2.profdata" "$profiles_dir/3.profdata"', 'Build PGO profdata publish must rotate profile slot 2 into slot 3'),
-        ('fresh_profdata="$GITHUB_WORKSPACE/build/x265.profdata"', 'Build PGO profdata publish must source the fresh profdata from the workload output at $GITHUB_WORKSPACE/build/x265.profdata'),
+        ('fresh_profdata="$PWD/pgo-merged/x265.profdata"', 'Build PGO profdata publish must use the verified merged profile artifact'),
         ('test -f "$fresh_profdata"', 'Build PGO profdata publish must require the fresh profdata artifact before rotating slots'),
+        ('if cmp -s "$fresh_profdata" "$profdata_push_dir/profiles/0.profdata"; then', 'Build PGO profdata publish must skip a profile already in slot 0'),
         ('cp "$fresh_profdata" "$profiles_dir/0.profdata"', 'Build PGO profdata publish must place fresh profile data in slot 0'),
         ('for slot in 0 1 2 3; do', 'Build PGO profdata publish must keep a four-slot profile window'),
         ('merge_args+=("--weighted-input=$((4 - slot)),profiles/${slot}.profdata")', 'Build PGO profdata publish must weight newer profile slots more heavily'),
@@ -5593,8 +5629,8 @@ def validate_required_snippets(repo_root, bash):
         ('cd "$scratch_dir"', 'Build PGO profdata publish must merge profdata from the bounded-window scratch directory'),
         ('merge_args=()', 'Build PGO profdata publish must build the bounded-window merge input list from scratch'),
         ('test "${#merge_args[@]}" -gt 0', 'Build PGO profdata publish must require at least one profdata input before merging'),
-        ('llvm-profdata merge -o x265.profdata "${merge_args[@]}"', 'Build PGO profdata publish must merge the bounded-window profdata inputs into x265.profdata'),
-        ('llvm-profdata show x265.profdata >/dev/null', 'Build PGO profdata publish must validate the merged profdata artifact before publication'),
+        ('"$llvm_profdata" merge -o x265.profdata "${merge_args[@]}"', 'Build PGO profdata publish must merge the bounded-window profdata inputs into x265.profdata'),
+        ('"$llvm_profdata" show x265.profdata >/dev/null', 'Build PGO profdata publish must validate the merged profdata artifact before publication'),
         ('setup_deps_action="$GITHUB_WORKSPACE/x265/.github/actions/setup-windows-deps/action.yml"', 'Build PGO profdata publish must load dependency defaults from the checked-out setup-windows-deps action'),
         ('git -C "$profdata_push_dir" fetch origin "$profdata_branch" --depth=1', 'Build PGO profdata publish must refetch the computed profdata branch immediately before the remote advancement check'),
     ):

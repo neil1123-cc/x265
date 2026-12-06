@@ -1489,15 +1489,22 @@ def pgo_step_requirements():
     return (
         ('validate-guardrails', 'Check CI guardrails', (
             'python .github/scripts/run_python_ci_guard_bundle.py --suite pgo',
+            'bash -n .github/scripts/package_pgo_tools.sh',
+            'python -B .github/scripts/test_pgo_training.py',
         )),
-        ('generate', 'Run PGO Profiling Workload', (
-            'check_cxx20_commands_profiling "$profile_build_dir"',
-            'llvm-profdata merge -output=../x265.profdata "${profraw_files[@]}"',
-            'llvm-profdata show --summary ../x265.profdata || llvm-profdata show --detailed-summary ../x265.profdata',
+        ('generate', 'Package PGO Tools', (
+            'bash x265/.github/scripts/package_pgo_tools.sh "$PROFILE_TARGET"',
         )),
-        ('generate', 'Push Profdata to Branch', (
+        ('train', 'Run PGO Profiling Workload', (
+            'python x265/.github/scripts/pgo_training.py train pgo-tools ${{ matrix.depth }} pgo-raw',
+        )),
+        ('merge', 'Merge PGO Raw Profiles', (
+            'python x265/.github/scripts/pgo_training.py merge pgo-tools pgo-shards pgo-merged',
+        )),
+        ('publish', 'Push Profdata to Branch', (
+            'python x265/.github/scripts/pgo_training.py verify-merged pgo-tools pgo-merged',
             'target_cpu=x86-64',
-            'profile_target="${{ github.event.inputs.profile_target || \'all\' }}"',
+            'profile_target="$PROFILE_TARGET"',
             'copy_if_exists "profiles/0.profdata" "$profiles_dir/1.profdata"',
             'python x265/.github/scripts/check_profdata_metadata.py "$profdata_push_dir/metadata.json"',
             '--expected-cpu="$target_cpu"',

@@ -183,8 +183,8 @@ python .github/scripts/check_ci_guards.py --repo-root .
 
 Profiling 构建和 `llvm-profdata` 产物用于采集 profile、维护 PGO 数据和验证工具链。使用预编译 CLI 编码时，只需下载对应的编码器包。 [Build Profiling](.github/workflows/build-profiling.yml)
 
-- **生成**。基线工作流只生成 `x86-64` 的有界窗口 profdata，按 `profdata-x86-64-<profile_target>` 分支维护。`profile_target` 可取 `8b-lib`、`12b-lib` 和 `all`。分支按 CPU 和目标区分，LLVM 版本记录在元数据中。 [基线 PGO 工作流](.github/workflows/build-pgo.yml)
-- **选择**。Build 优先读取 `profdata-<cpu>-<profile_target>`。目标 CPU 分支缺失或校验失败时，回退到同一目标的 `x86-64` 基线。专用构建使用对应的 `-march=<cpu>`，分支的元数据必须包含匹配的 `target_cpu`。分支 push 构建只读取 `all`，手动或标签触发的完整构建读取三类 profdata。 [Build 的 PGO 配置](.github/workflows/build.yml#L1198)
+- **生成**。基线工作流为 `x86-64` 训练 `8b-lib`、`12b-lib` 或 `all`。`all` 使用同一插桩 CLI，三个 runner 分别执行 8、10、12-bit 的 21 项训练，再用随构建打包的 LLVM 工具合并 63 份原始 profile。关闭手动运行的 `publish` 可下载和审阅合并产物。启用时，工作流按目标分支排队发布，新数据进入 `profiles/0.profdata`，四个槽按从新到旧 `4:3:2:1` 加权。 [基线 PGO 工作流](.github/workflows/build-pgo.yml)
+- **选择**。普通 Build 优先读取 `profdata-<cpu>-all`。目标 CPU 分支缺失或校验失败时，回退到 `profdata-x86-64-all`。专用构建使用对应的 `-march=<cpu>`，分支的元数据必须包含匹配的 `target_cpu`。分支推送、手动和 tag 构建共用这条选择链。 [Build 的 PGO 配置](.github/workflows/build.yml#L1198)
 - **校验**。元数据记录源提交、目标 CPU、LLVM profdata 工具链、布局，以及 FFmpeg、mimalloc、obuparse、L-SMASH 和 GOP muxer 的依赖缓存键。CPU 专用数据通常由本地脚本基于 Build Profiling 产物生成，使用 FFmpeg 缓存后缀 `profiling-v1-clang`，基线使用 `pgo-v1-clang`。工具链或源提交不同时会在构建摘要中提示。必需元数据或依赖缓存信息校验失败时，Build 会拒绝使用该份数据。 [元数据校验脚本](.github/scripts/check_profdata_metadata.py)
 
 ## 🙌 来源与致谢
