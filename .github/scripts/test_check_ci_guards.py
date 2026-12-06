@@ -2246,7 +2246,7 @@ def main():
                         repo,
                         Path('source/encoder/threadedme.cpp'),
                         '\n'.join((
-                            'bool ThreadedME::create()',
+                            'bool ThreadedME::create(int rows, int cols)',
                             '{',
                             '    m_tld = new ThreadLocalData[m_tldCount];',
                             '    if (!m_tld[i].analysis.create(m_tld))',
@@ -2258,7 +2258,7 @@ def main():
                         repo,
                         Path('source/encoder/encoder.cpp'),
                         '\n'.join((
-                            'if (!m_threadedME->create())',
+                            'if (!m_threadedME->create(rows, cols))',
                             '{',
                             '    X265_FREE(m_threadedME);',
                             '    m_threadedME = nullptr;',

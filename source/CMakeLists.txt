@@ -107,7 +107,7 @@ else()
 endif()
 
 # X265_BUILD must be incremented each time the public API is changed
-set(X265_BUILD 218)
+set(X265_BUILD 219)
 configure_file("${PROJECT_SOURCE_DIR}/x265.def.in"
                "${PROJECT_BINARY_DIR}/x265.def")
 configure_file("${PROJECT_SOURCE_DIR}/x265_config.h.in"
@@ -719,7 +719,7 @@ int main() {
             x265_add_definitions(-mstackrealign)
         endif()
     endif()
-    # Disable exceptions. Reduce executable size, increase compability.
+    # Keep compute-only units small; resource-owning boundaries override this below.
     check_cxx_compiler_flag(-fno-exceptions CC_HAS_FNO_EXCEPTIONS_FLAG)
     if(CC_HAS_FNO_EXCEPTIONS_FLAG)
         x265_add_definitions(-fno-exceptions)
@@ -1086,6 +1086,17 @@ endif()
 
 add_subdirectory(encoder)
 add_subdirectory(common)
+# Exceptions must unwind every resource-owning frame on the path to an API catch.
+if(MSVC)
+    set(X265_EXCEPTION_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
+else()
+    set(X265_EXCEPTION_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-fexceptions>")
+endif()
+set_property(SOURCE encoder/api.cpp encoder/encoder.cpp encoder/frameencoder.cpp
+    encoder/threadedme.cpp encoder/ratecontrol.cpp DIRECTORY encoder
+    APPEND PROPERTY COMPILE_OPTIONS ${X265_EXCEPTION_OPTIONS})
+set_property(SOURCE common/threadpool.cpp DIRECTORY common
+    APPEND PROPERTY COMPILE_OPTIONS ${X265_EXCEPTION_OPTIONS})
 if(NUMA_FOUND AND NUMA_V2)
     target_include_directories(common PRIVATE ${NUMA_INCLUDE_DIR})
 endif()

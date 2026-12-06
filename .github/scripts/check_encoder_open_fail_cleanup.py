@@ -6,14 +6,16 @@ from pathlib import Path
 API_TARGET = Path('source/encoder/api.cpp')
 ENCODER_TARGET = Path('source/encoder/encoder.cpp')
 REQUIRED_API_SNIPPETS = (
-    'if (encoder && encoder->m_param)',
+    'static void destroyFailedEncoder(Encoder* encoder)',
+    'if (encoder->m_param)',
     'encoder->stopJobs();',
     'encoder->destroy();',
-    'else',
+    'for (x265_param* param : encoder->m_paramBase)',
     'PARAM_NS::x265_param_free(param);',
-    'PARAM_NS::x265_param_free(latestParam);',
-    'PARAM_NS::x265_param_free(zoneParam);',
     'delete encoder;',
+    'std::unique_ptr<Encoder, decltype(&destroyFailedEncoder)> owner(encoder, destroyFailedEncoder);',
+    'return owner.release();',
+    'catch (const std::bad_alloc&)',
 )
 REQUIRED_ENCODER_SNIPPETS = (
     'm_numPools = 0;',
@@ -46,14 +48,18 @@ def check_repo(repo_root):
             if snippet not in api_text:
                 failures.append((API_TARGET.as_posix(), 0, f'missing encoder-open fail cleanup guardrail: {snippet}'))
 
-        fail_pos = api_text.find('fail:')
-        cleanup_guard_pos = api_text.find('if (encoder && encoder->m_param)', fail_pos if fail_pos != -1 else 0)
+        fail_pos = api_text.find('static void destroyFailedEncoder(Encoder* encoder)')
+        cleanup_guard_pos = api_text.find('if (encoder->m_param)', fail_pos if fail_pos != -1 else 0)
         stop_pos = api_text.find('encoder->stopJobs();', cleanup_guard_pos if cleanup_guard_pos != -1 else 0)
         destroy_pos = api_text.find('encoder->destroy();', stop_pos if stop_pos != -1 else 0)
         free_pos = api_text.find('PARAM_NS::x265_param_free(param);', destroy_pos if destroy_pos != -1 else 0)
         delete_pos = api_text.find('delete encoder;', free_pos if free_pos != -1 else 0)
-        if -1 in (fail_pos, cleanup_guard_pos, stop_pos, destroy_pos, free_pos, delete_pos) or not (
-            fail_pos < cleanup_guard_pos < stop_pos < destroy_pos < free_pos < delete_pos
+        open_pos = api_text.find('x265_encoder *x265_encoder_open(x265_param *p) try')
+        owner_pos = api_text.find('owner(encoder, destroyFailedEncoder);', max(open_pos, 0))
+        param_pos = api_text.find('encoder->m_paramBase[0] =', max(open_pos, 0))
+        if not (
+            0 <= fail_pos < cleanup_guard_pos < stop_pos < destroy_pos < free_pos < delete_pos < open_pos
+            < owner_pos < param_pos
         ):
             failures.append((API_TARGET.as_posix(), 0, 'x265_encoder_open must stop jobs and destroy a partially initialized encoder before falling back to manual param frees'))
 

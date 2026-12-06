@@ -69,9 +69,9 @@ def check_encoder(repo_root):
         return match.group(1) if match else ''
 
     create = method_body('create')
-    if 'if (!m_threadedME->create())' not in create:
-        failures.append((ENCODER_TARGET.as_posix(), 0, 'missing threadedME create cleanup guardrail: if (!m_threadedME->create())'))
-    elif not re.search(r'if \(!m_threadedME->create\(\)\)\s*\{[^}]*m_param->bThreadedME = 0;', create):
+    if 'if (!m_threadedME->create(rows, cols))' not in create:
+        failures.append((ENCODER_TARGET.as_posix(), 0, 'missing threadedME create cleanup guardrail: if (!m_threadedME->create(rows, cols))'))
+    elif not re.search(r'if \(!m_threadedME->create\(rows, cols\)\)\s*\{[^}]*m_param->bThreadedME = 0;', create):
         failures.append((ENCODER_TARGET.as_posix(), 0, 'Encoder::create must disable ThreadedME when creation fails'))
 
     # Bound worker pools retain proxies that refer to m_threadedME until shutdown.

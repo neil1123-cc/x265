@@ -30,8 +30,10 @@
 #include "nal.h"
 #include "bitcost.h"
 #include "svt.h"
+#include "ratecontrol.h"
 
 #include <algorithm>
+#include <memory>
 
 #if ENABLE_LIBVMAF
 #include "libvmaf/libvmaf.h"
@@ -170,7 +172,26 @@ static bool closeCsvLogAfterWriteFailure(x265_param* param, FILE*& csvfp, const 
     return true;
 }
 
-x265_encoder *x265_encoder_open(x265_param *p)
+static void destroyFailedEncoder(Encoder* encoder)
+{
+#ifdef SVT_HEVC
+    svt_release_app_context(encoder);
+#endif
+    if (encoder->m_param)
+    {
+        encoder->m_aborted = true;
+        encoder->stopJobs();
+        encoder->destroy();
+    }
+    else
+    {
+        for (x265_param* param : encoder->m_paramBase)
+            PARAM_NS::x265_param_free(param);
+    }
+    delete encoder;
+}
+
+x265_encoder *x265_encoder_open(x265_param *p) try
 {
     if (!p)
         return nullptr;
@@ -195,6 +216,7 @@ x265_encoder *x265_encoder_open(x265_param *p)
         x265_log(p, X265_LOG_ERROR, "Unable to allocate encoder instance\n");
         return nullptr;
     }
+    std::unique_ptr<Encoder, decltype(&destroyFailedEncoder)> owner(encoder, destroyFailedEncoder);
     encoder->m_paramBase[0] = PARAM_NS::x265_param_alloc();
     encoder->m_paramBase[1] = PARAM_NS::x265_param_alloc();
     encoder->m_paramBase[2] = PARAM_NS::x265_param_alloc();
@@ -316,7 +338,7 @@ x265_encoder *x265_encoder_open(x265_param *p)
 
         memcpy(param->svtHevcParam, encoder->m_svtAppData->svtHevcParams, sizeof(EB_H265_ENC_CONFIGURATION));
         encoder->m_param = param;
-        return encoder;
+        return owner.release();
     }
 #endif
 
@@ -404,24 +426,29 @@ x265_encoder *x265_encoder_open(x265_param *p)
         goto fail;
 
     x265_print_params(param);
-    return encoder;
+    encoder->m_cliFinishStats = [](x265_encoder* enc, x265_encoder::StatsStage stage) {
+        Encoder* e = static_cast<Encoder*>(enc);
+        if (stage == x265_encoder::ANALYSIS_FINISH)
+            return e->finishAnalysis();
+        bool complete = stage != x265_encoder::STATS_DISCARD && !e->m_aborted && !e->m_numDelayedPic;
+        return stage == x265_encoder::STATS_CLOSE ? e->m_rateControl->closeStats(complete) : e->m_rateControl->finishStats(complete);
+    };
+    encoder->m_cliMoveStats = [](x265_encoder* enc, const char* stats, const char* cutree) {
+        return static_cast<Encoder*>(enc)->m_rateControl->moveStats(stats, cutree);
+    };
+    return owner.release();
 
 fail:
-#ifdef SVT_HEVC
-    svt_release_app_context(encoder);
-#endif
-    if (encoder && encoder->m_param)
-    {
-        encoder->stopJobs();
-        encoder->destroy();
-    }
-    else
-    {
-        PARAM_NS::x265_param_free(param);
-        PARAM_NS::x265_param_free(latestParam);
-        PARAM_NS::x265_param_free(zoneParam);
-    }
-    delete encoder;
+    return nullptr;
+}
+catch (const std::bad_alloc&)
+{
+    x265_log(p, X265_LOG_ERROR, "Unable to allocate encoder resources\n");
+    return nullptr;
+}
+catch (...)
+{
+    x265_log(p, X265_LOG_ERROR, "Unexpected error initializing encoder\n");
     return nullptr;
 }
 
@@ -710,6 +737,7 @@ int x265_encoder_encode(x265_encoder* enc, x265_nal** pp_nal, uint32_t* pi_nal, 
     {
         x265_log(encoder->m_param, X265_LOG_ERROR,
                  "x265_picture.quantOffsets is unsupported because the public API does not expose a verifiable buffer length\n");
+        encoder->m_aborted = true;
         return -1;
     }
 
@@ -939,6 +967,13 @@ fail:
     }
 #endif
 
+    if (pic_in && encoder->m_param->rc.bStatWrite && encoder->m_rateControl->statsFinished())
+    {
+        x265_log(encoder->m_param, X265_LOG_ERROR, "cannot accept input after pass statistics have been finalized\n");
+        encoder->m_aborted = true;
+        return -1;
+    }
+
     // While flushing, we cannot return 0 until the entire stream is flushed
     do
     {
@@ -966,7 +1001,7 @@ fail:
     else if (pi_nal)
         *pi_nal = 0;
 
-    if (numEncoded && encoder->m_param->csvLogLevel && encoder->m_outputCount >= encoder->m_latestParam->chunkStart)
+    if (numEncoded > 0 && encoder->m_param->csvLogLevel && encoder->m_outputCount >= encoder->m_latestParam->chunkStart)
     {
         for (int layer = 0; layer < encoder->m_param->numLayers; layer++)
             x265_csvlog_frame(encoder->m_param, pic_out + layer);
@@ -974,6 +1009,14 @@ fail:
 
     if (numEncoded < 0)
         encoder->m_aborted = true;
+
+    if (!pic_in && !numEncoded && !encoder->m_numDelayedPic && !encoder->m_cliStatsDeferred &&
+        !encoder->m_latestParam->forceFlush && !encoder->m_externalFlush &&
+        !encoder->m_rateControl->finishStats(!encoder->m_aborted))
+    {
+        encoder->m_aborted = true;
+        return -1;
+    }
 
     if ((!encoder->m_numDelayedPic && !numEncoded) && (encoder->m_param->bEnableEndOfSequence || encoder->m_param->bEnableEndOfBitstream))
     {
@@ -1096,6 +1139,10 @@ void x265_encoder_close(x265_encoder *enc)
 #endif
 
         encoder->stopJobs();
+        // A completed encode may close without a terminal flush, including in zero-latency mode.
+        if (encoder->m_param->rc.bStatWrite && !encoder->m_cliStatsDeferred && !encoder->m_aborted &&
+            !encoder->m_numDelayedPic && encoder->m_outputCount > 0)
+            encoder->m_rateControl->finishStats(true);
         encoder->printSummary();
         encoder->destroy();
         delete encoder;

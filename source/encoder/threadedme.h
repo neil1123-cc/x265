@@ -210,7 +210,7 @@ public:
     /**
      * @brief Creates thread local data for all registered physical pools
      */
-    bool create();
+    bool create(int rows, int cols);
 
     /**
      * @brief Initialize lookup table used to index PU offsets for all valid CTU sizes.

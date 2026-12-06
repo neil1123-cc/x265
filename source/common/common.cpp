@@ -292,6 +292,13 @@ int x265_rename(const char* oldName, const char* newName)
     const auto newPath = utf8ToWidePath(newName);
     return newPath ? _wrename(oldPath.get(), newPath.get()) : -1;
 }
+
+int x265_replace_file(const char* source, const char* target)
+{
+    const auto from = utf8ToWidePath(source);
+    const auto to = utf8ToWidePath(target);
+    return from && to && MoveFileExW(from.get(), to.get(), MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+}
 #endif
 
 double x265_ssim2dB(double ssim)

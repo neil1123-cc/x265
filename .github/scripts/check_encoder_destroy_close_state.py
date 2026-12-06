@@ -9,21 +9,24 @@ FORBIDDEN_SNIPPETS = (
     'std::ferror(m_analysisFileOut) || std::fclose(m_analysisFileOut)',
     'std::ferror(m_naluFile) || std::fclose(m_naluFile)',
     'std::ferror(m_param->csvfpt) || std::fclose(m_param->csvfpt)',
+    'x265_unlink(name);',
 )
 REQUIRED_SNIPPETS = (
     'bool closeFailed = std::ferror(m_analysisFileIn) != 0;',
     'if (std::fclose(m_analysisFileIn))',
+    'm_analysisFileIn = nullptr;',
     'if (closeFailed)',
     'x265_log_file(m_param, X265_LOG_WARNING, "failed to close analysis input file \\"%s\\"\\n", name);',
     'bool closeFailed = std::ferror(m_analysisFileOut) != 0;',
     'if (std::fclose(m_analysisFileOut))',
     'if (closeFailed)',
     'x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize analysis stats file \\"%s\\"\\n", name);',
-    'char* temp = strcatFilename(name, ".temp");',
-    'x265_unlink(name);',
-    'bError = x265_rename(temp, name);',
-    'x265_log_file(m_param, X265_LOG_ERROR, "failed to rename analysis stats file to \\"%s\\"\\n", name);',
-    'X265_FREE(temp);',
+    'else if (!m_aborted && !m_cliDiscardAnalysis && !m_numDelayedPic &&',
+    'm_analysisRecordsWritten > 0 && m_analysisRecordsWritten == m_outputCount)',
+    'published = x265_replace_file(m_analysisTempPath, name) == 0;',
+    'if (!published && x265_unlink(m_analysisTempPath))',
+    'X265_FREE_ZERO(m_analysisTempPath);',
+    'finishAnalysis();',
     'bool closeFailed = std::ferror(m_naluFile) != 0;',
     'if (std::fclose(m_naluFile))',
     'if (closeFailed)',
@@ -55,14 +58,16 @@ def check_repo(repo_root):
 
     analysis_in_close = region.find('bool closeFailed = std::ferror(m_analysisFileIn) != 0;')
     analysis_out_close = region.find('bool closeFailed = std::ferror(m_analysisFileOut) != 0;')
-    temp_assign = region.find('char* temp = strcatFilename(name, ".temp");')
-    rename_call = region.find('bError = x265_rename(temp, name);')
-    temp_free = region.find('X265_FREE(temp);')
+    publish_guard = region.find('m_analysisRecordsWritten > 0 && m_analysisRecordsWritten == m_outputCount)')
+    rename_call = region.find('published = x265_replace_file(m_analysisTempPath, name) == 0;')
+    temp_remove = region.find('if (!published && x265_unlink(m_analysisTempPath))')
+    temp_free = region.find('X265_FREE_ZERO(m_analysisTempPath);')
+    finish = region.find('finishAnalysis();')
     nalu_close = region.find('bool closeFailed = std::ferror(m_naluFile) != 0;')
     csv_close = region.find('bool closeFailed = std::ferror(m_param->csvfpt) != 0;')
-    if -1 not in (analysis_in_close, analysis_out_close, temp_assign, rename_call, temp_free, nalu_close, csv_close):
-        if not (analysis_in_close < analysis_out_close < temp_assign < rename_call < temp_free < nalu_close < csv_close):
-            failures.append((TARGET.as_posix(), 0, 'encoder destroy must finalize and rename analysis stats before closing user SEI and CSV files'))
+    if not (0 <= analysis_in_close < analysis_out_close < publish_guard < rename_call < temp_remove
+            < temp_free < finish < nalu_close < csv_close):
+        failures.append((TARGET.as_posix(), 0, 'encoder destroy must finalize and rename analysis stats before closing user SEI and CSV files'))
 
     return failures
 

@@ -44,130 +44,73 @@ def expect_fail(result, expected):
         raise AssertionError(result.stdout)
 
 
+TARGET = 'source/encoder/ratecontrol.cpp'
+GOOD_SOURCE = r'''
+bool RateControl::closeStats(bool encodeComplete)
+{
+    auto closeOutput = [&](FILE*& file, const char* suffix)
+    {
+        bool closeFailed = ferror(file) != 0;
+        if (fclose(file))
+            closeFailed = true;
+        file = nullptr;
+        if (closeFailed)
+            reportError(suffix);
+        return !closeFailed;
+    };
+    const bool statsClosed = closeOutput(m_statFileOut, "");
+    const bool cutreeClosed = closeOutput(m_cutreeStatFileOut, ".cutree");
+    m_statsFinishedOk = statsClosed && cutreeClosed && !m_statsWriteFailed;
+    return m_statsFinishedOk;
+}
+bool RateControl::finishStats(bool encodeComplete)
+{
+    const bool publish = closeStats(encodeComplete) && encodeComplete;
+    if (publish)
+    {
+        fs::rename(m_cutreeTempPath, cutree, error);
+        fs::rename(m_statsTempPath, stats, error);
+        if (error && cutreePublished)
+            fs::rename(backup, cutree, rollbackError);
+    }
+}
+void RateControl::destroy()
+{
+    finishStats(false);
+    unmapCutreeStats();
+    char *cutreeFileName = strcatFilename(fileName, ".cutree");
+    bool closeFailed = ferror(m_cutreeStatFileIn) != 0;
+    if (fclose(m_cutreeStatFileIn))
+        closeFailed = true;
+    if (closeFailed)
+        x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \"%s\"\n", cutreeFileName ? cutreeFileName : fileName);
+    X265_FREE(cutreeFileName);
+}
+bool RateControl::splitdeltaPOC();
+'''
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/encoder/ratecontrol.cpp': '\n'.join((
-                    'bool closeFailed = ferror(m_statFileOut) != 0;',
-                    'if (fclose(m_statFileOut))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize output stats file \\"%s\\"\\n", fileName);',
-                    'char *tmpFileName = strcatFilename(fileName, ".temp");',
-                    'x265_unlink(fileName);',
-                    'bError = x265_rename(tmpFileName, fileName);',
-                    'X265_FREE(tmpFileName);',
-                    'char *tmpFileName = strcatFilename(fileName, ".cutree.temp");',
-                    'char *newFileName = strcatFilename(fileName, ".cutree");',
-                    'bool closeFailed = ferror(m_cutreeStatFileOut) != 0;',
-                    'if (fclose(m_cutreeStatFileOut))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize cutree output stats file \\"%s\\"\\n", newFileName ? newFileName : fileName);',
-                    'x265_unlink(newFileName);',
-                    'bError = x265_rename(tmpFileName, newFileName);',
-                    'X265_FREE(tmpFileName);',
-                    'X265_FREE(newFileName);',
-                    'unmapCutreeStats();',
-                    'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
-                    'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
-                    'if (fclose(m_cutreeStatFileIn))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
-                    'X265_FREE(cutreeFileName);',
-                )) + '\n',
-            },
-        )
+        write_targets(root, {TARGET: GOOD_SOURCE})
         expect_pass(run_checker(root))
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(root, {'source/encoder/ratecontrol.cpp': 'fclose(m_statFileOut);\n'})
-        expect_fail(run_checker(root), 'missing ratecontrol destroy close guardrail')
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/encoder/ratecontrol.cpp': '\n'.join((
-                    'bool closeFailed = ferror(m_statFileOut) != 0;',
-                    'if (fclose(m_statFileOut))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize output stats file \\"%s\\"\\n", fileName);',
-                    'char *tmpFileName = strcatFilename(fileName, ".temp");',
-                    'x265_unlink(fileName);',
-                    'bError = x265_rename(tmpFileName, fileName);',
-                    'X265_FREE(tmpFileName);',
-                    'char *tmpFileName = strcatFilename(fileName, ".cutree.temp");',
-                    'char *newFileName = strcatFilename(fileName, ".cutree");',
-                    'bool closeFailed = ferror(m_cutreeStatFileOut) != 0;',
-                    'if (fclose(m_cutreeStatFileOut))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize cutree output stats file \\"%s\\"\\n", newFileName ? newFileName : fileName);',
-                    'x265_unlink(newFileName);',
-                    'bError = x265_rename(tmpFileName, newFileName);',
-                    'X265_FREE(tmpFileName);',
-                    'X265_FREE(newFileName);',
-                    'unmapCutreeStats();',
-                    'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
-                    'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
-                    'if (fclose(m_cutreeStatFileIn))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
-                    'X265_FREE(cutreeFileName);',
-                    'if (ferror(m_statFileOut) || fclose(m_statFileOut))',
-                    '    return;',
-                )) + '\n',
-            },
+        probes = (
+            (GOOD_SOURCE.replace('if (fclose(file))', 'if (ferror(file) || fclose(file))'), NORMALIZED_PROBES[0]),
+            (GOOD_SOURCE.replace('finishStats(false);', 'finishStats(true);'), NORMALIZED_PROBES[1]),
+            (GOOD_SOURCE.replace('fs::rename(m_statsTempPath, stats, error);',
+                                 'x265_unlink(fileName);\n        fs::rename(m_statsTempPath, stats, error);'),
+             NORMALIZED_PROBES[0]),
+            (GOOD_SOURCE.replace('closeStats(encodeComplete) && encodeComplete', 'encodeComplete'), NORMALIZED_PROBES[2]),
+            (GOOD_SOURCE.replace('fs::rename(backup, cutree, rollbackError);', ''),
+             NORMALIZED_PROBES[1]),
+            (GOOD_SOURCE.replace('    unmapCutreeStats();\n', '').replace(
+                'X265_FREE(cutreeFileName);', 'X265_FREE(cutreeFileName);\n    unmapCutreeStats();'), NORMALIZED_PROBES[3]),
         )
-        expect_fail(run_checker(root), 'forbidden ratecontrol destroy short-circuit close regression')
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_targets(
-            root,
-            {
-                'source/encoder/ratecontrol.cpp': '\n'.join((
-                    'char *tmpFileName = strcatFilename(fileName, ".temp");',
-                    'x265_unlink(fileName);',
-                    'bError = x265_rename(tmpFileName, fileName);',
-                    'bool closeFailed = ferror(m_statFileOut) != 0;',
-                    'if (fclose(m_statFileOut))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize output stats file \\"%s\\"\\n", fileName);',
-                    'X265_FREE(tmpFileName);',
-                    'char *tmpFileName = strcatFilename(fileName, ".cutree.temp");',
-                    'char *newFileName = strcatFilename(fileName, ".cutree");',
-                    'bool closeFailed = ferror(m_cutreeStatFileOut) != 0;',
-                    'if (fclose(m_cutreeStatFileOut))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize cutree output stats file \\"%s\\"\\n", newFileName ? newFileName : fileName);',
-                    'x265_unlink(newFileName);',
-                    'bError = x265_rename(tmpFileName, newFileName);',
-                    'X265_FREE(tmpFileName);',
-                    'X265_FREE(newFileName);',
-                    'unmapCutreeStats();',
-                    'char *cutreeFileName = strcatFilename(fileName, ".cutree");',
-                    'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
-                    'if (fclose(m_cutreeStatFileIn))',
-                    '    closeFailed = true;',
-                    'if (closeFailed)',
-                    '    x265_log_file(m_param, X265_LOG_WARNING, "failed to close cutree input stats file \\"%s\\"\\n", cutreeFileName ? cutreeFileName : fileName);',
-                    'X265_FREE(cutreeFileName);',
-                )) + '\n',
-            },
-        )
-        expect_fail(run_checker(root), 'ratecontrol destroy must only rename stats files after a successful close')
+        for source, expected in probes:
+            write_targets(root, {TARGET: source})
+            expect_fail(run_checker(root), expected)
 
     print('Ratecontrol destroy close guard tests passed')
 

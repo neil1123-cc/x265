@@ -808,9 +808,8 @@ bool ThreadPool::start()
 
 void ThreadPool::stopWorkers()
 {
-    if (m_workers)
+    if (m_isActive.exchange(false))
     {
-        m_isActive.store(false);
         for (int i = 0; i < m_numWorkers; i++)
         {
             while (!(SLEEPBITMAP_LOAD(&m_sleepBitmap) & ((sleepbitmap_t)1 << i)))

@@ -1228,10 +1228,10 @@ void FrameEncoder::compressFrame(int layer)
     vmafFrameLevelScore();
 #endif
 
-    m_tmeDepLock.acquire();
-    m_tmeDeps.clear();
-    m_tmeDeps.resize(m_numRows);
-    m_tmeDepLock.release();
+    {
+        ScopedLock lock(m_tmeDepLock);
+        std::fill(m_tmeDeps.begin(), m_tmeDeps.end(), TMEDependencyState{});
+    }
 
     if (m_param->maxSlices > 1)
     {

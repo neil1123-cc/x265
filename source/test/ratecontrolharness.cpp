@@ -15,6 +15,8 @@
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -61,6 +63,167 @@ bool check(bool good, const char* message)
     if (!good)
         fprintf(stderr, "Rate control regression: %s\n", message);
     return good;
+}
+
+bool testStatsDiscard(x265_param param, Encoder& encoder)
+{
+    namespace fs = std::filesystem;
+    const fs::path directory = ".tmp-x265-stats-" + std::to_string(x265_mdate());
+    std::error_code error;
+    if (!check(fs::create_directory(directory, error), "create temporary stats test directory"))
+        return false;
+    const auto stats = directory / "protected.stats";
+    const auto cutree = directory / "protected.stats.cutree";
+    { std::ofstream(stats, std::ios::binary) << "old stats"; }
+    { std::ofstream(cutree, std::ios::binary) << "old cutree"; }
+    auto read = [](const fs::path& path)
+    {
+        std::ifstream stream(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+
+    param.bEnableSBRC = 0;
+    param.rc.bStatRead = 0;
+    param.rc.bStatWrite = 1;
+    param.rc.cuTree = 1;
+    param.rc.dataShareMode = X265_SHARE_MODE_FILE;
+    std::snprintf(param.rc.statFileName, sizeof(param.rc.statFileName), "%s", stats.string().c_str());
+    encoder.m_encodedFrameNum = 1;
+    bool ok = true;
+    for (int test = 0; test < 3; test++)
+    {
+        RateControl rc(param, &encoder);
+        if (!check(rc.init(SPS{}), "open both temporary stats streams"))
+        {
+            rc.destroy();
+            ok = false;
+            break;
+        }
+        bool expected = false;
+        if (test != 1)
+        {
+            FrameData data;
+            data.m_param = &param;
+            data.m_frameStats = {};
+            data.m_avgQpRc = data.m_avgQpAq = 0;
+            Frame frame;
+            frame.m_encData = &data;
+            frame.m_lowres.sliceType = X265_TYPE_B;
+            RateControlEntry entry;
+            entry.sliceType = B_SLICE;
+            if (test == 2)
+            {
+                fs::path statsTemp;
+                for (const auto& entry : fs::directory_iterator(directory))
+                    if (entry.is_directory())
+                        statsTemp = entry.path() / "protected.stats.temp";
+                fclose(rc.m_statFileOut);
+                rc.m_statFileOut = x265_fopen(statsTemp.string().c_str(), "rb");
+            }
+            else
+                expected = true;
+            ok &= check(rc.m_statFileOut && bool(rc.writeRateControlFrameStats(&frame, &entry)) == (test == 2),
+                        "test stats write must succeed or fail as arranged");
+        }
+        ok &= check(rc.finishStats(test != 0) == expected, "aborted, empty and failed stats must not publish");
+        rc.destroy();
+        bool clean = true;
+        for (const auto& entry : fs::directory_iterator(directory))
+            clean &= !entry.is_directory();
+        ok &= check(clean && read(stats) == "old stats" && read(cutree) == "old cutree",
+                    "discard must preserve both previous stats files");
+    }
+
+    fs::remove(stats, error);
+    fs::remove(cutree, error);
+    fs::remove(directory, error);
+    return ok;
+}
+
+bool testStatsClose(const x265_api& api)
+{
+    namespace fs = std::filesystem;
+    constexpr int width = 64, height = 64;
+    const fs::path directory = ".tmp-x265-stats-close-" + std::to_string(x265_mdate());
+    std::error_code error;
+    if (!check(fs::create_directory(directory, error), "create API stats close test directory"))
+        return false;
+    const auto stats = directory / "protected.stats";
+    const std::string statsName = stats.string();
+    auto readStats = [&]()
+    {
+        std::ifstream stream(stats, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+
+    enum CloseMode { DIRECT, FORCED, FLUSHED, EMPTY, DELAYED, ABORTED };
+    bool ok = true;
+    for (CloseMode mode : { DIRECT, FORCED, FLUSHED, EMPTY, DELAYED, ABORTED })
+    {
+        { std::ofstream(stats, std::ios::binary) << "old stats"; }
+        x265_param param;
+        api.param_default_preset(&param, "ultrafast", "zerolatency");
+        api.param_parse(&param, "pools", "none");
+        param.logLevel = X265_LOG_ERROR;
+        param.sourceWidth = width;
+        param.sourceHeight = height;
+        param.sourceBitDepth = param.internalBitDepth = api.bit_depth;
+        param.fpsNum = 24;
+        param.fpsDenom = 1;
+        param.frameNumThreads = 1;
+        param.lookaheadDepth = mode == DELAYED ? 5 : 0;
+        param.rc.rateControlMode = X265_RC_ABR;
+        param.rc.bitrate = 200;
+        param.rc.bStatWrite = 1;
+        param.rc.cuTree = 0;
+        std::snprintf(param.rc.statFileName, sizeof(param.rc.statFileName), "%s", statsName.c_str());
+        std::unique_ptr<x265_encoder, decltype(api.encoder_close)> enc(api.encoder_open(&param), api.encoder_close);
+        if (!check(bool(enc), "open API first-pass encoder"))
+        {
+            ok = false;
+            break;
+        }
+
+        std::array<pixel, width * height * 3 / 2> pixels;
+        pixels.fill(1 << (X265_DEPTH - 1));
+        x265_picture input{};
+        api.picture_init(&param, &input);
+        input.planes[0] = pixels.data();
+        input.planes[1] = pixels.data() + width * height;
+        input.planes[2] = pixels.data() + width * height * 5 / 4;
+        input.stride[0] = width * sizeof(pixel);
+        input.stride[1] = input.stride[2] = width * sizeof(pixel) / 2;
+        if (mode != EMPTY)
+            ok &= check(api.encoder_encode(enc.get(), nullptr, nullptr, &input, nullptr) == (mode == DELAYED ? 0 : 1),
+                        "submit a first-pass frame and observe pipeline delay");
+        if (mode == FORCED)
+        {
+            api.encoder_parameters(enc.get(), &param);
+            param.forceFlush = 2;
+            ok &= check(api.encoder_reconfig(enc.get(), &param) == 0, "enable forced API flush");
+        }
+        if (mode == FORCED || mode == FLUSHED)
+            ok &= check(api.encoder_encode(enc.get(), nullptr, nullptr, nullptr, nullptr) == 0, "flush completed first pass");
+        if (mode == ABORTED)
+        {
+            float unsupportedOffsets = 0;
+            input.quantOffsets = &unsupportedOffsets;
+            ok &= check(api.encoder_encode(enc.get(), nullptr, nullptr, &input, nullptr) < 0, "abort first pass after one output");
+        }
+
+        if (mode == FLUSHED)
+            ok &= check(readStats().starts_with("#options:"), "terminal flush must publish stats immediately");
+        enc.reset();
+        const auto result = readStats();
+        const bool publish = mode == DIRECT || mode == FORCED || mode == FLUSHED;
+        ok &= check(publish ? result.starts_with("#options:") && result.find("\nin:0 out:0 ") != std::string::npos : result == "old stats",
+                    "API close must publish complete stats and preserve previous stats after an incomplete encode");
+        for (const auto& entry : fs::directory_iterator(directory))
+            ok &= check(entry.path() == stats, "API close must clean up temporary stats");
+    }
+    fs::remove(stats, error);
+    fs::remove(directory, error);
+    return ok;
 }
 
 bool testSharedCutree(const x265_api* api)
@@ -271,7 +434,8 @@ bool testRateControlRegressions()
 #else
     const x265_api* api = X265_NS::x265_api_get(0);
 #endif
-    if (!check(api != nullptr, "get public API for CU-tree regressions") || !testSharedCutree(api))
+    if (!check(api != nullptr, "get public API for stats regressions") || !testStatsDiscard(param, *encoder) ||
+        !testStatsClose(*api) || !testSharedCutree(api))
         return false;
 
     x265_param zoneParams[2] = {};

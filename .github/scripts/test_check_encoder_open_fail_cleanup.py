@@ -51,19 +51,25 @@ def main():
             root,
             {
                 'source/encoder/api.cpp': '\n'.join((
-                    'fail:',
-                    'if (encoder && encoder->m_param)',
+                    'static void destroyFailedEncoder(Encoder* encoder)',
                     '{',
-                    '    encoder->stopJobs();',
-                    '    encoder->destroy();',
+                    '    if (encoder->m_param)',
+                    '    {',
+                    '        encoder->stopJobs();',
+                    '        encoder->destroy();',
+                    '    }',
+                    '    else',
+                    '        for (x265_param* param : encoder->m_paramBase)',
+                    '            PARAM_NS::x265_param_free(param);',
+                    '    delete encoder;',
                     '}',
-                    'else',
+                    'x265_encoder *x265_encoder_open(x265_param *p) try',
                     '{',
-                    '    PARAM_NS::x265_param_free(param);',
-                    '    PARAM_NS::x265_param_free(latestParam);',
-                    '    PARAM_NS::x265_param_free(zoneParam);',
+                    '    std::unique_ptr<Encoder, decltype(&destroyFailedEncoder)> owner(encoder, destroyFailedEncoder);',
+                    '    encoder->m_paramBase[0] = PARAM_NS::x265_param_alloc();',
+                    '    return owner.release();',
                     '}',
-                    'delete encoder;',
+                    'catch (const std::bad_alloc&) { return nullptr; }',
                 )) + '\n',
                 'source/encoder/encoder.cpp': '\n'.join((
                     'Encoder::Encoder()',
@@ -107,7 +113,7 @@ def main():
                 'source/encoder/encoder.cpp': 'Encoder::Encoder()\n{\n}\nvoid Encoder::destroy()\n{\n}\n',
             },
         )
-        expect_fail(run_checker(root), 'missing encoder-open fail cleanup guardrail: if (encoder && encoder->m_param)')
+        expect_fail(run_checker(root), 'missing encoder-open fail cleanup guardrail: if (encoder->m_param)')
 
     print('Encoder-open failure cleanup tests passed')
 

@@ -49,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 
 #if _MSC_VER
@@ -454,7 +455,7 @@ void Encoder::create()
                 m_aborted = true;
                 return;
             }
-            m_dupBuffer[i]->dupPic = nullptr;
+            m_dupBuffer[i]->dupPlane = nullptr;
             m_dupBuffer[i]->dupPic = x265_picture_alloc();
             if (!m_dupBuffer[i]->dupPic)
             {
@@ -463,7 +464,6 @@ void Encoder::create()
                 return;
             }
             x265_picture_init(p, m_dupBuffer[i]->dupPic);
-            m_dupBuffer[i]->dupPlane = nullptr;
             m_dupBuffer[i]->dupPlane = X265_MALLOC(char, framesize);
             if (!m_dupBuffer[i]->dupPlane)
             {
@@ -647,10 +647,12 @@ void Encoder::create()
 
     int lookaheadPools = m_numPools;
     ThreadPool* lookAheadThreadPool = 0;
+    std::unique_ptr<ThreadPool[]> reservedLookaheadPools;
     if (m_param->lookaheadThreads > 0)
     {
         int lookaheadTmePools = 0;
-        lookAheadThreadPool = ThreadPool::allocThreadPools(p, lookaheadPools, lookaheadTmePools, 1);
+        reservedLookaheadPools.reset(ThreadPool::allocThreadPools(p, lookaheadPools, lookaheadTmePools, 1));
+        lookAheadThreadPool = reservedLookaheadPools.get();
     }
     else
         lookAheadThreadPool = m_threadPool ? &m_threadPool[m_numTmePools] : nullptr;
@@ -661,6 +663,7 @@ void Encoder::create()
         m_aborted = true;
         return;
     }
+    reservedLookaheadPools.release(); // Lookahead owns its dedicated pool, if any.
     m_lookahead->m_numPools = lookaheadPools;
     if (lookaheadPools)
     {
@@ -669,7 +672,12 @@ void Encoder::create()
     }
     if (m_param->lookaheadThreads > 0)
         for (int i = 0; i < lookaheadPools; i++)
-            lookAheadThreadPool[i].start();
+            if (!lookAheadThreadPool[i].start())
+            {
+                x265_log(m_param, X265_LOG_ERROR, "Unable to start lookahead thread pool %d, aborting\n", i);
+                m_aborted = true;
+                return;
+            }
 
     char buf[128];
     int len = 0;
@@ -696,7 +704,7 @@ void Encoder::create()
 
     if (p->bThreadedME)
     {
-        if (!m_threadedME->create())
+        if (!m_threadedME->create(rows, cols))
         {
             m_param->bThreadedME = 0;
             x265_log(m_param, X265_LOG_ERROR, "Failed to create threadedME thread pool, --threaded-me disabled\n");
@@ -869,7 +877,10 @@ void Encoder::create()
         else
         {
             m_analysisFileOut = x265_fopen(temp, "wb");
-            X265_FREE(temp);
+            if (m_analysisFileOut)
+                m_analysisTempPath = temp;
+            else
+                X265_FREE(temp);
         }
         if (!m_analysisFileOut)
         {
@@ -902,7 +913,10 @@ void Encoder::create()
             else
             {
                 m_analysisFileOut = x265_fopen(temp, "wb");
-                X265_FREE(temp);
+                if (m_analysisFileOut)
+                    m_analysisTempPath = temp;
+                else
+                    X265_FREE(temp);
             }
             if (!m_analysisFileOut)
             {
@@ -1557,6 +1571,57 @@ static bool copyDupPictureSideData(x265_picture* dest, const x265_picture* src, 
     return true;
 }
 
+bool Encoder::finishAnalysis()
+{
+    if (m_analysisFileIn)
+    {
+        const char* name = std::strlen(m_param->analysisLoad) ? m_param->analysisLoad : m_param->analysisReuseFileName;
+        if (!std::strlen(name))
+            name = defaultAnalysisFileName;
+        bool closeFailed = std::ferror(m_analysisFileIn) != 0;
+        if (std::fclose(m_analysisFileIn))
+            closeFailed = true;
+        m_analysisFileIn = nullptr;
+        if (closeFailed)
+            x265_log_file(m_param, X265_LOG_WARNING, "failed to close analysis input file \"%s\"\n", name);
+    }
+
+    bool analysisFailed = false;
+    if (m_analysisTempPath)
+    {
+        const char* name = std::strlen(m_param->analysisSave) ? m_param->analysisSave : m_param->analysisReuseFileName;
+        if (!std::strlen(name))
+            name = defaultAnalysisFileName;
+        bool published = false;
+        if (m_analysisFileOut)
+        {
+            bool closeFailed = std::ferror(m_analysisFileOut) != 0;
+            if (std::fclose(m_analysisFileOut))
+                closeFailed = true;
+            m_analysisFileOut = nullptr;
+            if (closeFailed)
+            {
+                analysisFailed = true;
+                x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize analysis stats file \"%s\"\n", name);
+            }
+            else if (!m_aborted && !m_cliDiscardAnalysis && !m_numDelayedPic &&
+                     m_analysisRecordsWritten > 0 && m_analysisRecordsWritten == m_outputCount)
+            {
+                published = x265_replace_file(m_analysisTempPath, name) == 0;
+                if (!published)
+                {
+                    analysisFailed = true;
+                    x265_log_file(m_param, X265_LOG_ERROR, "failed to replace analysis stats file \"%s\"\n", name);
+                }
+            }
+        }
+        if (!published && x265_unlink(m_analysisTempPath))
+            x265_log_file(m_param, X265_LOG_WARNING, "failed to remove temporary analysis file \"%s\"\n", m_analysisTempPath);
+        X265_FREE_ZERO(m_analysisTempPath);
+    }
+    return !analysisFailed;
+}
+
 void Encoder::destroy()
 {
     if (m_foveaGazeFile)
@@ -1656,46 +1721,7 @@ void Encoder::destroy()
 
     X265_FREE(m_offsetEmergency);
 
-    if (m_analysisFileIn)
-    {
-        const char* name = std::strlen(m_param->analysisLoad) ? m_param->analysisLoad : m_param->analysisReuseFileName;
-        if (!std::strlen(name))
-            name = defaultAnalysisFileName;
-        bool closeFailed = std::ferror(m_analysisFileIn) != 0;
-        if (std::fclose(m_analysisFileIn))
-            closeFailed = true;
-        if (closeFailed)
-            x265_log_file(m_param, X265_LOG_WARNING, "failed to close analysis input file \"%s\"\n", name);
-    }
-
-    if (m_analysisFileOut)
-    {
-        const char* name = std::strlen(m_param->analysisSave) ? m_param->analysisSave : m_param->analysisReuseFileName;
-        if (!std::strlen(name))
-            name = defaultAnalysisFileName;
-        bool closeFailed = std::ferror(m_analysisFileOut) != 0;
-        if (std::fclose(m_analysisFileOut))
-            closeFailed = true;
-        if (closeFailed)
-        {
-            x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize analysis stats file \"%s\"\n", name);
-        }
-        else
-        {
-            int bError = 1;
-            char* temp = strcatFilename(name, ".temp");
-            if (temp)
-            {
-                x265_unlink(name);
-                bError = x265_rename(temp, name);
-            }
-            if (bError)
-            {
-                x265_log_file(m_param, X265_LOG_ERROR, "failed to rename analysis stats file to \"%s\"\n", name);
-            }
-            X265_FREE(temp);
-        }
-     }
+    finishAnalysis();
     if (m_naluFile)
     {
         bool closeFailed = std::ferror(m_naluFile) != 0;
@@ -3269,8 +3295,11 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 Slice* slice = outFrame->m_encData->m_slice;
                 x265_frame_stats* frameData = nullptr;
 
-                /* Free up inputPic->analysisData since it has already been used */
-                if ((std::strlen(m_param->analysisLoad) && !std::strlen(m_param->analysisSave)) || ((m_param->bAnalysisType == AVC_INFO) && slice->m_sliceType != I_SLICE))
+                /* Release analysis data when it is no longer needed or will not be exported. */
+                const bool saveAnalysis = m_param->analysisSave[0] != '\0';
+                if ((m_param->analysisLoad[0] && !saveAnalysis) ||
+                    (m_param->bAnalysisType == AVC_INFO && slice->m_sliceType != I_SLICE) ||
+                    (saveAnalysis && !pic_out))
                     x265_free_analysis_data(m_param, &outFrame->m_analysisData);
                 if (pic_out)
                 {
@@ -3298,7 +3327,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     }
 
                     /* Dump analysis data from pic_out to file in save mode and free */
-                    if (std::strlen(m_param->analysisSave))
+                    if (saveAnalysis)
                     {
                         pic_out[sLayer].analysisData.poc = pic_out[sLayer].poc;
                         pic_out[sLayer].analysisData.sliceType = pic_out[sLayer].sliceType;
@@ -3418,7 +3447,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
                 if ((m_outputCount + 1) >= m_param->chunkStart)
                     finishFrameStats(outFrame, curEncoder, frameData, m_pocLast, sLayer);
-                if (std::strlen(m_param->analysisSave))
+                if (pic_out && saveAnalysis)
                 {
                     pic_out[sLayer].analysisData.frameBits = frameData->bits;
                     if (!slice->isIntra())
@@ -7816,7 +7845,10 @@ void Encoder::writeAnalysisFile(x265_analysis_data* analysis, FrameData &curEncD
         X265_FWRITE((WeightParam*)analysis->wt, sizeof(WeightParam), numPlanes * numDir, m_analysisFileOut);
 
     if (m_param->analysisSaveReuseLevel < 2)
+    {
+        m_analysisRecordsWritten++;
         return;
+    }
 
     if (analysis->sliceType == X265_TYPE_IDR || analysis->sliceType == X265_TYPE_I)
     {
@@ -7856,6 +7888,7 @@ void Encoder::writeAnalysisFile(x265_analysis_data* analysis, FrameData &curEncD
 
     }
 #undef X265_FWRITE
+    m_analysisRecordsWritten++;
     return;
 
 frameRecordSizeFail:
@@ -7992,6 +8025,7 @@ void Encoder::writeAnalysisFileRefine(x265_analysis_data* analysis, FrameData &c
         X265_FWRITE((analysis->interData)->modes, sizeof(uint8_t), depthBytes, m_analysisFileOut);
     }
 #undef X265_FWRITE
+    m_analysisRecordsWritten++;
     return;
 
 distortionRecordSizeFail:

@@ -395,6 +395,7 @@ int ScalerFilter::initCoeff(int flag, int inc, int srcW, int dstW, int filtAlign
     filter_copy_c(filter, filter2, size);
 
     delete[](filter);
+    filter = nullptr;
 
     // try to reduce the filter-size (step1 find size and shift left)
     // Assume it is near normalized (*0.5 or *2.0 is OK but * 0.001 is not).

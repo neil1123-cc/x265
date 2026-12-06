@@ -10,7 +10,7 @@ CHECKER = Path(__file__).with_name('check_threadedme_create_guards.py')
 # Coverage probes used by the scan for ThreadedME create guardrails.
 NORMALIZED_PROBES = (
     'ThreadedME::create must reject allocation/init failures and roll back partial thread-local state',
-    'missing threadedME create cleanup guardrail: if (!m_threadedME->create())',
+    'missing threadedME create cleanup guardrail: if (!m_threadedME->create(rows, cols))',
 )
 
 
@@ -44,7 +44,7 @@ def expect_fail(result, expected):
 
 def valid_threadedme_text():
     return '\n'.join((
-        'bool ThreadedME::create()',
+        'bool ThreadedME::create(int rows, int cols)',
         '{',
         '    m_tld = new (std::nothrow) ThreadLocalData[m_tldCount];',
         '    if (!m_tld)',
@@ -75,7 +75,7 @@ def valid_encoder_text():
     return '\n'.join((
         'void Encoder::create()',
         '{',
-        '    if (!m_threadedME->create())',
+        '    if (!m_threadedME->create(rows, cols))',
         '    {',
         '        m_param->bThreadedME = 0;',
         '    }',

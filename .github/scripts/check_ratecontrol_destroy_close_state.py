@@ -5,30 +5,24 @@ from pathlib import Path
 
 TARGET = Path('source/encoder/ratecontrol.cpp')
 FORBIDDEN_SNIPPETS = (
+    'ferror(file) || fclose(file)',
     'ferror(m_statFileOut) || fclose(m_statFileOut)',
     'ferror(m_cutreeStatFileOut) || fclose(m_cutreeStatFileOut)',
     'ferror(m_cutreeStatFileIn) || fclose(m_cutreeStatFileIn)',
+    'x265_unlink(fileName);',
+    'x265_unlink(newFileName);',
 )
 REQUIRED_SNIPPETS = (
-    'bool closeFailed = ferror(m_statFileOut) != 0;',
-    'if (fclose(m_statFileOut))',
+    'bool closeFailed = ferror(file) != 0;',
+    'if (fclose(file))',
     'closeFailed = true;',
+    'file = nullptr;',
     'if (closeFailed)',
-    'x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize output stats file \\"%s\\"\\n", fileName);',
-    'char *tmpFileName = strcatFilename(fileName, ".temp");',
-    'x265_unlink(fileName);',
-    'bError = x265_rename(tmpFileName, fileName);',
-    'X265_FREE(tmpFileName);',
-    'bool closeFailed = ferror(m_cutreeStatFileOut) != 0;',
-    'if (fclose(m_cutreeStatFileOut))',
-    'closeFailed = true;',
-    'if (closeFailed)',
-    'x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize cutree output stats file \\"%s\\"\\n", newFileName ? newFileName : fileName);',
-    'char *tmpFileName = strcatFilename(fileName, ".cutree.temp");',
-    'char *newFileName = strcatFilename(fileName, ".cutree");',
-    'x265_unlink(newFileName);',
-    'bError = x265_rename(tmpFileName, newFileName);',
-    'X265_FREE(newFileName);',
+    'return !closeFailed;',
+    'm_statsFinishedOk = statsClosed && cutreeClosed && !m_statsWriteFailed;',
+    'if (error && cutreePublished)',
+    'fs::rename(backup, cutree, rollbackError);',
+    'finishStats(false);',
     'bool closeFailed = ferror(m_cutreeStatFileIn) != 0;',
     'if (fclose(m_cutreeStatFileIn))',
     'closeFailed = true;',
@@ -47,7 +41,7 @@ def check_repo(repo_root):
         return [(TARGET.as_posix(), 0, 'missing file')]
 
     text = path.read_text(encoding='utf-8', errors='ignore')
-    region_start = text.find('void RateControl::destroy()')
+    region_start = text.find('bool RateControl::closeStats(bool encodeComplete)')
     region_end = text.find('bool RateControl::splitdeltaPOC', region_start)
     region = text[region_start:region_end] if -1 not in (region_start, region_end) else text
     failures = []
@@ -58,21 +52,14 @@ def check_repo(repo_root):
         if snippet not in region:
             failures.append((TARGET.as_posix(), 0, f'missing ratecontrol destroy close guardrail: {snippet}'))
 
-    stat_close = region.find('bool closeFailed = ferror(m_statFileOut) != 0;')
-    stat_tmp = region.find('char *tmpFileName = strcatFilename(fileName, ".temp");')
-    stat_rename = region.find('bError = x265_rename(tmpFileName, fileName);')
-    stat_free = region.find('X265_FREE(tmpFileName);')
-    cutree_tmp = region.find('char *tmpFileName = strcatFilename(fileName, ".cutree.temp");')
-    cutree_new = region.find('char *newFileName = strcatFilename(fileName, ".cutree");')
-    cutree_out_close = region.find('bool closeFailed = ferror(m_cutreeStatFileOut) != 0;')
-    cutree_rename = region.find('bError = x265_rename(tmpFileName, newFileName);')
-    cutree_tmp_free = region.find('X265_FREE(tmpFileName);', stat_free + 1)
-    cutree_new_free = region.find('X265_FREE(newFileName);')
-    if -1 not in (stat_close, stat_tmp, stat_rename, stat_free, cutree_tmp, cutree_new, cutree_out_close, cutree_rename, cutree_tmp_free, cutree_new_free):
-        if not (stat_close < stat_tmp < stat_rename < stat_free):
-            failures.append((TARGET.as_posix(), 0, 'ratecontrol destroy must only rename stats files after a successful close'))
-        if not (cutree_tmp < cutree_new < cutree_out_close < cutree_rename < cutree_tmp_free < cutree_new_free):
-            failures.append((TARGET.as_posix(), 0, 'ratecontrol destroy must only rename cutree stats files after a successful close'))
+    stat_close = region.find('const bool statsClosed = closeOutput(m_statFileOut, "");')
+    cutree_close = region.find('const bool cutreeClosed = closeOutput(m_cutreeStatFileOut, ".cutree");')
+    publish_check = region.find('const bool publish = closeStats(encodeComplete) && encodeComplete;')
+    publish_guard = region.find('if (publish)')
+    stat_rename = region.find('fs::rename(m_statsTempPath, stats, error);')
+    cutree_rename = region.find('fs::rename(m_cutreeTempPath, cutree, error);')
+    if not (0 <= stat_close < cutree_close < publish_check < publish_guard < cutree_rename < stat_rename):
+        failures.append((TARGET.as_posix(), 0, 'ratecontrol destroy must only rename cutree stats files after a successful close'))
 
     cutree_in_name = region.find('char *cutreeFileName = strcatFilename(fileName, ".cutree");')
     cutree_in_close = region.find('bool closeFailed = ferror(m_cutreeStatFileIn) != 0;')

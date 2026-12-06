@@ -46,7 +46,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <queue>
 #include <vector>
 
 namespace X265_NS {
@@ -284,7 +283,7 @@ public:
 
     int                      m_sLayerId;
 
-    std::queue<CTUTask>      m_tmeTasks;
+    std::vector<CTUTask>     m_tmeTasks;
     Lock                     m_tmeTasksLock;
 
     struct TMEDependencyState

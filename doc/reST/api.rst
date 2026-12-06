@@ -89,6 +89,13 @@ structures is large enough to handle all of the pictures it must keep
 internally.  The pool size is determined by the lookahead depth, the
 number of frame threads, and the maximum number of references.
 
+The native encoder returns a null pointer when initialization fails, including
+C++ allocation failures, after releasing partially initialized resources and
+stopping workers started by that call. CMake enables exception unwinding for
+the resource management units; compute-only units keep their
+existing compiler settings. This does not require the calling application to
+enable C++ exceptions.
+
 As indicated in the comment, **x265_param** is copied internally so the user
 may release their copy after allocating the encoder.  Changes made to
 their copy of the param structure have no affect on the encoder after it
