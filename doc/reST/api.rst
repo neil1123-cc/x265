@@ -92,7 +92,7 @@ number of frame threads, and the maximum number of references.
 The native encoder returns a null pointer when initialization fails, including
 C++ allocation failures, after releasing partially initialized resources and
 stopping workers started by that call. CMake enables exception unwinding for
-the resource management units; compute-only units keep their
+the resource management units and the CLI; compute-only units keep their
 existing compiler settings. This does not require the calling application to
 enable C++ exceptions.
 

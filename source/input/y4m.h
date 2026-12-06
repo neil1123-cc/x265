@@ -26,6 +26,9 @@
 
 #include "input.h"
 #include "threading.h"
+#include <atomic>
+#include <cstddef>
+#include <cstdio>
 #include <fstream>
 
 #define QUEUE_SIZE 5
@@ -47,6 +50,8 @@ protected:
 
     size_t framesize;
 
+    const int frameLimit;
+
     int depth;
 
     int width;
@@ -58,13 +63,14 @@ protected:
     bool alphaAvailable;
 
     std::atomic<bool> threadActive;
-    std::atomic<bool> failed{true};
+    std::atomic<bool> failed;
 
     ThreadSafeInteger readCount;
 
     ThreadSafeInteger writeCount;
     char* buf[QUEUE_SIZE];
     FILE *ifs;
+    RawInputStream stream;
     bool parseHeader();
     void threadMain();
 
@@ -76,9 +82,10 @@ public:
 
     virtual ~Y4MInput();
     void release();
-    bool isEof() const            { return ifs && feof(ifs); }
-    bool isFail() { return failed.load(); }
+    bool isEof() const            { return stream.isEof(); }
+    bool isFail()                 { return failed.load(); }
     void startReader();
+    void stopReader() override;
     bool readPicture(x265_picture&);
 
     const char *getName() const   { return "y4m"; }

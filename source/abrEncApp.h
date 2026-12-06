@@ -70,8 +70,9 @@ namespace X265_NS {
         AbrEncoder(CLIOptions cliopt[], uint8_t numEncodes, int& ret);
         bool allocBuffers();
         void abortQueues();
+        static void installSignalHandler();
         static bool isInterrupted();
-        void destroy();
+        void destroy(int& result);
 
     };
 

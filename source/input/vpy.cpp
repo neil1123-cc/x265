@@ -24,75 +24,138 @@
 #include "vpy.h"
 #include "common.h"
 
-static void frameDoneCallback(void* userData, const VSFrameRef* f, const int n, VSNodeRef* node, const char*)
-{
-    VSFDCallbackData* vpyCallbackData = static_cast<VSFDCallbackData*>(userData);
-
-    ++vpyCallbackData->completedFrames;
-
-    if(f)
-    {
-        vpyCallbackData->reorderMap[n] = f;
-
-        size_t retries = 0;
-        while((vpyCallbackData->completedFrames - vpyCallbackData->outputFrames) > vpyCallbackData->parallelRequests) // wait until x265 asks more frames
-        {
-            Sleep(15);
-            if(retries > vpyCallbackData->parallelRequests * 1.5) // we don't want to wait for eternity
-                break;
-            retries++;
-        }
-
-        if(vpyCallbackData->requestedFrames < vpyCallbackData->totalFrames && vpyCallbackData->isRunning) // don't ask for new frames if user cancelled execution
-        {
-            //x265::general_log(nullptr, "vpy", X265_LOG_FULL, "Callback: retries: %d, current frame: %d, requested: %d, completed: %d, output: %d  \n", retries, n, vpyCallbackData->requestedFrames.load(), vpyCallbackData->completedFrames.load(), vpyCallbackData->outputFrames.load());
-            vpyCallbackData->vsapi->getFrameAsync(vpyCallbackData->requestedFrames, node, frameDoneCallback, vpyCallbackData);
-            ++vpyCallbackData->requestedFrames;
-        }
-    }
-}
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <new>
 
 using namespace X265_NS;
 
-void VPYInput::load_vs() {
+void VS_CC VPYInput::frameDoneCallback(void* userData, const VSFrame* frame, int n, VSNode*, const char* error)
+{
+    auto* input = static_cast<VPYInput*>(userData);
+    std::lock_guard<std::mutex> lock(input->frameMutex);
+    if (!frame && !input->stopped && !input->cancelled())
+    {
+        input->asyncFailed = true;
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "error occurred while reading frame %d: %s\n", n, error ? error : "unknown VapourSynth error");
+    }
+    input->reorderFrames[n % input->reorderCapacity] = {frame, true};
+    --input->requestsInFlight;
+    // Keep the lock through notification so release cannot destroy callback state early.
+    input->frameChanged.notify_all();
+}
+
+bool VPYInput::requestNextFrame()
+{
+    int n;
+    {
+        std::lock_guard<std::mutex> lock(frameMutex);
+        if (stopped || asyncFailed || cancelled() || nextRequest >= totalFrames ||
+            nextRequest - nextFrame >= reorderCapacity)
+            return false;
+        n = nextRequest++;
+        ++requestsInFlight;
+    }
+    vsapi->getFrameAsync(n, node, frameDoneCallback, this);
+    return true;
+}
+
+void VPYInput::vs_open()
+{
+#if _WIN32
+    if (libname)
+        vss_library = LoadLibraryW(libname);
+    else if (const wchar_t* path = _wgetenv(L"VSSCRIPT_PATH"); path && *path)
+        vss_library = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    else
+        vss_library = LoadLibraryW(L"VSScript.dll");
+#else
+    const char* path = libname ? libname : std::getenv("VSSCRIPT_PATH");
+    const int flags = RTLD_GLOBAL | RTLD_NOW;
+    if (path && *path)
+    {
+        vss_library = dlopen(path, flags);
+        return;
+    }
+#ifdef __MACH__
+    vss_library = dlopen("libvapoursynth-script.dylib", flags);
+    if (!vss_library)
+        vss_library = dlopen("libvsscript.dylib", flags);
+#else
+    vss_library = dlopen("libvapoursynth-script.so", flags);
+    if (!vss_library)
+        vss_library = dlopen("libvsscript.so", flags);
+#endif
+#endif
+}
+
+void VPYInput::load_vs()
+{
     vpyFailed = true;
     vs_open();
+    if (cancelled())
+        return;
     if (!vss_library)
     {
         general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to load VapourSynth\n");
         return;
     }
-    LOAD_VS_FUNC(init, "_vsscript_init@0");
-    LOAD_VS_FUNC(finalize, "_vsscript_finalize@0");
-    LOAD_VS_FUNC(evaluateFile, "_vsscript_evaluateFile@12");
-    LOAD_VS_FUNC(freeScript, "_vsscript_freeScript@4");
-    LOAD_VS_FUNC(getError, "_vsscript_getError@4");
-    LOAD_VS_FUNC(getOutput, "_vsscript_getOutput@8");
-    LOAD_VS_FUNC(getCore, "_vsscript_getCore@4");
-    LOAD_VS_FUNC(getVSApi2, "_vsscript_getVSApi2@4");
-
-    if(!vss_func.init())
+    auto getScriptAPI = reinterpret_cast<decltype(&getVSScriptAPI)>(vs_address("getVSScriptAPI"));
+#if _WIN32 && !defined(_WIN64)
+    if (!getScriptAPI)
+        getScriptAPI = reinterpret_cast<decltype(&getVSScriptAPI)>(vs_address("_getVSScriptAPI@4"));
+    if (!getScriptAPI)
+        getScriptAPI = reinterpret_cast<decltype(&getVSScriptAPI)>(vs_address("getVSScriptAPI@4"));
+#endif
+    if (!getScriptAPI)
     {
-        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to initialize VapourSynth environment\n");
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to find the VapourSynth script API entry point\n");
         return;
     }
-    vpyCallbackData.vsapi = vsapi = vss_func.getVSApi2(VAPOURSYNTH_API_VERSION);
+    vssapi = getScriptAPI(VS_MAKE_VERSION(4, 1));
+    if (cancelled())
+        return;
+    if (!vssapi)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to initialize VSScript API 4.1\n");
+        return;
+    }
+    vsapi = vssapi->getVSAPI(VS_MAKE_VERSION(4, 0));
+    if (cancelled())
+        return;
+    if(!vsapi)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth API\n");
+        return;
+    }
 
     vpyFailed = false;
-    return;
-fail:
-    general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to load VapourSynth\n");
-    vs_close();
 }
 
 VPYInput::VPYInput(InputFileInfo& info)
+    : isCancelled(info.isCancelled)
 {
-    const char * filename_pos = strstr(info.filename, "]://");
-    if(info.filename[0] == '[' && filename_pos) {
+    if (cancelled())
+    {
+        vpyFailed = true;
+        return;
+    }
+
+    const char* filename_pos = info.filename[0] == '[' ? std::strstr(info.filename, "]://") : nullptr;
+    const char* scriptName = filename_pos ? filename_pos + 4 : info.filename;
+    const size_t scriptLength = std::strlen(scriptName);
+    const size_t libraryLength = filename_pos ? filename_pos - info.filename - 1 : 0;
+    if (scriptLength >= sizeof(real_filename) || libraryLength >= BUFFER_SIZE)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "VapourSynth input path is too long\n");
+        vpyFailed = true;
+        return;
+    }
+    std::memcpy(real_filename, scriptName, scriptLength + 1);
+    if (filename_pos) {
         char real_libname[BUFFER_SIZE] {0};
-        strncpy(real_libname, info.filename + 1, BUFFER_SIZE - 1);
-        strncpy(real_filename, filename_pos + 4, BUFFER_SIZE - 1);
-        real_libname[filename_pos - info.filename - 1] = 0;
+        std::memcpy(real_libname, info.filename + 1, libraryLength);
         #if _WIN32
             if(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, real_libname, -1, libname_buffer, sizeof(libname_buffer)/sizeof(wchar_t))) {
                 libname = libname_buffer;
@@ -103,80 +166,128 @@ VPYInput::VPYInput(InputFileInfo& info)
                 return;
             }
         #else
-            strncpy(libname_buffer, real_libname, BUFFER_SIZE);
+            std::snprintf(libname_buffer, sizeof(libname_buffer), "%s", real_libname);
             libname = libname_buffer;
         #endif
         general_log(nullptr, "vpy", X265_LOG_INFO, "Using external VapourSynth library from %s\n", real_libname);
     }
-    else {
-        strncpy(real_filename, info.filename, BUFFER_SIZE - 1);
-    }
 
     load_vs();
-    if(vpyFailed)
-        return;
-
-    if (info.skipFrames)
+    if (vpyFailed || cancelled())
     {
-        nextFrame = info.skipFrames;
-        vpyCallbackData.outputFrames = nextFrame;
-        vpyCallbackData.requestedFrames = nextFrame;
-        vpyCallbackData.completedFrames = nextFrame;
-        vpyCallbackData.startFrame = nextFrame;
-    }
-
-    if(vss_func.evaluateFile(&script, real_filename, efSetWorkingDir))
-    {
-        general_log(nullptr, "vpy", X265_LOG_ERROR, "Can't evaluate script: %s\n", vss_func.getError(script));
         vpyFailed = true;
-        vss_func.freeScript(script);
-        vss_func.finalize();
         return;
     }
 
-    node = vss_func.getOutput(script, 0);
-    if(!node)
+    nextFrame = info.skipFrames;
+
+    // The worker can only observe cancellation between synchronous library calls.
+    script = vssapi->createScript(nullptr);
+    if (cancelled() || !script)
+    {
+        if (!script && !cancelled())
+            general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to create VapourSynth script environment\n");
+        vpyFailed = true;
+        return;
+    }
+    vssapi->evalSetWorkingDir(script, 1);
+    const int scriptResult = vssapi->evaluateFile(script, real_filename);
+    if (cancelled())
+    {
+        vpyFailed = true;
+        return;
+    }
+    if (scriptResult)
+    {
+        const char* scriptError = vssapi->getError(script);
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "Can't evaluate script: %s\n", scriptError ? scriptError : "unknown VapourSynth script error");
+        vpyFailed = true;
+        return;
+    }
+
+    node = vssapi->getOutputNode(script, 0);
+    if (cancelled())
+    {
+        vpyFailed = true;
+        return;
+    }
+    if (!node || vsapi->getNodeType(node) != mtVideo)
     {
         general_log(nullptr, "vpy", X265_LOG_ERROR, "`%s' has no video data\n", real_filename);
         vpyFailed = true;
         return;
     }
 
-    const VSCoreInfo* core_info = vsapi->getCoreInfo(vss_func.getCore(script));
-    vpyCallbackData.parallelRequests = core_info->numThreads;
-    general_log(nullptr, "vpy", X265_LOG_INFO, "VapourSynth Core R%d\n", core_info->core);
+    VSCore* core = vssapi->getCore(script);
+    if(!core)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth core\n");
+        vpyFailed = true;
+        return;
+    }
+
+    VSCoreInfo coreInfo{};
+    vsapi->getCoreInfo(core, &coreInfo);
+    parallelRequests = (std::max)(1, coreInfo.numThreads);
+    general_log(nullptr, "vpy", X265_LOG_INFO, "VapourSynth Core R%d\n", coreInfo.core);
 
     const VSVideoInfo* vi = vsapi->getVideoInfo(node);
-    if(!isConstantFormat(vi))
+    if(!vi)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth video info\n");
+        vpyFailed = true;
+        return;
+    }
+    const VSVideoFormat& format = vi->format;
+    if (format.colorFamily == cfUndefined || vi->width <= 0 || vi->height <= 0)
     {
         general_log(nullptr, "vpy", X265_LOG_ERROR, "only constant video formats are supported\n");
         vpyFailed = true;
+        return;
     }
-
     info.width = vi->width;
     info.height = vi->height;
 
-    char errbuf[256];
+    if (nextFrame < 0 || nextFrame >= vi->numFrames)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "requested VapourSynth starting frame is outside the clip\n");
+        vpyFailed = true;
+        return;
+    }
+
+    if (cancelled())
+    {
+        vpyFailed = true;
+        return;
+    }
+    char errbuf[256]{};
     frame0 = vsapi->getFrame(nextFrame, node, errbuf, sizeof(errbuf));
+    if (cancelled())
+    {
+        vpyFailed = true;
+        return;
+    }
     if(!frame0)
     {
         general_log(nullptr, "vpy", X265_LOG_ERROR, "%s occurred while getting frame 0\n", errbuf);
         vpyFailed = true;
         return;
     }
+    const VSMap* frameProps0 = vsapi->getFramePropertiesRO(frame0);
+    if(!frameProps0)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth frame properties for frame 0\n");
+        vpyFailed = true;
+        return;
+    }
 
-    vpyCallbackData.reorderMap[nextFrame] = frame0;
-    ++vpyCallbackData.completedFrames;
-
-    const VSMap* frameProps0 = vsapi->getFramePropsRO(frame0);
-
-    info.sarWidth = vsapi->propNumElements(frameProps0, "_SARNum") > 0 ? vsapi->propGetInt(frameProps0, "_SARNum", 0, nullptr) : 0;
-    info.sarHeight =vsapi->propNumElements(frameProps0, "_SARDen") > 0 ? vsapi->propGetInt(frameProps0, "_SARDen", 0, nullptr) : 0;
+    info.sarWidth = vsapi->mapNumElements(frameProps0, "_SARNum") > 0 ? vsapi->mapGetInt(frameProps0, "_SARNum", 0, nullptr) : 0;
+    info.sarHeight = vsapi->mapNumElements(frameProps0, "_SARDen") > 0 ? vsapi->mapGetInt(frameProps0, "_SARDen", 0, nullptr) : 0;
     if(vi->fpsNum == 0 && vi->fpsDen == 0) // VFR detection
     {
         int errDurNum, errDurDen;
-        int64_t rateDen = vsapi->propGetInt(frameProps0, "_DurationNum", 0, &errDurNum);
-        int64_t rateNum = vsapi->propGetInt(frameProps0, "_DurationDen", 0, &errDurDen);
+        int64_t rateDen = vsapi->mapGetInt(frameProps0, "_DurationNum", 0, &errDurNum);
+        int64_t rateNum = vsapi->mapGetInt(frameProps0, "_DurationDen", 0, &errDurDen);
 
         if(errDurNum || errDurDen)
         {
@@ -203,39 +314,49 @@ VPYInput::VPYInput(InputFileInfo& info)
         info.fpsDenom = vi->fpsDen;
     }
 
-    info.frameCount = vpyCallbackData.totalFrames = vi->numFrames;
-    info.depth = vi->format->bitsPerSample;
+    info.frameCount = totalFrames = vi->numFrames;
+    info.depth = format.bitsPerSample;
 
-    if (info.encodeToFrame)
-    {
-        vpyCallbackData.totalFrames = info.encodeToFrame + nextFrame;
-    }
+    if (info.encodeToFrame > 0 && info.encodeToFrame < totalFrames - nextFrame)
+        totalFrames = info.encodeToFrame + nextFrame;
 
-    if(vi->format->bitsPerSample >= 8 && vi->format->bitsPerSample <= 16)
+    bool supportedFormat = false;
+    if (format.sampleType == stInteger && info.depth >= 8 && info.depth <= 16)
     {
-        if(vi->format->colorFamily == cmYUV)
+        if (format.colorFamily == cfYUV)
         {
-            if(vi->format->subSamplingW == 0 && vi->format->subSamplingH == 0) {
+            if (format.subSamplingW == 0 && format.subSamplingH == 0) {
                 info.csp = X265_CSP_I444;
+                supportedFormat = true;
                 general_log(nullptr, "vpy", X265_LOG_INFO, "Video colorspace: YUV444 (YV24)\n");
             }
-            else if(vi->format->subSamplingW == 1 && vi->format->subSamplingH == 0) {
+            else if (format.subSamplingW == 1 && format.subSamplingH == 0) {
                 info.csp = X265_CSP_I422;
+                supportedFormat = true;
                 general_log(nullptr, "vpy", X265_LOG_INFO, "Video colorspace: YUV422 (YV16)\n");
             }
-            else if(vi->format->subSamplingW == 1 && vi->format->subSamplingH == 1) {
+            else if (format.subSamplingW == 1 && format.subSamplingH == 1) {
                 info.csp = X265_CSP_I420;
+                supportedFormat = true;
                 general_log(nullptr, "vpy", X265_LOG_INFO, "Video colorspace: YUV420 (YV12)\n");
             }
         }
-        else if(vi->format->colorFamily == cmGray) {
+        else if (format.colorFamily == cfGray) {
             info.csp = X265_CSP_I400;
+            supportedFormat = true;
             general_log(nullptr, "vpy", X265_LOG_INFO, "Video colorspace: YUV400 (Y8)\n");
         }
     }
-    else
+    if (!supportedFormat)
     {
-        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\n", vi->format->name);
+        char pixelType[32]{};
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\n",
+                    vsapi->getVideoFormatName(&format, pixelType) ? pixelType : "unknown");
+        vpyFailed = true;
+        return;
+    }
+    if (cancelled())
+    {
         vpyFailed = true;
         return;
     }
@@ -243,19 +364,52 @@ VPYInput::VPYInput(InputFileInfo& info)
     general_log(nullptr, "vpy", X265_LOG_INFO, "Video resolution: %dx%d\n", info.width, info.height);
     general_log(nullptr, "vpy", X265_LOG_INFO, "Video framerate: %d/%d\n", info.fpsNum, info.fpsDenom);
     general_log(nullptr, "vpy", X265_LOG_INFO, "Video framecount: %d\n", info.frameCount);
+    // Include the synchronous first frame in the prefetch window.
+    const int capacity = (std::min)(parallelRequests, totalFrames - nextFrame - 1) + 1;
+    if (size_t(capacity) <= PTRDIFF_MAX / sizeof(FrameSlot))
+        reorderFrames = new (std::nothrow) FrameSlot[capacity]{};
+    if (!reorderFrames)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "VapourSynth frame queue allocation failed\n");
+        vpyFailed = true;
+        return;
+    }
+    reorderCapacity = capacity;
+    reorderFrames[nextFrame % reorderCapacity] = {frame0, true};
+    frame0 = nullptr;
+    nextRequest = nextFrame + 1;
     _info = info;
 }
 
 VPYInput::~VPYInput()
 {
-    if(frame0)
+    {
+        std::unique_lock<std::mutex> lock(frameMutex);
+        stopped = true;
+        frameChanged.notify_all();
+        frameChanged.wait(lock, [this] { return requestsInFlight == 0; });
+    }
+    for (int i = 0; i < reorderCapacity; ++i)
+        if (reorderFrames[i].frame)
+            vsapi->freeFrame(reorderFrames[i].frame);
+    delete[] reorderFrames;
+    X265_FREE(frame_buffer);
+
+    if(frame0 && vsapi)
+    {
         vsapi->freeFrame(frame0);
+        frame0 = nullptr;
+    }
 
-    if(node)
+    if(node && vsapi)
+    {
         vsapi->freeNode(node);
+        node = nullptr;
+    }
 
-    vss_func.freeScript(script);
-    vss_func.finalize();
+    if (script)
+        vssapi->freeScript(script);
+    script = nullptr;
 
     if(vss_library)
         vs_close();
@@ -263,60 +417,59 @@ VPYInput::~VPYInput()
 
 void VPYInput::startReader()
 {
-    general_log(nullptr, "vpy", X265_LOG_INFO, "using %d parallel requests\n", vpyCallbackData.parallelRequests);
+    if (vpyFailed || cancelled())
+        return;
 
-    const int requestStart = vpyCallbackData.completedFrames;
-    const int intitalRequestSize = std::min<int>(vpyCallbackData.parallelRequests, _info.frameCount - requestStart);
-    vpyCallbackData.requestedFrames = requestStart + intitalRequestSize;
+    general_log(nullptr, "vpy", X265_LOG_INFO, "using %d parallel requests\n", parallelRequests);
+    for (int i = 0; i < parallelRequests && requestNextFrame(); ++i)
+    {}
+}
 
-    for (int n = requestStart; n < requestStart + intitalRequestSize; n++)
-        vsapi->getFrameAsync(n, node, frameDoneCallback, &vpyCallbackData);
+void VPYInput::stopReader()
+{
+    std::lock_guard<std::mutex> lock(frameMutex);
+    stopped = true;
+    frameChanged.notify_all();
 }
 
 void VPYInput::release()
 {
-    vpyCallbackData.isRunning = false;
-
-    while (vpyCallbackData.requestedFrames != vpyCallbackData.completedFrames)
-    {
-        general_log(nullptr, "vpy", X265_LOG_INFO, "waiting completion of %d requested frames...    \r", vpyCallbackData.requestedFrames.load() - vpyCallbackData.completedFrames.load());
-        Sleep(100);
-    }
-
-    for (int frame = nextFrame; frame < vpyCallbackData.completedFrames; frame++)
-    {
-        const VSFrameRef* currentFrame = nullptr;
-        currentFrame = vpyCallbackData.reorderMap[frame];
-        vpyCallbackData.reorderMap.erase(frame);
-        if (currentFrame)
-        {
-            vsapi->freeFrame(currentFrame);
-        }
-    }
-
     delete this;
 }
 
 bool VPYInput::readPicture(x265_picture& pic)
 {
-    const VSFrameRef* currentFrame = nullptr;
+    auto addPlaneBytes = [](size_t& total, int height, ptrdiff_t stride, size_t& planeBytes) -> bool
+    {
+        if (height <= 0 || stride <= 0 || stride > INT_MAX)
+            return false;
+        planeBytes = (size_t)height * (size_t)stride;
+        if (planeBytes / (size_t)stride != (size_t)height || total > SIZE_MAX - planeBytes)
+            return false;
+        total += planeBytes;
+        return true;
+    };
 
-    if(nextFrame >= _info.frameCount)
+    const VSFrame* currentFrame = nullptr;
+
+    if (vpyFailed || cancelled() || isEof())
         return false;
 
-    while (!!!vpyCallbackData.reorderMap[nextFrame])
     {
-        Sleep(10); // wait for completition a bit
+        std::unique_lock<std::mutex> lock(frameMutex);
+        FrameSlot& slot = reorderFrames[nextFrame % reorderCapacity];
+        frameChanged.wait(lock, [this, &slot] { return stopped || cancelled() || slot.ready; });
+        if (stopped || cancelled())
+            return false;
+        currentFrame = slot.frame;
+        slot = {};
     }
-
-    currentFrame = vpyCallbackData.reorderMap[nextFrame];
-    vpyCallbackData.reorderMap.erase(nextFrame);
-    ++vpyCallbackData.outputFrames;
 
     if(!currentFrame)
     {
-        general_log(nullptr, "vpy", X265_LOG_ERROR, "error occurred while reading frame %d\n", nextFrame);
         vpyFailed = true;
+        stopReader();
+        return false;
     }
 
     pic.width = _info.width;
@@ -324,28 +477,77 @@ bool VPYInput::readPicture(x265_picture& pic)
     pic.colorSpace = _info.csp;
     pic.bitDepth = _info.depth;
 
-    if (frame_size == 0 || frame_buffer == nullptr) {
-        for (int i = 0; i < x265_cli_csps[_info.csp].planes; i++)
-            frame_size += vsapi->getFrameHeight(currentFrame, i) * vsapi->getStride(currentFrame, i);
-        frame_buffer = reinterpret_cast<uint8_t*>(x265_malloc(frame_size));
+    const int planeCount = x265_cli_csps[_info.csp].planes;
+    int planeHeights[3] = { 0 };
+    size_t planeBytes[3] = { 0 };
+
+    size_t requiredFrameSize = 0;
+    for (int i = 0; i < planeCount; i++)
+    {
+        planeHeights[i] = vsapi->getFrameHeight(currentFrame, i);
+        const ptrdiff_t stride = vsapi->getStride(currentFrame, i);
+        if (!addPlaneBytes(requiredFrameSize, planeHeights[i], stride, planeBytes[i]))
+        {
+            general_log(nullptr, "vpy", X265_LOG_ERROR, "Invalid VapourSynth frame geometry at frame %d plane %d\n", nextFrame, i);
+            vpyFailed = true;
+            stopReader();
+            vsapi->freeFrame(currentFrame);
+            return false;
+        }
+        pic.stride[i] = (int)stride;
     }
 
-    pic.framesize = frame_size;
+    if (!requiredFrameSize)
+    {
+        general_log(nullptr, "vpy", X265_LOG_ERROR, "Invalid VapourSynth frame size at frame %d\n", nextFrame);
+        vpyFailed = true;
+        stopReader();
+        vsapi->freeFrame(currentFrame);
+        return false;
+    }
+
+    if (requiredFrameSize > frame_size || frame_buffer == nullptr)
+    {
+        uint8_t* newFrameBuffer = reinterpret_cast<uint8_t*>(x265_malloc(requiredFrameSize));
+        if (!newFrameBuffer)
+        {
+            general_log(nullptr, "vpy", X265_LOG_ERROR, "VapourSynth input buffer allocation failed at frame %d\n", nextFrame);
+            vpyFailed = true;
+            stopReader();
+            vsapi->freeFrame(currentFrame);
+            return false;
+        }
+        X265_FREE(frame_buffer);
+        frame_buffer = newFrameBuffer;
+        frame_size = requiredFrameSize;
+    }
+
+    pic.framesize = requiredFrameSize;
 
     uint8_t* ptr = frame_buffer;
-    for(int i = 0; i < x265_cli_csps[_info.csp].planes; i++)
+    for (int i = 0; i < planeCount; i++)
     {
-        pic.stride[i] = vsapi->getStride(currentFrame, i);
         pic.planes[i] = ptr;
-        auto len = vsapi->getFrameHeight(currentFrame, i) * pic.stride[i];
+        if (ptr > frame_buffer + frame_size || planeBytes[i] > (size_t)(frame_buffer + frame_size - ptr))
+        {
+            general_log(nullptr, "vpy", X265_LOG_ERROR, "Invalid VapourSynth plane copy geometry at frame %d plane %d\n", nextFrame, i);
+            vpyFailed = true;
+            stopReader();
+            vsapi->freeFrame(currentFrame);
+            return false;
+        }
 
-        memcpy(pic.planes[i], const_cast<unsigned char*>(vsapi->getReadPtr(currentFrame, i)), len);
-        ptr += len;
+        std::memcpy(pic.planes[i], const_cast<unsigned char*>(vsapi->getReadPtr(currentFrame, i)), planeBytes[i]);
+        ptr += planeBytes[i];
     }
 
     vsapi->freeFrame(currentFrame);
 
-    nextFrame++; // for Eof method
+    {
+        std::lock_guard<std::mutex> lock(frameMutex);
+        ++nextFrame;
+    }
+    requestNextFrame();
 
     return true;
 }

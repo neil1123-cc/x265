@@ -973,6 +973,12 @@ jobs:
       if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
       run: build/10b/test/Mp4Test.exe
 
+    - name: Console Interrupt Regressions
+      if: matrix.target_cpu == 'x86-64' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+      run: |
+        python x265/source/test/check_console_interrupt.py build/10b/x265.exe --work-dir .tmp-console-interrupt
+        python x265/source/test/check_raw_input.py build/10b/x265.exe --work-dir .tmp-raw-input
+
     - name: Package
       run: |
         mkdir dist
