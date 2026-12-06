@@ -1,0 +1,54 @@
+name: Cache Windows compilation
+description: Cache Clang compilation and ThinLTO linking for each CPU and build kind
+
+inputs:
+  target-cpu:
+    description: CPU target of this build
+    required: true
+  kind:
+    description: release or profiling
+    required: true
+
+outputs:
+  key:
+    description: Compiler cache key for the save step
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+  cache-hit:
+    description: Whether the exact revision cache was restored
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Configure compiler cache
+      id: config
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.ccache")"
+        link_cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.thinlto-cache")"
+        launcher="$(cygpath -am "$(command -v ccache)")"
+        toolchain="$(clang -dumpversion)-$(ccache --version | head -1 | awk '{print $3}')"
+        {
+          echo "CCACHE_DIR=$cache_dir"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "CCACHE_MAXSIZE=256M"
+          echo "CMAKE_C_COMPILER_LAUNCHER=$launcher"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=$launcher"
+          echo "X265_THINLTO_FLAGS=-Wl,--thinlto-cache-dir=\"$link_cache_dir\" -Wl,--thinlto-cache-policy=cache_size_bytes=256m"
+        } >> "$GITHUB_ENV"
+        echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+
+    - name: Restore compiler cache
+      id: restore
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          .ccache
+          .thinlto-cache
+        key: x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-${{ github.event_name }}-${{ github.sha }}
+        restore-keys: x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-
+
+    - name: Reset compiler cache statistics
+      shell: msys2 {0}
+      run: ccache --zero-stats

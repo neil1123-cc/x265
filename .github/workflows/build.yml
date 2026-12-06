@@ -136,8 +136,6 @@ jobs:
           echo "PGO profdata unavailable: target=${target}"
         }
 
-        fetch_profdata 8b-lib profdata-${{ matrix.target_cpu }}-8b-lib profdata-x86-64-8b-lib x265.profdata
-        fetch_profdata 12b-lib profdata-${{ matrix.target_cpu }}-12b-lib profdata-x86-64-12b-lib x265.profdata
         fetch_profdata all profdata-${{ matrix.target_cpu }}-all profdata-x86-64-all x265.profdata
 
     - name: Setup Shared Dependencies
@@ -154,11 +152,10 @@ jobs:
             --enable-protocol=file \
             --cc=cc --cxx=c++ --cpu=x86-64
         use-mimalloc: 'true'
-        extra-msys2-packages: >-
-          mingw-w64-clang-x86_64-ffmpeg
-          mingw-w64-clang-x86_64-lldb
+        extra-msys2-packages: ${{ matrix.target_cpu == 'x86-64' && 'mingw-w64-clang-x86_64-ffmpeg mingw-w64-clang-x86_64-lldb' || '' }}
 
     - name: Smoke Test L-SMASH
+      if: matrix.target_cpu == 'x86-64'
       env:
         MSYSTEM: CLANG64
       shell: msys2 {0}
@@ -276,9 +273,16 @@ jobs:
         test -s smoke.mp4
         echo "L-SMASH smoke: PASS"
 
+    - name: Cache Windows compilation
+      id: compiler-cache
+      uses: ./x265/.github/actions/cache-windows-build
+      with:
+        target-cpu: ${{ matrix.target_cpu }}
+        kind: release
+
     # === Build x265 ===
     - name: Setup Build Dirs
-      run: mkdir -p build/8b build/10b build/12b build/8b-lib build/12b-lib build/all-8b-lib build/all-12b-lib build/all
+      run: mkdir -p build/8b build/10b build/12b build/all-8b-lib build/all-12b-lib build/all
 
     - name: Compile X265
       run: |
@@ -408,22 +412,6 @@ jobs:
           cmake "${cmake_common_args[@]}" -B "$build_dir" "$@"
         }
 
-        PGO_8B_LIB_FLAG=""
-        if [ -f build/x265-8b-lib.profdata ]; then
-          PGO_8B_LIB_FLAG="-fprofile-instr-use=$GITHUB_WORKSPACE/build/x265-8b-lib.profdata"
-          echo "Using 8b-lib PGO profdata"
-        else
-          echo "Building 8b-lib without PGO"
-        fi
-
-        PGO_12B_LIB_FLAG=""
-        if [ -f build/x265-12b-lib.profdata ]; then
-          PGO_12B_LIB_FLAG="-fprofile-instr-use=$GITHUB_WORKSPACE/build/x265-12b-lib.profdata"
-          echo "Using 12b-lib PGO profdata"
-        else
-          echo "Building 12b-lib without PGO"
-        fi
-
         PGO_ALL_FLAG=""
         if [ -f build/x265-all.profdata ]; then
           PGO_ALL_FLAG="-fprofile-instr-use=$GITHUB_WORKSPACE/build/x265-all.profdata"
@@ -433,8 +421,6 @@ jobs:
         fi
 
         CXX_FLAGS="${BASE_CXX_FLAGS}"
-        CXX_FLAGS_8B_LIB="${BASE_CXX_FLAGS} ${PGO_8B_LIB_FLAG}"
-        CXX_FLAGS_12B_LIB="${BASE_CXX_FLAGS} ${PGO_12B_LIB_FLAG}"
         CXX_FLAGS_ALL="${BASE_CXX_FLAGS} ${PGO_ALL_FLAG}"
 
         if [ "$FULL_BUILD" = true ]; then
@@ -447,7 +433,7 @@ jobs:
           configure_x265 build/8b \
             -DENABLE_SHARED=OFF \
             -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
-            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
+            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
           print_thinlto_cache build/8b
           run_ninja_logged 8b build/8b "$NINJA_JOBS_TRIPLE" &
           ninja_8b_pid=$!
@@ -457,7 +443,7 @@ jobs:
           configure_x265 build/10b \
             -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF -DENABLE_TESTS="$enable_10bit_tests" \
             -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
-            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
+            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
           print_thinlto_cache build/10b
           run_ninja_logged 10b build/10b "$NINJA_JOBS_TRIPLE" &
           ninja_10b_pid=$!
@@ -467,39 +453,13 @@ jobs:
           configure_x265 build/12b \
             -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DENABLE_SHARED=OFF \
             -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
-            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
+            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
           print_thinlto_cache build/12b
           run_ninja_logged 12b build/12b "$NINJA_JOBS_TRIPLE" &
           ninja_12b_pid=$!
           wait_for_jobs "$ninja_8b_pid" "$ninja_10b_pid" "$ninja_12b_pid"
           echo "=== Full CLI builds complete ==="
         fi
-
-        if [ "$FULL_BUILD" = true ]; then
-          # === Configure and build 8bit multilib ===
-          echo "=== Building 8bit multilib ==="
-          configure_x265 build/8b-lib \
-            -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=OFF \
-            -DCMAKE_CXX_FLAGS="$CXX_FLAGS_8B_LIB" \
-            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
-          print_thinlto_cache build/8b-lib
-          run_ninja_logged 8b-lib build/8b-lib "$NINJA_JOBS_PAIR" &
-          ninja_8b_lib_pid=$!
-
-          # === Configure and build 12bit multilib ===
-          echo "=== Building 12bit multilib ==="
-          configure_x265 build/12b-lib \
-            -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=OFF \
-            -DCMAKE_CXX_FLAGS="$CXX_FLAGS_12B_LIB" \
-            -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
-          print_thinlto_cache build/12b-lib
-          run_ninja_logged 12b-lib build/12b-lib "$NINJA_JOBS_PAIR" &
-          ninja_12b_lib_pid=$!
-          wait_for_jobs "$ninja_8b_lib_pid" "$ninja_12b_lib_pid"
-          echo "=== Full multilib builds complete ==="
-        fi
-
-        echo "=== All CLI and multilib builds complete ==="
 
         # === Build all-bit-depth version ===
         echo "=== Building all-bit-depth version ==="
@@ -508,7 +468,7 @@ jobs:
         configure_x265 build/all-8b-lib \
           -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=OFF \
           -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
-          -DCMAKE_EXE_LINKER_FLAGS=""
+          -DCMAKE_EXE_LINKER_FLAGS="${X265_THINLTO_FLAGS:-}"
         print_thinlto_cache build/all-8b-lib
         run_ninja_logged all-8b-lib build/all-8b-lib "$NINJA_JOBS_PAIR" &
         ninja_all_8b_lib_pid=$!
@@ -517,7 +477,7 @@ jobs:
         configure_x265 build/all-12b-lib \
           -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=OFF \
           -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
-          -DCMAKE_EXE_LINKER_FLAGS=""
+          -DCMAKE_EXE_LINKER_FLAGS="${X265_THINLTO_FLAGS:-}"
         print_thinlto_cache build/all-12b-lib
         run_ninja_logged all-12b-lib build/all-12b-lib "$NINJA_JOBS_PAIR" &
         ninja_all_12b_lib_pid=$!
@@ -532,12 +492,24 @@ jobs:
           -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF \
           -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
           -DOBUPARSE_LIBRARY=/usr/local/lib/libobuparse.a \
-          -DCMAKE_EXE_LINKER_FLAGS=""
-        echo "=== All builds complete ==="
+          -DCMAKE_EXE_LINKER_FLAGS="${X265_THINLTO_FLAGS:-}"
         run_ninja_logged all build/all
         echo "=== All builds complete ==="
 
         echo "Keeping built executables unstripped until packaging"
+
+    - name: Compiler cache statistics
+      if: always() && env.CCACHE_DIR != ''
+      run: ccache --show-stats --verbose
+
+    - name: Save compiler cache
+      if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          .ccache
+          .thinlto-cache
+        key: ${{ steps.compiler-cache.outputs.key }}
 
     - name: RAW Smoke (All CLI)
       if: matrix.target_cpu == 'x86-64'
