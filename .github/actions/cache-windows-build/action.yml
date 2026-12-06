@@ -1,13 +1,16 @@
 name: Cache Windows compilation
-description: Cache Clang compilation, ThinLTO linking and NASM objects
+description: Cache Windows compilation, ThinLTO linking and NASM objects
 
 inputs:
   target-cpu:
     description: CPU target of this build
     required: true
   kind:
-    description: release or profiling
+    description: Isolated build or diagnostics cache namespace
     required: true
+  compiler:
+    description: Compiler used for the cache identity
+    default: clang
 
 outputs:
   key:
@@ -30,18 +33,14 @@ runs:
       id: config
       shell: msys2 {0}
       env:
+        CACHE_COMPILER: ${{ inputs.compiler }}
         NASM_INPUTS_HASH: ${{ hashFiles('x265/source/common/x86/**', 'x265/source/CMakeLists.txt', 'x265/source/common/CMakeLists.txt', 'x265/source/cmake/*ASM*', 'x265/.github/scripts/cache_nasm.py', 'x265/.github/scripts/nasm_ci_rules.cmake', 'x265/.github/scripts/build_x265_profiling.sh', 'x265/.github/actions/cache-windows-build/action.yml', 'x265/.github/actions/build-x265-profiling/action.yml', 'x265/.github/workflows/build*.yml') }}
       run: |
         set -euo pipefail
         cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.ccache")"
         link_cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.thinlto-cache")"
         launcher="$(cygpath -am "$(command -v ccache)")"
-        toolchain="$(clang -dumpversion)-$(ccache --version | head -1 | awk '{print $3}')"
-        nasm="$(command -v nasm.exe)"
-        nasm_path=$(cygpath -am "$nasm")
-        nasm_hash=$(sha256sum "$nasm" | cut -d ' ' -f 1)
-        nasm_location=$(printf '%s\n' "$nasm_path" "$cache_dir" | sha256sum | cut -d ' ' -f 1)
-        nasm_rules="$(cygpath -am "$GITHUB_ACTION_PATH/../../scripts/nasm_ci_rules.cmake")"
+        toolchain="$("$CACHE_COMPILER" -dumpversion)-$(ccache --version | head -1 | awk '{print $3}')"
         {
           echo "CCACHE_DIR=$cache_dir"
           echo "CCACHE_COMPILERCHECK=content"
@@ -49,14 +48,22 @@ runs:
           echo "CMAKE_C_COMPILER_LAUNCHER=$launcher"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=$launcher"
           echo "X265_THINLTO_FLAGS=-Wl,--thinlto-cache-dir=\"$link_cache_dir\" -Wl,--thinlto-cache-policy=cache_size_bytes=256m"
-          echo "X265_NASM_CACHE_DIR=$(cygpath -am "$GITHUB_WORKSPACE/.nasm-cache")"
-          echo "X265_NASM_RULES=$nasm_rules"
         } >> "$GITHUB_ENV"
         echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-        echo "nasm=$nasm_hash" >> "$GITHUB_OUTPUT"
-        echo "nasm-location=$nasm_location" >> "$GITHUB_OUTPUT"
-        if [[ "$NASM_INPUTS_HASH" =~ ^[0-9a-f]{64}$ ]]; then
-          echo "nasm-inputs=$NASM_INPUTS_HASH" >> "$GITHUB_OUTPUT"
+        if nasm=$(command -v nasm.exe); then
+          nasm_path=$(cygpath -am "$nasm")
+          nasm_hash=$(sha256sum "$nasm" | cut -d ' ' -f 1)
+          nasm_location=$(printf '%s\n' "$nasm_path" "$cache_dir" | sha256sum | cut -d ' ' -f 1)
+          nasm_rules="$(cygpath -am "$GITHUB_ACTION_PATH/../../scripts/nasm_ci_rules.cmake")"
+          {
+            echo "X265_NASM_CACHE_DIR=$(cygpath -am "$GITHUB_WORKSPACE/.nasm-cache")"
+            echo "X265_NASM_RULES=$nasm_rules"
+          } >> "$GITHUB_ENV"
+          echo "nasm=$nasm_hash" >> "$GITHUB_OUTPUT"
+          echo "nasm-location=$nasm_location" >> "$GITHUB_OUTPUT"
+          if [[ "$NASM_INPUTS_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "nasm-inputs=$NASM_INPUTS_HASH" >> "$GITHUB_OUTPUT"
+          fi
         fi
 
     - name: Restore compiler cache
@@ -67,7 +74,9 @@ runs:
           .ccache
           .thinlto-cache
         key: x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-${{ github.event_name }}-${{ github.sha }}
-        restore-keys: x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-
+        restore-keys: |
+          x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-${{ github.event_name }}-
+          x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-
 
     # Exact input generations bound the cache; only x86-64 publishes it.
     - name: Restore shared NASM cache

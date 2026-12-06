@@ -87,6 +87,10 @@ configure_cxx20_scan() {
   shift 2
   local target_cpu=x86-64
   local cxx_compiler_arg=()
+  local nasm_cache_arg=()
+  if [[ -n "${X265_NASM_RULES:-}" ]]; then
+    nasm_cache_arg=(-DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM="$X265_NASM_RULES")
+  fi
   if [[ "${1:-}" == --target-cpu=* ]]; then
     target_cpu="${1#--target-cpu=}"
     shift
@@ -107,6 +111,8 @@ configure_cxx20_scan() {
     -DENABLE_CXX20_WARNING_SCAN=ON \
     -DWARNINGS_AS_ERRORS=ON \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
     "${cxx_compiler_arg[@]}" \
+    "${nasm_cache_arg[@]}" \
     "$@"
 }

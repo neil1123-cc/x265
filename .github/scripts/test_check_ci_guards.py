@@ -1352,7 +1352,7 @@ def main():
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout-cone-mode: false\n\n    - name: Checkout GOP muxer', '\n    - name: Checkout GOP muxer', count=1), 'Checkout L-SMASH must disable sparse-checkout cone mode for mixed file/directory checkout', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout: |\n          gop_muxer.cpp\n          gop_muxer.h', '        sparse-checkout: .'), 'Checkout GOP muxer must sparse-checkout only gop_muxer.cpp and gop_muxer.h', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-python\n', ''), 'Setup Windows dependencies must install CLANG64 Python for C++20 guard helpers', 'windows-deps-checkout-scope'),
-            case(lambda repo: replace_text(windows_deps_action(repo), '          base-devel', '          p7zip\n          base-devel'), 'Setup Windows dependencies must not install p7zip globally; package steps install it on demand', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          p7zip\n          diffutils'), 'Setup Windows dependencies must not install p7zip globally; package steps install it on demand', 'windows-deps-checkout-scope'),
             case(
                 lambda repo: write_repo_file(
                     repo,
@@ -3453,7 +3453,7 @@ def main():
                     "concurrency:\n"
                     "  # Keep skipped push events out of the concurrency group for the ref.\n"
                     '  group: ${{ github.workflow }}-${{ (' + checker_module.BUILD_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}\n'
-                    "  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}\n\n",
+                    "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}\n\n",
                     '',
                     count=1,
                 ),
@@ -3850,7 +3850,7 @@ def main():
             case(lambda repo: replace_text(profiling_action(repo), '    default: -O3 -flto=thin -fmerge-all-constants -I/usr/local/include', '    default: -O3 -flto=thin -fmerge-all-constants -fprofile-instr-generate -I/usr/local/include'), 'Build Profiling action common-cxx-flags default must not include profiling instrumentation or consume flags', 'required-snippets'),
             case(lambda repo: replace_text(build_workflow(repo), '    timeout-minutes: 15\n', '', count=1), 'build.yml job validate-ci-guardrails must declare a positive timeout-minutes', 'job-timeouts'),
             case(lambda repo: replace_text(update_deps_workflow(repo), "concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: false\n\n", ''), 'Update-deps workflow must declare concurrency', 'update-deps-concurrency'),
-            case(lambda repo: replace_text(build_workflow(repo), "cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}", 'cancel-in-progress: true', count=1), 'Build workflow concurrency must cancel in-progress runs only for non-tag push events', 'build-workflow-concurrency'),
+            case(lambda repo: replace_text(build_workflow(repo), "cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}", 'cancel-in-progress: true', count=1), 'Build workflow concurrency must cancel in-progress runs only for PR and non-tag push events', 'build-workflow-concurrency'),
             case(lambda repo: replace_text(build_workflow(repo), '&& github.run_id || github.ref }}', '&& github.ref || github.run_id }}'), 'Build workflow concurrency must isolate skipped pushes and serialize other events by workflow/ref', 'build-workflow-concurrency'),
             case(lambda repo: replace_text(build_workflow(repo), "  CI_FULL_EVENT: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'true' || 'false' }}", "  CI_FULL_EVENT: 'true'", count=1), 'Build workflow env must define CI_FULL_EVENT for workflow_dispatch/tag full builds', 'build-workflow-concurrency'),
             case(lambda repo: replace_text(build_workflow(repo), '      fail-fast: false', '      fail-fast: true', count=1), 'Build workflow job build must set strategy.fail-fast to false so one CPU failure cannot cancel remaining dependency-coverage legs', 'build-matrix-scope'),

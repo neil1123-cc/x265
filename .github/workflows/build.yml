@@ -34,7 +34,7 @@ env:
 concurrency:
   # Keep skipped push events out of the concurrency group for the ref.
   group: ${{ github.workflow }}-${{ (github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))) && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   validate-ci-guardrails:
@@ -158,6 +158,13 @@ jobs:
           use-obuparse: ${{ env.CI_FULL_EVENT }}
           use-lsmash: ${{ env.CI_FULL_EVENT }}
           extra-msys2-packages: ''
+
+      - name: Cache warning scan compilation
+        id: compiler-cache
+        uses: ./x265/.github/actions/cache-windows-build
+        with:
+          target-cpu: x86-64
+          kind: diagnostics-clang
 
       - name: Prepare C++20 warning scan helpers
         run: cp x265/.github/scripts/cxx20_scan_helpers.sh ./cxx20-scan-helpers.sh
@@ -609,6 +616,26 @@ jobs:
 
           wait_for_jobs "${cpu_scan_pids[@]}" "$asm_warning_scan_pid"
 
+      - name: Compiler cache statistics
+        if: always() && env.CCACHE_DIR != ''
+        run: ccache --show-stats --verbose
+
+      - name: Save compiler cache
+        if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .ccache
+            .thinlto-cache
+          key: ${{ steps.compiler-cache.outputs.key }}
+
+      - name: Save shared NASM cache
+        if: success() && steps.compiler-cache.outputs.nasm-key != '' && steps.compiler-cache.outputs.nasm-cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .nasm-cache
+          key: ${{ steps.compiler-cache.outputs.nasm-key }}
+
   cxx20-gcc-compile-commands:
     needs: validate-deps-cache-suffix
     runs-on: windows-latest
@@ -636,9 +663,18 @@ jobs:
           install: >-
             git
             mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ccache
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-python
+
+      - name: Cache GCC diagnostics compilation
+        id: compiler-cache
+        uses: ./x265/.github/actions/cache-windows-build
+        with:
+          target-cpu: x86-64
+          kind: diagnostics-gcc
+          compiler: gcc
 
       - name: Run GCC C++20 compile command diagnostics
         run: |
@@ -717,6 +753,19 @@ jobs:
 
           ninja -C build/cxx20-gcc-compile-commands cli
           wait_for_jobs "$gcc_warning_scan_12bit_pid"
+
+      - name: Compiler cache statistics
+        if: always() && env.CCACHE_DIR != ''
+        run: ccache --show-stats --verbose
+
+      - name: Save compiler cache
+        if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .ccache
+            .thinlto-cache
+          key: ${{ steps.compiler-cache.outputs.key }}
 
   cxx20-linux-gcc-compile-commands:
     needs: validate-deps-cache-suffix

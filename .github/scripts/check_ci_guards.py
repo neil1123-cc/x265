@@ -6018,9 +6018,9 @@ def validate_build_workflow_concurrency(repo_root):
     expected_group = '${{ github.workflow }}-${{ (' + BUILD_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}'
     if concurrency.get('group') != expected_group:
         fail('Build workflow concurrency must isolate skipped pushes and serialize other events by workflow/ref', path)
-    expected_cancel = "${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}"
+    expected_cancel = "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}"
     if concurrency.get('cancel-in-progress') != expected_cancel:
-        fail('Build workflow concurrency must cancel in-progress runs only for non-tag push events', path)
+        fail('Build workflow concurrency must cancel in-progress runs only for PR and non-tag push events', path)
     workflow_env = parsed.get('env')
     if not isinstance(workflow_env, dict):
         fail('Build workflow must declare top-level env', path)
