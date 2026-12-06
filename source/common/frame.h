@@ -185,6 +185,7 @@ public:
     double                 m_targetCrf;
     /* target QP for this picture.*/
     int                    m_targetQp;
+    int                    m_targetQScaleMode = 0;
 
     Frame();
 

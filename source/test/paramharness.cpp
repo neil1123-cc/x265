@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 
 using namespace X265_NS;
 
@@ -61,6 +62,64 @@ static bool testStatsFilenameCapacity()
     if (!fits || !rejects)
         std::fprintf(stderr, "Unexpected stats filename capacity or truncation\n");
     return fits && rejects;
+}
+
+static bool testCompactMaskingStrength()
+{
+    const char* zeros = "100,0,0,100,0,0,100,0,0,100,0,0,100,0,0,100,0,0";
+    const struct { const char* mode; const char* nonzero; const char* compact; std::string expanded; } cases[] = {
+        { "1", "600,4,6", "600,0,0", zeros },
+        { "2", "600,4,6", "600,0,0", zeros },
+        { "3", "600,4,6,600,4,6", "600,0,0,600,0,0", std::string(zeros) + "," + zeros },
+    };
+
+    for (auto parse : { PARAM_NS::x265_param_parse, PARAM_NS::x265_scenecut_aware_qp_param_parse })
+    {
+        for (const auto& test : cases)
+        {
+            x265_param compact, expanded;
+            PARAM_NS::x265_param_default(&compact);
+            if (parse(&compact, "scenecut-aware-qp", test.mode) != 0 ||
+                compact.fwdRefQpDelta[0] != 5 || compact.fwdNonRefQpDelta[0] != 6.5 ||
+                compact.bwdRefQpDelta[0] != -1 || compact.bwdNonRefQpDelta[0] != -1)
+            {
+                std::printf("masking-strength mode %s lost default offsets\n", test.mode);
+                return false;
+            }
+            expanded = compact;
+            if (parse(&compact, "masking-strength", test.nonzero) != 0 ||
+                parse(&compact, "masking-strength", test.compact) != 0 ||
+                parse(&expanded, "masking-strength", test.expanded.c_str()) != 0 ||
+                ((compact.bEnableSceneCutAwareQp & FORWARD) && compact.fwdMaxScenecutWindow != 600) ||
+                ((compact.bEnableSceneCutAwareQp & BACKWARD) && compact.bwdMaxScenecutWindow != 600) ||
+                compact.fwdMaxScenecutWindow != expanded.fwdMaxScenecutWindow ||
+                compact.bwdMaxScenecutWindow != expanded.bwdMaxScenecutWindow ||
+                !std::equal(compact.fwdScenecutWindow, compact.fwdScenecutWindow + 6, expanded.fwdScenecutWindow) ||
+                !std::equal(compact.bwdScenecutWindow, compact.bwdScenecutWindow + 6, expanded.bwdScenecutWindow) ||
+                !std::equal(compact.fwdRefQpDelta, compact.fwdRefQpDelta + 6, expanded.fwdRefQpDelta) ||
+                !std::equal(compact.fwdNonRefQpDelta, compact.fwdNonRefQpDelta + 6, expanded.fwdNonRefQpDelta) ||
+                !std::equal(compact.bwdRefQpDelta, compact.bwdRefQpDelta + 6, expanded.bwdRefQpDelta) ||
+                !std::equal(compact.bwdNonRefQpDelta, compact.bwdNonRefQpDelta + 6, expanded.bwdNonRefQpDelta))
+            {
+                std::printf("masking-strength mode %s did not apply compact zero offsets\n", test.mode);
+                return false;
+            }
+        }
+
+        x265_param backward;
+        PARAM_NS::x265_param_default(&backward);
+        const auto fallsBack = [](double delta) { return delta < 0; };
+        if (parse(&backward, "scenecut-aware-qp", "2") != 0 ||
+            parse(&backward, "masking-strength", "600,-1,-1") != 0 ||
+            !std::all_of(backward.bwdRefQpDelta, backward.bwdRefQpDelta + 6, fallsBack) ||
+            !std::all_of(backward.bwdNonRefQpDelta, backward.bwdNonRefQpDelta + 6, fallsBack))
+        {
+            std::printf("masking-strength lost backward offset fallbacks\n");
+            return false;
+        }
+    }
+
+    return true;
 }
 
 static bool testFiniteAdaptiveQuantAndCuTreeOptions()
@@ -880,6 +939,7 @@ static bool testBFrameCrfQScale()
     for (int mode = 2; mode <= 4; ++mode)
     {
         param.rc.qScaleMode = mode;
+        current.m_targetQScaleMode = mode;
         rc.m_currentSatd = 64;
         const double first = estimateWithReusedEntry(0);
         const double reused = estimateWithReusedEntry(256);
@@ -889,6 +949,23 @@ static bool testBFrameCrfQScale()
         {
             std::fprintf(stderr, "CRF B-frame qscale mode %d: fresh %g, reused %g, higher current SATD %g\n",
                          mode, first, reused, higher);
+            ok = false;
+        }
+    }
+    for (bool hevcAq : { false, true })
+    {
+        param.rc.cuTree = hevcAq;
+        param.rc.hevcAq = hevcAq;
+        rc.m_currentSatd = 64;
+        param.rc.qScaleMode = current.m_targetQScaleMode = 2;
+        const double expected = estimateWithReusedEntry(0);
+        current.m_targetQScaleMode = 0;
+        const double fresh = estimateWithReusedEntry(0);
+        const double reused = estimateWithReusedEntry(256);
+        if (!(std::fabs(fresh - expected) < 1e-9) || !(std::fabs(reused - expected) < 1e-9))
+        {
+            std::fprintf(stderr, "CRF B-frame qscale automatic complexity (HEVC AQ %d): expected %g, fresh %g, reused %g\n",
+                         hevcAq, expected, fresh, reused);
             ok = false;
         }
     }
@@ -1467,6 +1544,7 @@ bool testEncoderParams()
 {
     bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
     ok = testStatsFilenameCapacity() && ok;
+    ok = testCompactMaskingStrength() && ok;
     ok = testCuTreeStrength() && ok;
     ok = testHdr10PresetOrder() && ok;
     ok = testAqBiasPropagation() && ok;

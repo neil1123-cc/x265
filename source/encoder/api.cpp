@@ -367,77 +367,114 @@ int x265_encoder_reconfig(x265_encoder* enc, x265_param* param_in)
 {
     if (!enc || !param_in)
         return -1;
-    x265_param save;
     Encoder* encoder = static_cast<Encoder*>(enc);
-    if (strlen(encoder->m_param->csvfn) && param_in->csvfpt != NULL)
-         encoder->m_param->csvfpt = param_in->csvfpt;
-    if (encoder->m_latestParam->forceFlush != param_in->forceFlush)
-        return encoder->reconfigureParam(encoder->m_latestParam, param_in);
-    bool isReconfigureRc = encoder->isReconfigureRc(encoder->m_latestParam, param_in);
-    if ((encoder->m_reconfigure && !isReconfigureRc) || (encoder->m_reconfigureRc && isReconfigureRc)) /* Reconfigure in progress */
-        return 1;
-    if (encoder->m_latestParam->rc.zoneCount || encoder->m_latestParam->rc.zonefileCount)
+    x265_param* const activeParam = encoder->m_param;
+    x265_param* const latestParam = encoder->m_latestParam;
+    if (!latestParam)
+        return -1;
+
+    const int qScaleMode = param_in->rc.qScaleMode;
+    if (qScaleMode < 0 || qScaleMode > 4)
     {
-        int zoneCount = encoder->m_latestParam->rc.zonefileCount ? encoder->m_latestParam->rc.zonefileCount : encoder->m_latestParam->rc.zoneCount;
-        save.rc.zones = x265_zone_alloc(zoneCount, !!encoder->m_latestParam->rc.zonefileCount);
+        x265_log(activeParam, X265_LOG_ERROR, "Invalid qScale mode. Valid modes 0,1,2,3,4\n");
+        return -1;
     }
-    x265_copy_params(&save, encoder->m_latestParam);
-    int ret = encoder->reconfigureParam(encoder->m_latestParam, param_in);
+    const bool changeQScaleMode = latestParam->rc.qScaleMode != qScaleMode;
+    if (changeQScaleMode && (activeParam->rc.zonefileCount || latestParam->rc.zonefileCount ||
+                             param_in->rc.zonefileCount || activeParam->rc.bStatRead || latestParam->rc.bStatRead))
+    {
+        x265_log(activeParam, X265_LOG_ERROR, "Cannot change qscale-mode while using a zonefile or reading multipass stats\n");
+        return -1;
+    }
+
+    FILE* const csvfpt = activeParam->csvfn[0] && param_in->csvfpt ? param_in->csvfpt : activeParam->csvfpt;
+    const bool flushOnlyPath = !changeQScaleMode && latestParam->forceFlush != param_in->forceFlush;
+    const bool isReconfigureRc = encoder->isReconfigureRc(latestParam, param_in);
+    if (!flushOnlyPath &&
+        ((encoder->m_reconfigure && !isReconfigureRc) || (encoder->m_reconfigureRc && isReconfigureRc)))
+        return 1;
+
+    x265_param save = {};
+#ifdef SVT_HEVC
+    EB_H265_ENC_CONFIGURATION savedSvtParam = {};
+    save.svtHevcParam = &savedSvtParam;
+#endif
+    const bool staticZonefile = latestParam->rc.zonefileCount && latestParam->bResetZoneConfig;
+    const int zoneCount = staticZonefile ? latestParam->rc.zonefileCount : latestParam->rc.zoneCount;
+    if (zoneCount)
+    {
+        save.rc.zones = x265_zone_alloc(zoneCount, staticZonefile);
+        if (!save.rc.zones)
+            return -1;
+    }
+    x265_copy_params(&save, latestParam);
+    const std::unique_ptr<x265_param, decltype(&x265_zone_free)> saveZones(&save, x265_zone_free);
+    x265_zone* const latestZones = latestParam->rc.zones;
+    const bool savedReconfigureRc = encoder->m_reconfigureRc;
+    const auto rollback = [&]()
+    {
+        x265_copy_params(latestParam, &save);
+        latestParam->rc.zones = latestZones;
+        encoder->m_param = activeParam;
+        encoder->m_reconfigureRc = savedReconfigureRc;
+    };
+
+    const int ret = encoder->reconfigureParam(latestParam, param_in);
     if (ret)
     {
-        /* reconfigure failed, recover saved param set */
-        x265_copy_params(encoder->m_latestParam, &save);
-        x265_zone_free(&save);
-        ret = -1;
+        rollback();
+        return -1;
     }
-    else
+    if (flushOnlyPath)
     {
-        encoder->configure(encoder->m_latestParam);
-        if (strlen(encoder->m_latestParam->scalingLists) && strcmp(encoder->m_latestParam->scalingLists, encoder->m_param->scalingLists))
+        activeParam->csvfpt = csvfpt;
+        return 0;
+    }
+
+    encoder->configure(latestParam);
+    if (latestParam->scalingLists[0] && strcmp(latestParam->scalingLists, encoder->m_param->scalingLists))
+    {
+        if (encoder->m_param->bRepeatHeaders)
         {
-            if (encoder->m_param->bRepeatHeaders)
+            if (encoder->m_scalingList.parseScalingList(latestParam->scalingLists))
             {
-                if (encoder->m_scalingList.parseScalingList(encoder->m_latestParam->scalingLists))
-                {
-                    x265_copy_params(encoder->m_latestParam, &save);
-                    x265_zone_free(&save);
-                    return -1;
-                }
-                encoder->m_scalingList.setupQuantMatrices(encoder->m_param->internalCsp);
-            }
-            else
-            {
-                x265_log(encoder->m_param, X265_LOG_ERROR, "Repeat headers is turned OFF, cannot reconfigure scalinglists\n");
-                x265_copy_params(encoder->m_latestParam, &save);
-                x265_zone_free(&save);
+                rollback();
                 return -1;
             }
+            encoder->m_scalingList.setupQuantMatrices(encoder->m_param->internalCsp);
         }
-        if (!isReconfigureRc)
-            encoder->m_reconfigure = true;
-        else if (encoder->m_reconfigureRc || encoder->m_latestParam->bConfigRCFrame)
+        else
         {
-            VPS saveVPS;
-            memcpy(&saveVPS.ptl, &encoder->m_vps.ptl, sizeof(saveVPS.ptl));
-            determineLevel(*encoder->m_latestParam, encoder->m_vps);
-            if (saveVPS.ptl.profileIdc[0] != encoder->m_vps.ptl.profileIdc[0] || saveVPS.ptl.levelIdc != encoder->m_vps.ptl.levelIdc
-                || saveVPS.ptl.tierFlag != encoder->m_vps.ptl.tierFlag)
-            {
-                x265_log(encoder->m_param, X265_LOG_WARNING, "Profile/Level/Tier has changed from %d/%d/%s to %d/%d/%s.Cannot reconfigure rate-control.\n",
-                         saveVPS.ptl.profileIdc[0], saveVPS.ptl.levelIdc, saveVPS.ptl.tierFlag ? "High" : "Main", encoder->m_vps.ptl.profileIdc[0],
-                         encoder->m_vps.ptl.levelIdc, encoder->m_vps.ptl.tierFlag ? "High" : "Main");
-                x265_copy_params(encoder->m_latestParam, &save);
-                memcpy(&encoder->m_vps.ptl, &saveVPS.ptl, sizeof(saveVPS.ptl));
-                encoder->m_reconfigureRc = false;
-            }
+            x265_log(encoder->m_param, X265_LOG_ERROR, "Repeat headers is turned OFF, cannot reconfigure scalinglists\n");
+            rollback();
+            return -1;
         }
-        encoder->printReconfigureParams();
     }
+    if (!isReconfigureRc)
+        encoder->m_reconfigure = true;
+    else if (encoder->m_reconfigureRc || latestParam->bConfigRCFrame)
+    {
+        const ProfileTierLevel savedPtl = encoder->m_vps.ptl;
+        determineLevel(*latestParam, encoder->m_vps);
+        const ProfileTierLevel& ptl = encoder->m_vps.ptl;
+        if (savedPtl.profileIdc[0] != ptl.profileIdc[0] || savedPtl.levelIdc != ptl.levelIdc || savedPtl.tierFlag != ptl.tierFlag)
+        {
+            x265_log(encoder->m_param, X265_LOG_WARNING, "Profile/Level/Tier has changed from %d/%d/%s to %d/%d/%s.Cannot reconfigure rate-control.\n",
+                     savedPtl.profileIdc[0], savedPtl.levelIdc, savedPtl.tierFlag ? "High" : "Main",
+                     ptl.profileIdc[0], ptl.levelIdc, ptl.tierFlag ? "High" : "Main");
+            rollback();
+            encoder->m_vps.ptl = savedPtl;
+            if (changeQScaleMode)
+                return -1;
+        }
+    }
+    encoder->m_param->csvfpt = csvfpt;
+    encoder->printReconfigureParams();
+
     /* Zones support modifying num of Refs. Requires determining level at each zone start*/
     if (encoder->m_param->rc.zonefileCount)
-        determineLevel(*encoder->m_latestParam, encoder->m_vps);
-    x265_zone_free(&save);
-    return ret;
+        determineLevel(*latestParam, encoder->m_vps);
+    return 0;
 }
 
 
