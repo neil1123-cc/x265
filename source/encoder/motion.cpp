@@ -783,8 +783,10 @@ int MotionEstimate::motionEstimate(ReferencePlanes *ref,
 
     setMVP(qmvp);
 
-    MV qmvmin = mvmin.toQPel();
-    MV qmvmax = mvmax.toQPel();
+    const MV qpelMin(MV::QPEL_MIN, MV::QPEL_MIN);
+    const MV qpelMax(MV::QPEL_MAX, MV::QPEL_MAX);
+    MV qmvmin = mvmin.toQPel().mvmax(qpelMin);
+    MV qmvmax = mvmax.toQPel().mvmin(qpelMax);
 
     /* The term cost used here means satd/sad values for that particular search.
      * The costs used in ME integer search only includes the SAD cost of motion
@@ -811,7 +813,9 @@ int MotionEstimate::motionEstimate(ReferencePlanes *ref,
         bprecost = subpelCompare(ref, pmv, sad);
 
     /* re-measure full pel rounded MVP with SAD as search start point */
-    MV bmv = pmv.roundToFPel();
+    const MV fpelMin(MV::QPEL_MIN / 4, MV::QPEL_MIN / 4);
+    const MV fpelMax(MV::QPEL_MAX / 4, MV::QPEL_MAX / 4);
+    MV bmv = pmv.roundToFPel().clipped(fpelMin, fpelMax);
     int bcost = bprecost;
     if (pmv.isSubpel())
         bcost = sad(fenc, FENC_STRIDE, fref + bmv.x + bmv.y * stride, stride) + mvcost(bmv << 2);
@@ -844,7 +848,7 @@ int MotionEstimate::motionEstimate(ReferencePlanes *ref,
         }
     }
 
-    pmv = pmv.roundToFPel();
+    pmv = pmv.roundToFPel().clipped(fpelMin, fpelMax);
     MV omv = bmv;  // current search origin or starting point
 
     int search = ref->isHMELowres ? (hme ? searchMethodL0 : searchMethodL1) : searchMethod;
@@ -1486,6 +1490,14 @@ me_hex2:
     else
         bmv = bmv.toQPel(); // promote search bmv to qpel
 
+    // Integer searches can step outside the signalled range on their final iteration.
+    if (!bmv.checkRange(qpelMin, qpelMax))
+    {
+        bmv = bmv.clipped(qpelMin, qpelMax);
+        bcost = (ref->isLowres ? ref->lowresQPelCost(fenc, blockOffset, bmv, sad, hme)
+                              : subpelCompare(ref, bmv, sad)) + mvcost(bmv);
+    }
+
     const SubpelWorkload& wl = workload[this->subpelRefine];
 
     // check mv range for slice bound
@@ -1509,7 +1521,7 @@ me_hex2:
             MV qmv = bmv + square1[i] * 2;
 
             /* skip invalid range */
-            if ((qmv.y < qmvmin.y) | (qmv.y > qmvmax.y))
+            if ((qmv.y < qmvmin.y) || (qmv.y > qmvmax.y) || !qmv.checkRange(qpelMin, qpelMax))
                 continue;
 
             int cost = ref->lowresQPelCost(fenc, blockOffset, qmv, sad, hme) + mvcost(qmv);
@@ -1525,7 +1537,7 @@ me_hex2:
             MV qmv = bmv + square1[i];
 
             /* skip invalid range */
-            if ((qmv.y < qmvmin.y) | (qmv.y > qmvmax.y))
+            if ((qmv.y < qmvmin.y) || (qmv.y > qmvmax.y) || !qmv.checkRange(qpelMin, qpelMax))
                 continue;
 
             int cost = ref->lowresQPelCost(fenc, blockOffset, qmv, satd, hme) + mvcost(qmv);
@@ -1554,7 +1566,7 @@ me_hex2:
                 MV qmv = bmv + square1[i] * 2;
 
                 // check mv range for slice bound
-                if ((qmv.y < qmvmin.y) | (qmv.y > qmvmax.y))
+                if ((qmv.y < qmvmin.y) || (qmv.y > qmvmax.y) || !qmv.checkRange(qpelMin, qpelMax))
                     continue;
 
                 int cost = subpelCompare(ref, qmv, hpelcomp) + mvcost(qmv);
@@ -1579,7 +1591,7 @@ me_hex2:
                 MV qmv = bmv + square1[i];
 
                 // check mv range for slice bound
-                if ((qmv.y < qmvmin.y) | (qmv.y > qmvmax.y))
+                if ((qmv.y < qmvmin.y) || (qmv.y > qmvmax.y) || !qmv.checkRange(qpelMin, qpelMax))
                     continue;
 
                 int cost = subpelCompare(ref, qmv, satd) + mvcost(qmv);

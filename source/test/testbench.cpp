@@ -45,6 +45,7 @@ bool testEncoderSei();
 bool testFrames();
 bool testThreading();
 bool testFileIO();
+bool testMotionVectorScaling();
 
 const char* lumaPartStr[NUM_PU_SIZES] =
 {
@@ -95,7 +96,7 @@ void do_help()
     printf("x265 optimized primitive testbench\n\n");
     printf("usage: TestBench [--cpuid CPU] [--testbench BENCH] [--nobench] [--help]\n\n");
     printf("       CPU is comma separated SIMD arch list, example: SSE4,AVX\n");
-    printf("       BENCH is one of (pixel,transforms,interp,intrapred,param,headers,sei,frame,threading,fileio)\n\n");
+    printf("       BENCH is one of (pixel,transforms,interp,intrapred,param,headers,sei,frame,threading,fileio,motion)\n\n");
     printf("       --nobench disables running benchmarks, only run correctness tests\n\n");
     printf("By default, the test bench will test all benches on detected CPU architectures\n");
     printf("Options and testbench name may be truncated.\n");
@@ -215,6 +216,13 @@ int main(int argc, char *argv[])
     if (!testname || !strncmp(testname, "sei", strlen(testname)))
     {
         if (!testEncoderSei())
+            return 1;
+    }
+
+    if (!testname || !strncmp(testname, "motion", strlen(testname)))
+    {
+        memcpy(&primitives, &cprim, sizeof(EncoderPrimitives));
+        if (!testMotionVectorScaling())
             return 1;
     }
 

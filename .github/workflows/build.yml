@@ -965,6 +965,10 @@ jobs:
       if: matrix.target_cpu == 'x86-64'
       run: build/all/test/Mp4Test.exe
 
+    - name: Motion Regressions
+      if: matrix.target_cpu == 'x86-64'
+      run: build/all/test/TestBench.exe --testbench motion --nobench
+
     - name: Package
       run: |
         mkdir dist

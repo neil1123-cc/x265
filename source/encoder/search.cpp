@@ -1995,7 +1995,7 @@ MV Search::getLowresMV(const CUData& cu, const PredictionUnit& pu, int list, int
         return 0;
 
     MV* mvs = m_frame->m_lowres.lowresMvs[list][diffPoc];
-    if (mvs[0].x == 0x7FFF)
+    if (mvs[0].x == Lowres::MV_NOT_SEARCHED)
         /* this motion search was not estimated by lookahead */
         return 0;
 
