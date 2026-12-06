@@ -28,6 +28,9 @@
 #include "slice.h"
 #include "framedata.h"
 #include "analysis.h"
+#include "threading.h"
+
+#include <algorithm>
 
 using namespace X265_NS;
 
@@ -155,6 +158,7 @@ OrigPicBuffer::~OrigPicBuffer()
 void OrigPicBuffer::setOrigPicList(Frame* inFrame, int frameCnt)
 {
     Slice* slice = inFrame->m_encData->m_slice;
+    std::fill_n(slice->m_mcstfRefFrameList[1], MAX_MCSTF_TEMPORAL_WINDOW_LENGTH, nullptr);
     uint8_t j = 0;
     for (int iterPOC = (inFrame->m_poc - inFrame->m_mcstf->m_range);
         iterPOC <= (inFrame->m_poc + inFrame->m_mcstf->m_range); iterPOC++)
@@ -185,7 +189,22 @@ void OrigPicBuffer::setOrigPicList(Frame* inFrame, int frameCnt)
                 X265_CHECK(cFrame, "Reference frame not found in encoded OPB");
                 cFrame->m_refPicCnt[1]--;
             }
+            // Scheduled neighbours may still be waiting for a frame thread.
+            if (Frame* ref = slice->m_mcstfRefFrameList[1][j])
+                ATOMIC_INC(&ref->m_countRefEncoders);
             j++;
+        }
+    }
+}
+
+void OrigPicBuffer::releaseOrigPicList(Frame* inFrame)
+{
+    for (Frame*& ref : inFrame->m_encData->m_slice->m_mcstfRefFrameList[1])
+    {
+        if (ref)
+        {
+            ATOMIC_DEC(&ref->m_countRefEncoders);
+            ref = nullptr;
         }
     }
 }
@@ -198,7 +217,7 @@ void OrigPicBuffer::recycleOrigPicList()
     {
         Frame *curFrame = iterFrame;
         iterFrame = iterFrame->m_nextMCSTF;
-        if (!curFrame->m_refPicCnt[1])
+        if (!curFrame->m_refPicCnt[1] && !ATOMIC_ADD(&curFrame->m_countRefEncoders, 0))
         {
             m_mcstfPicList.removeMCSTF(*curFrame);
             iterFrame = m_mcstfPicList.first();
@@ -211,7 +230,7 @@ void OrigPicBuffer::recycleOrigPicList()
     {
         Frame *curFrame = iterFrame;
         iterFrame = iterFrame->m_nextMCSTF;
-        if (!curFrame->m_refPicCnt[1])
+        if (!curFrame->m_refPicCnt[1] && !ATOMIC_ADD(&curFrame->m_countRefEncoders, 0))
         {
             m_mcstfOrigPicList.removeMCSTF(*curFrame);
             *curFrame->m_isSubSampled = false;
