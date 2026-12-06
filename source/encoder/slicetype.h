@@ -162,6 +162,8 @@ public:
     x265_param*   m_param;
     Lowres*       m_lastNonB;
     int*          m_scratch;         // temp buffer for cutree propagate
+    pixel*        m_noiseBlurBuf;
+    int32_t*      m_gradMagBuf;
 
     /* pre-lookahead */
     int           m_fullQueueSize;
@@ -230,6 +232,7 @@ public:
     void    getEstimatedPictureCost(Frame *pic);
     void    setLookaheadQueue();
     int     findSliceType(int poc);
+    int32_t estimateNoise(Frame* curFrame);
     bool    generatemcstf(Frame * frame, PicList refPic, int poclast);
     bool    isFilterThisframe(uint8_t sliceTypeConfig, int curSliceType);
 

@@ -39,12 +39,19 @@ public:
     uint64_t  m_lambda2;
     uint64_t  m_lambda;
     uint32_t  m_chromaDistWeight[2];
-    uint32_t  m_psyRdBase;
+    uint32_t  m_psyRdBase[3];
     uint32_t  m_psyRd;
     uint32_t  m_ssimRd;
     int       m_qp; /* QP used to configure lambda, may be higher than QP_MAX_SPEC but <= QP_MAX_MAX */
 
-    void setPsyRdScale(double scale)                { m_psyRdBase = (uint32_t)floor(65536.0 * scale * 0.33); }
+    void setPsyRdScale(const x265_param& param)
+    {
+        const uint32_t base = (uint32_t)std::floor(65536.0 * param.psyRd * 0.33);
+        m_psyRdBase[B_SLICE] = (base * param.psyScaleB) >> 8;
+        m_psyRdBase[P_SLICE] = (base * param.psyScaleP) >> 8;
+        m_psyRdBase[I_SLICE] = (base * param.psyScaleI) >> 8;
+    }
+
     void setSsimRd(int ssimRd) { m_ssimRd = ssimRd; };
 
     void setQP(const Slice& slice, int qp)
@@ -53,9 +60,7 @@ public:
         m_qp = qp;
         setLambda(x265_lambda2_tab[qp], x265_lambda_tab[qp]);
 
-        /* Scale PSY RD factor by a slice type factor */
-        static const uint32_t psyScaleFix8[3] = { 300, 256, 96 }; /* B, P, I */
-        m_psyRd = (m_psyRdBase * psyScaleFix8[slice.m_sliceType]) >> 8;
+        m_psyRd = m_psyRdBase[slice.m_sliceType];
 
         /* Scale PSY RD factor by QP, at high QP psy-rd can cause artifacts */
         if (qp >= 40)

@@ -185,6 +185,8 @@ static const struct option long_options[] =
     { "no-limit-aq1",         no_argument, NULL, 0 },
     { "aq-strength",    required_argument, NULL, 0 },
     { "aq-bias-strength", required_argument, NULL, 0 },
+    { "aq-fast-edge",          no_argument, NULL, 0 },
+    { "no-aq-fast-edge",       no_argument, NULL, 0 },
     { "limit-aq1-strength", required_argument, NULL, 0 },
     { "sbrc",                 no_argument, NULL, 0 },
     { "no-sbrc",              no_argument, NULL, 0 },

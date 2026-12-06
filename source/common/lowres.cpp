@@ -73,6 +73,7 @@ bool Lowres::create(x265_param* param, PicYuv *origPic, uint32_t qgSize)
 {
     isLowres = true;
     bframes = param->bframes;
+    m_qgSize = qgSize;
     widthFullRes = origPic->m_picWidth;
     heightFullRes = origPic->m_picHeight;
     width = origPic->m_picWidth / 2;
@@ -83,9 +84,10 @@ bool Lowres::create(x265_param* param, PicYuv *origPic, uint32_t qgSize)
         lumaStride += 32 - (lumaStride & 31);
     maxBlocksInRow = (width + X265_LOWRES_CU_SIZE - 1) >> X265_LOWRES_CU_BITS;
     maxBlocksInCol = (lines + X265_LOWRES_CU_SIZE - 1) >> X265_LOWRES_CU_BITS;
-    maxBlocksInRowFullRes = maxBlocksInRow * 2;
-    maxBlocksInColFullRes = maxBlocksInCol * 2;
+    maxBlocksInRowFullRes = (widthFullRes + 7) / 8;
+    maxBlocksInColFullRes = (heightFullRes + 7) / 8;
     int cuCount = maxBlocksInRow * maxBlocksInCol;
+    // Keep the padded capacity used by CU-tree statistics; QG=8 rows use the actual block width.
     int cuCountFullRes = (qgSize > 8) ? cuCount : cuCount << 2;
     isHMELowres = param->bEnableHME ? 1 : 0;
 
@@ -113,7 +115,6 @@ bool Lowres::create(x265_param* param, PicYuv *origPic, uint32_t qgSize)
     if (!!param->rc.hevcAq)
     {
         m_maxCUSize = param->maxCUSize;
-        m_qgSize = qgSize;
 
         uint32_t partWidth, partHeight, nAQPartInWidth, nAQPartInHeight;
 
@@ -419,7 +420,13 @@ void Lowres::init(PicYuv *origPic, int poc)
     {
         int cuCount = maxBlocksInRow * maxBlocksInCol;
         int cuCountFullRes = (origPic->m_param->rc.qgSize > 8) ? cuCount : cuCount << 2;
-        memset(qpAqOffset, 0, sizeof(double) * cuCountFullRes);
-        memset(qpAqMotionOffset, 0, sizeof(double) * cuCountFullRes);
+        std::fill_n(qpAqOffset, cuCountFullRes, 0.0);
+        std::fill_n(qpAqMotionOffset, cuCountFullRes, 0.0);
+        if (origPic->m_param->rc.qgSize == 8)
+        {
+            std::fill_n(qpCuTreeOffset, cuCountFullRes, 0.0);
+            std::fill_n(invQscaleFactor, cuCountFullRes, 256);
+            std::fill_n(invQscaleFactor8x8, cuCount, 256);
+        }
     }
 }

@@ -180,22 +180,22 @@ struct Lowres : public ReferencePlanes
     double ipCostRatio;
 
     /* lookahead output data */
-    int64_t   costEst[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2];
-    int64_t   costEstAq[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2];
-    int32_t*  rowSatds[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2];
-    int       intraMbs[X265_BFRAME_MAX + 2];
-    int32_t*  intraCost;
-    uint8_t*  intraMode;
-    int64_t   satdCost;
-    uint16_t* lowresCostForRc;
-    uint16_t* lowresCosts[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2];
-    int32_t*  lowresMvCosts[2][X265_BFRAME_MAX + 2];
-    MV*       lowresMvs[2][X265_BFRAME_MAX + 2];
-    MV*       lowresMcstfMvs[2][4];
-    uint32_t  maxBlocksInRow;
-    uint32_t  maxBlocksInCol;
-    uint32_t  maxBlocksInRowFullRes;
-    uint32_t  maxBlocksInColFullRes;
+    int64_t   costEst[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2] = {};
+    int64_t   costEstAq[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2] = {};
+    int32_t*  rowSatds[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2] = {};
+    int       intraMbs[X265_BFRAME_MAX + 2] = {};
+    int32_t*  intraCost = nullptr;
+    uint8_t*  intraMode = nullptr;
+    int64_t   satdCost = 0;
+    uint16_t* lowresCostForRc = nullptr;
+    uint16_t* lowresCosts[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2] = {};
+    int32_t*  lowresMvCosts[2][X265_BFRAME_MAX + 2] = {};
+    MV*       lowresMvs[2][X265_BFRAME_MAX + 2] = {};
+    MV*       lowresMcstfMvs[2][4] = {};
+    uint32_t  maxBlocksInRow = 0;
+    uint32_t  maxBlocksInCol = 0;
+    uint32_t  maxBlocksInRowFullRes = 0; // Actual 8x8 grid, excluding lowres padding.
+    uint32_t  maxBlocksInColFullRes = 0;
 
     /* Hierarchical Motion Estimation */
     bool      bEnableHME;
@@ -209,16 +209,16 @@ struct Lowres : public ReferencePlanes
     int       bframes;
 
     /* rate control / adaptive quant data */
-    double*   qpAqOffset;      // AQ QP offset values for each 16x16 CU
-    double*   qpCuTreeOffset;  // cuTree QP offset values for each 16x16 CU
-    double*   qpAqMotionOffset;
-    int*      invQscaleFactor;    // qScale values for qp Aq Offsets
-    int*      invQscaleFactor8x8; // temporary buffer for qg-size 8
-    uint32_t* blockVariance;
-    uint64_t  wp_ssd[3];       // This is different than SSDY, this is sum(pixel^2) - sum(pixel)^2 for entire frame
-    uint64_t  wp_sum[3];
-    double    frameVariance;
-    int*      edgeInclined;
+    double*   qpAqOffset = nullptr;      // AQ offsets on the actual 8x8 or 16x16 block grid.
+    double*   qpCuTreeOffset = nullptr;  // CU-tree offsets on the same grid as qpAqOffset.
+    double*   qpAqMotionOffset = nullptr;
+    int*      invQscaleFactor = nullptr;    // qScale values for qp Aq Offsets
+    int*      invQscaleFactor8x8 = nullptr; // temporary buffer for qg-size 8
+    uint32_t* blockVariance = nullptr;
+    uint64_t  wp_ssd[3] = {};       // This is different than SSDY, this is sum(pixel^2) - sum(pixel)^2 for entire frame
+    uint64_t  wp_sum[3] = {};
+    double    frameVariance = 0.0;
+    int*      edgeInclined = nullptr;
 
 
     /* cutree intermediate data */
@@ -253,6 +253,19 @@ struct Lowres : public ReferencePlanes
     bool create(x265_param* param, PicYuv *origPic, uint32_t qgSize);
     void destroy(x265_param* param);
     void init(PicYuv *origPic, int poc);
+
+
+    void getQG8x8Indices(int cuX, int cuY, int indices[4]) const
+    {
+        const int stride = maxBlocksInRowFullRes;
+        const int right = cuX * 2 + 1 < stride ? 1 : 0;
+        const int bottom = cuY * 2 + 1 < (int)maxBlocksInColFullRes ? stride : 0;
+        // Repeat edge blocks so a four-term average includes only valid image blocks.
+        indices[0] = cuX * 2 + cuY * 2 * stride;
+        indices[1] = indices[0] + right;
+        indices[2] = indices[0] + bottom;
+        indices[3] = indices[2] + right;
+    }
 };
 }
 

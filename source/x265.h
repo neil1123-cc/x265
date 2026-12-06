@@ -1768,6 +1768,9 @@ typedef struct x265_param
         /* Sets the AQ bias strength in AQ modes 3 and 5. Default value: 1.0. */
         double    aqBiasStrength;
 
+        /* Skip Gaussian blur before edge detection in AQ modes 4 and 5. Default: disabled. */
+        int       aqFastEdge;
+
         /* Delta QP range by QP adaptation based on a psycho-visual model.
          * Acceptable values between 1.0 to 6.0 */
         double    qpAdaptationRange;

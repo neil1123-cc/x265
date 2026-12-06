@@ -2017,6 +2017,13 @@ double RateControl::rateEstimateQscale(Frame* curFrame, RateControlEntry *rce)
 
         if (m_bRcReConfig && m_param->rc.rateControlMode == X265_RC_CRF)
         {
+            if (!m_2pass && m_param->rc.qScaleMode >= 2 && m_param->rc.qScaleMode <= 4)
+            {
+                // This branch skips the short-term complexity update, and the entry may hold another frame's costs.
+                rce->coeffBits = (int)m_currentSatd;
+                rce->mvBits = 0;
+                rce->blurredComplexity = m_currentSatd / (CLIP_DURATION(m_frameDuration) / BASE_FRAME_DURATION);
+            }
             double qScale = getQScale(rce, m_rateFactorConstant);
             q = x265_qScale2qp(qScale);
         }
@@ -2999,16 +3006,27 @@ int RateControl::rowVbvRateControl(Frame* curFrame, uint32_t row, RateControlEnt
 /* modify the bitrate curve from pass1 for one frame */
 double RateControl::getQScale(RateControlEntry *rce, double rateFactor)
 {
+    int mode = m_param->rc.qScaleMode;
+    if (mode <= 0 || mode > 4)
+        mode = (m_param->rc.cuTree && !m_param->rc.hevcAq) ? 1 : 2;
+
+    // The estimates use the configured qcomp even when CU-tree sets m_qCompress to 1.
+    const double exponent = 1 - m_param->rc.qCompress;
     double q;
 
-    if (m_param->rc.cuTree && !m_param->rc.hevcAq)
+    if (mode == 2)
+        q = std::pow(rce->blurredComplexity, exponent);
+    else
     {
         // Scale and units are obtained from rateNum and rateDenom for videos with fixed frame rates.
-        double timescale = (double)m_param->fpsDenom / (2 * m_param->fpsNum);
-        q = pow(BASE_FRAME_DURATION / CLIP_DURATION(2 * timescale), 1 - m_param->rc.qCompress);
+        double timescale = (double)m_param->fpsDenom / (2.0 * m_param->fpsNum);
+        q = std::pow(BASE_FRAME_DURATION / CLIP_DURATION(2 * timescale), exponent);
+        if (mode == 3 || mode == 4)
+        {
+            const double complexityQScale = std::pow(rce->blurredComplexity, exponent);
+            q = mode == 3 ? X265_MIN(q, complexityQScale) : X265_MAX(q, complexityQScale);
+        }
     }
-    else
-        q = pow(rce->blurredComplexity, 1 - m_param->rc.qCompress);
 
     // avoid NaN's in the Rceq
     if (rce->coeffBits + rce->mvBits == 0)

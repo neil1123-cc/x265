@@ -328,6 +328,7 @@ void x265_param_default(x265_param* param)
     param->rc.qgSize = 32;
     param->rc.aqStrength = 1.0;
     param->rc.aqBiasStrength = 1.0;
+    param->rc.aqFastEdge = 0;
     param->rc.qpAdaptationRange = 1.0;
     param->rc.cuTree = 1;
     param->rc.cuTreeStrength = (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress);
@@ -957,6 +958,12 @@ int x265_zone_param_parse(x265_param* p, const char* name, const char* value)
     OPT("limit-aq1") p->rc.limitAq1 = atobool(value);
     OPT("aq-strength") p->rc.aqStrength = atof(value);
     OPT("aq-bias-strength") p->rc.aqBiasStrength = atof(value);
+    OPT("aq-fast-edge")
+    {
+        const int enabled = atobool(value);
+        if (!bError)
+            p->rc.aqFastEdge = enabled;
+    }
     OPT("limit-aq1-strength") p->rc.limitAq1Strength = atof(value);
     OPT("nr-intra") p->noiseReductionIntra = atoi(value);
     OPT("nr-inter") p->noiseReductionInter = atoi(value);
@@ -1296,6 +1303,12 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     OPT("limit-aq1") p->rc.limitAq1 = atobool(value);
     OPT("aq-strength") p->rc.aqStrength = atof(value);
     OPT("aq-bias-strength") p->rc.aqBiasStrength = atof(value);
+    OPT("aq-fast-edge")
+    {
+        const int enabled = atobool(value);
+        if (!bError)
+            p->rc.aqFastEdge = enabled;
+    }
     OPT("limit-aq1-strength") p->rc.limitAq1Strength = atof(value);
     OPT("vbv-maxrate") p->rc.vbvMaxBitrate = atoi(value);
     OPT("vbv-bufsize") p->rc.vbvBufferSize = atoi(value);
@@ -1484,12 +1497,15 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         OPT("analysis-load-reuse-level") p->analysisLoadReuseLevel = atoi(value);
         OPT("ssim-rd")
         {
-            int bval = atobool(value);
-            if (bError || bval)
+            bNameWasBool = true;
+            bool bSsimRdError = false;
+            int bSsimRd = x265_atobool(value, bSsimRdError);
+            bError |= bSsimRdError;
+            if (!bSsimRdError)
             {
-                bError = false;
-                p->psyRd = 0.0;
-                p->bSsimRd = atobool(value);
+                if (bSsimRd)
+                    p->psyRd = 0.0;
+                p->bSsimRd = bSsimRd;
             }
         }
         OPT("hdr") p->bEmitHDR10SEI = atobool(value);
@@ -1798,6 +1814,18 @@ static inline int _confirm(x265_param* param, bool bflag, const char* message)
     return 1;
 }
 
+static bool isInRangeFromZero(const double& value, double endpoint)
+{
+    // Compare IEEE 754 encodings because fast-math assumes finite operands.
+    constexpr uint64_t signBit = uint64_t{1} << 63;
+    uint64_t valueBits;
+    uint64_t endpointBits;
+    std::memcpy(&valueBits, &value, sizeof(valueBits));
+    std::memcpy(&endpointBits, &endpoint, sizeof(endpointBits));
+    return (valueBits & ~signBit) == 0 ||
+           (valueBits ^ (endpointBits & signBit)) <= (endpointBits & ~signBit);
+}
+
 int x265_check_params(x265_param* param)
 {
 #define CHECK(expr, msg) check_failed |= _confirm(param, expr, msg)
@@ -1908,9 +1936,9 @@ int x265_check_params(x265_param* param)
           "Aq-Mode is out of range");
     CHECK(param->rc.aqStrength < 0 || param->rc.aqStrength > 3,
           "Aq-Strength is out of range");
-    CHECK(param->rc.aqBiasStrength < 0 || param->rc.aqBiasStrength > 3,
+    CHECK(!isInRangeFromZero(param->rc.aqBiasStrength, 3),
           "Aq-Bias-Strength is out of range");
-    CHECK(param->rc.limitAq1Strength < 0 || param->rc.limitAq1Strength > 3,
+    CHECK(!isInRangeFromZero(param->rc.limitAq1Strength, 3),
           "Limit-Aq1-Strength is out of range");
     CHECK(param->rc.qpAdaptationRange < 1.0f || param->rc.qpAdaptationRange > 6.0f,
         "qp adaptation range is out of range");
@@ -1918,9 +1946,9 @@ int x265_check_params(x265_param* param)
           "Invalid qScale mode. Valide modes 0,1,2,3,4");
     CHECK(param->rc.cuTree && (param->rc.cuTreeStrength < 0.0 || param->rc.cuTreeStrength > 3.0),
           "cuTreeStrength must be between 0.0 and 3.0");
-    CHECK(param->rc.cuTreeMinQpOffset < -QP_MAX_MAX || param->rc.cuTreeMinQpOffset > QP_MIN,
+    CHECK(!isInRangeFromZero(param->rc.cuTreeMinQpOffset, -QP_MAX_MAX),
           "cuTreeMinQpOffset exceeds supported range (-69 to 0)");
-    CHECK(param->rc.cuTreeMaxQpOffset < QP_MIN || param->rc.cuTreeMaxQpOffset > QP_MAX_MAX,
+    CHECK(!isInRangeFromZero(param->rc.cuTreeMaxQpOffset, QP_MAX_MAX),
           "cuTreeMaxQpOffset exceeds supported range ( 0 to 69)");
     CHECK(param->deblockingFilterTCOffset < -6 || param->deblockingFilterTCOffset > 6,
           "deblocking filter tC offset must be in the range of -6 to +6");
@@ -2343,6 +2371,7 @@ void x265_print_params(x265_param* param)
     char tmp[40];
 #define TOOLOPT(FLAG, STR) if (FLAG) appendtool(param, buf, sizeof(buf), STR);
 #define TOOLVAL(VAL, STR)  if (VAL) { snprintf(tmp, sizeof(tmp), STR, VAL); appendtool(param, buf, sizeof(buf), tmp); }
+    TOOLOPT(param->rc.aqFastEdge, "aq-fast-edge");
     TOOLOPT(param->bEnableRectInter, "rect");
     TOOLOPT(param->bEnableAMP, "amp");
     TOOLOPT(param->limitModes, "limit-modes");
@@ -2417,7 +2446,9 @@ void x265_print_params(x265_param* param)
 char *x265_param2string(x265_param* p, int padx, int pady)
 {
     char *buf, *s;
-    size_t bufSize = 4000 + p->rc.zoneCount * 64;
+    size_t bufSize = 4001 + p->rc.zoneCount * 64;
+    if (p->rc.aqFastEdge)
+        bufSize += sizeof(" aq-fast-edge") - 1;
     if (strlen(p->numaPools))
         bufSize += strlen(p->numaPools);
     if (strlen(p->masteringDisplayColorVolume))
@@ -2589,6 +2620,8 @@ char *x265_param2string(x265_param* p, int padx, int pady)
     BOOL(p->rc.limitAq1, "limit-aq1");
     s += snprintf(s, bufSize - (s - buf), " aq-strength=%.2f", p->rc.aqStrength);
     s += snprintf(s, bufSize - (s - buf), " aq-bias-strength=%.2f", p->rc.aqBiasStrength);
+    if (p->rc.aqFastEdge)
+        s += snprintf(s, bufSize - (s - buf), " aq-fast-edge");
     s += snprintf(s, bufSize - (s - buf), " limit-aq1-strength=%.2f", p->rc.limitAq1Strength);
     BOOL(p->rc.cuTree, "cutree");
     s += snprintf(s, bufSize - (s - buf), " cutree-strength=%.2f", p->rc.cuTreeStrength);
@@ -3077,6 +3110,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->rc.limitAq1 = src->rc.limitAq1;
     dst->rc.aqStrength = src->rc.aqStrength;
     dst->rc.aqBiasStrength = src->rc.aqBiasStrength;
+    dst->rc.aqFastEdge = src->rc.aqFastEdge;
     dst->rc.limitAq1Strength = src->rc.limitAq1Strength;
     dst->rc.vbvBufferSize = src->rc.vbvBufferSize;
     dst->rc.vbvMaxBitrate = src->rc.vbvMaxBitrate;
