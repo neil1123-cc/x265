@@ -24,7 +24,8 @@ DEPENDENCY_RULES = (
         'patch_field': 'lsmash-patch-path',
         'suffix_field': 'lsmash-cache-suffix',
         'action_snippets': (
-            'key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}',
+            'key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}'
+            '-install-v2-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}',
         ),
         'active_action_lines': (
             'git apply --ignore-whitespace --check ${{ inputs.lsmash-patch-path }}',
@@ -37,6 +38,8 @@ DEPENDENCY_RULES = (
             'grep -Fq \'return isom_get_sample_group_description_common( list, ISOM_GROUP_TYPE_PROL );\' core/isom.c',
             'grep -Fq \'return isom_get_sample_to_group_common( list, ISOM_GROUP_TYPE_PROL );\' core/isom.c',
             'echo "Validated L-SMASH patch anchors"',
+            'cp /usr/local/lib/pkgconfig/liblsmash.pc lsmash-install/lib/pkgconfig/',
+            'install -D -m 644 lsmash-install/lib/pkgconfig/liblsmash.pc /usr/local/lib/pkgconfig/liblsmash.pc',
         ),
     },
     {
@@ -51,7 +54,9 @@ DEPENDENCY_RULES = (
         'patch_field': 'gop-muxer-patch-path',
         'suffix_field': 'gop-muxer-cache-suffix',
         'action_snippets': (
-            'key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}',
+            'key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}'
+            '-lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}'
+            '-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}',
         ),
         'active_action_lines': (
             'git -c core.autocrlf=false reset --hard HEAD',
@@ -205,7 +210,7 @@ def validate_action_snippets(repo_root):
     active_lines = shell_active_lines(text)
     for rule in PATCH_SUFFIX_RULES:
         for snippet in rule['action_snippets']:
-            if snippet not in text:
+            if snippet not in active_lines:
                 fail(f"setup-windows-deps action is missing {rule['name']} patch preflight snippet: {snippet}", ACTION_PATH)
         for line in rule['active_action_lines']:
             if line not in active_lines:

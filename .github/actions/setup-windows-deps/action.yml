@@ -132,18 +132,19 @@ runs:
     - name: Cache L-SMASH
       if: inputs.use-lsmash == 'true'
       id: cache-lsmash
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
         path: lsmash-install
-        key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}
+        # The install generation tracks archive contents. The suffix still tracks the patch.
+        key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}-install-v2-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
 
     - name: Cache GOP muxer
       if: inputs.use-gop-muxer == 'true'
       id: cache-gop-muxer
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
         path: gop-muxer-install
-        key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}
+        key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}-lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
 
     - name: Checkout FFmpeg
       if: inputs.use-ffmpeg == 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -249,8 +250,8 @@ runs:
         echo "ffmpeg=${{ inputs.ffmpeg-ref }} cache=ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }} enabled=${{ inputs.use-ffmpeg }}"
         echo "mimalloc=${{ inputs.mimalloc-ref }} enabled=${{ inputs.use-mimalloc }}"
         echo "obuparse=${{ inputs.obuparse-ref }} cache=obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }} enabled=${{ inputs.use-obuparse }}"
-        echo "lsmash=${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} suffix=${{ inputs.lsmash-cache-suffix }} patch=${{ inputs.lsmash-patch-path }} cache=lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }} enabled=${{ inputs.use-lsmash }}"
-        echo "gop_muxer=${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} suffix=${{ inputs.gop-muxer-cache-suffix }} patch=${{ inputs.gop-muxer-patch-path }} enabled=${{ inputs.use-gop-muxer }} cache=gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}"
+        echo "lsmash=${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} suffix=${{ inputs.lsmash-cache-suffix }} patch=${{ inputs.lsmash-patch-path }} cache=${{ steps.cache-lsmash.outputs.cache-primary-key }} enabled=${{ inputs.use-lsmash }}"
+        echo "gop_muxer=${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} suffix=${{ inputs.gop-muxer-cache-suffix }} patch=${{ inputs.gop-muxer-patch-path }} enabled=${{ inputs.use-gop-muxer }} cache=${{ steps.cache-gop-muxer.outputs.cache-primary-key }}"
         echo "=== Toolchain paths and versions ==="
         for tool in clang c++ ld.lld llvm-ar llvm-ranlib llvm-profdata cmake ninja pkg-config; do
           tool_path=$(command -v "$tool")
@@ -277,8 +278,8 @@ runs:
             echo "| FFmpeg | ${{ inputs.ffmpeg-ref }} | ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }} | ${{ inputs.ffmpeg-cache-suffix }} | n/a | ${{ inputs.use-ffmpeg }} |"
             echo "| mimalloc | ${{ inputs.mimalloc-ref }} | n/a | n/a | n/a | ${{ inputs.use-mimalloc }} |"
             echo "| obuparse | ${{ inputs.obuparse-ref }} | obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }} | ${{ inputs.obuparse-cache-suffix }} | n/a | ${{ inputs.use-obuparse }} |"
-            echo "| L-SMASH | ${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} | lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }} | ${{ inputs.lsmash-cache-suffix }} | ${{ inputs.lsmash-patch-path }} | ${{ inputs.use-lsmash }} |"
-            echo "| GOP muxer | ${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} | gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }} | ${{ inputs.gop-muxer-cache-suffix }} | ${{ inputs.gop-muxer-patch-path }} | ${{ inputs.use-gop-muxer }} |"
+            echo "| L-SMASH | ${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} | ${{ steps.cache-lsmash.outputs.cache-primary-key }} | ${{ inputs.lsmash-cache-suffix }} | ${{ inputs.lsmash-patch-path }} | ${{ inputs.use-lsmash }} |"
+            echo "| GOP muxer | ${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} | ${{ steps.cache-gop-muxer.outputs.cache-primary-key }} | ${{ inputs.gop-muxer-cache-suffix }} | ${{ inputs.gop-muxer-patch-path }} | ${{ inputs.use-gop-muxer }} |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
         fi
@@ -490,17 +491,16 @@ runs:
         mkdir -p lsmash-install/include lsmash-install/lib/pkgconfig
         cp /usr/local/include/lsmash.h lsmash-install/include/
         cp /usr/local/lib/liblsmash.a lsmash-install/lib/
-        if [ -d /usr/local/lib/pkgconfig ]; then
-          cp -R /usr/local/lib/pkgconfig/. lsmash-install/lib/pkgconfig/
-        fi
+        cp /usr/local/lib/pkgconfig/liblsmash.pc lsmash-install/lib/pkgconfig/
         mv lsmash-install "$GITHUB_WORKSPACE/"
 
     - name: Install Cached L-SMASH
       if: inputs.use-lsmash == 'true' && steps.cache-lsmash.outputs.cache-hit == 'true'
       shell: msys2 {0}
       run: |
-        cp -R lsmash-install/include/. /usr/local/include/
-        cp -R lsmash-install/lib/. /usr/local/lib/
+        install -D -m 644 lsmash-install/include/lsmash.h /usr/local/include/lsmash.h
+        install -D -m 644 lsmash-install/lib/liblsmash.a /usr/local/lib/liblsmash.a
+        install -D -m 644 lsmash-install/lib/pkgconfig/liblsmash.pc /usr/local/lib/pkgconfig/liblsmash.pc
 
     - name: Verify L-SMASH Install
       if: inputs.use-lsmash == 'true'
@@ -508,6 +508,14 @@ runs:
       run: |
         test -s /usr/local/include/lsmash.h
         test -s /usr/local/lib/liblsmash.a
+        test -s /usr/local/lib/pkgconfig/liblsmash.pc
+
+    - name: Save verified L-SMASH cache
+      if: inputs.use-lsmash == 'true' && steps.cache-lsmash.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: lsmash-install
+        key: ${{ steps.cache-lsmash.outputs.cache-primary-key }}
 
     - name: Compile GOP muxer
       if: inputs.use-gop-muxer == 'true' && steps.cache-gop-muxer.outputs.cache-hit != 'true'
@@ -539,3 +547,10 @@ runs:
       if: inputs.use-gop-muxer == 'true'
       shell: msys2 {0}
       run: test -s /usr/local/bin/gop_muxer.exe
+
+    - name: Save verified GOP muxer cache
+      if: inputs.use-gop-muxer == 'true' && steps.cache-gop-muxer.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: gop-muxer-install
+        key: ${{ steps.cache-gop-muxer.outputs.cache-primary-key }}
