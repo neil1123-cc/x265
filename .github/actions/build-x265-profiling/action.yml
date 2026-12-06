@@ -77,7 +77,7 @@ runs:
         configure_x265 build/8b \
           -DENABLE_SHARED=OFF \
           -DCMAKE_CXX_FLAGS="${{ inputs.profiling-cxx-flags }}" \
-          -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
+          -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
         ninja -C build/8b
         mv build/8b/x265.exe build/8b/${{ inputs.output-name }}
 
@@ -115,7 +115,7 @@ runs:
           -DHIGH_BIT_DEPTH=ON -DMAIN12=ON \
           -DENABLE_SHARED=OFF \
           -DCMAKE_CXX_FLAGS="${{ inputs.profiling-cxx-flags }}" \
-          -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
+          -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
         ninja -C build/12b
         mv build/12b/x265.exe build/12b/${{ inputs.output-name }}
 
@@ -200,6 +200,6 @@ runs:
           -DLINKED_8BIT=ON -DLINKED_12BIT=ON -DENABLE_HDR10_PLUS=ON \
           -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF \
           -DCMAKE_CXX_FLAGS="${{ inputs.profiling-cxx-flags }}" \
-          -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
+          -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
         ninja
         mv x265.exe ${{ inputs.output-name }}

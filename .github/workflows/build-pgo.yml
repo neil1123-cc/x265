@@ -38,6 +38,7 @@ jobs:
     - name: Setup Shared Dependencies
       uses: ./x265/.github/actions/setup-windows-deps
       with:
+        ffmpeg-cache-suffix: pgo-v1-clang
         ffmpeg-configure: |
           PGO_OPT="--enable-avdevice --enable-avfilter --enable-ffmpeg --enable-indev=lavfi"
           for f in testsrc testsrc2 smptebars smptehdbars nullsrc mandelbrot life cellauto haldclutsrc; do

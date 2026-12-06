@@ -79,7 +79,7 @@ runs:
   steps:
     - name: Cache FFmpeg
       id: cache-ffmpeg
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
         path: ffmpeg
         key: ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }}
@@ -152,6 +152,7 @@ runs:
           mingw-w64-clang-x86_64-pkgconf
           mingw-w64-clang-x86_64-cmake
           mingw-w64-clang-x86_64-ninja
+          mingw-w64-clang-x86_64-ccache
           mingw-w64-clang-x86_64-llvm
           ${{ inputs.extra-msys2-packages }}
 
@@ -171,6 +172,23 @@ runs:
       shell: msys2 {0}
       working-directory: ffmpeg
       run: make install
+
+    - name: Verify FFmpeg Install
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        for library in avformat avcodec avutil swscale; do
+          test -s "/usr/local/lib/lib${library}.a"
+          test -s "/usr/local/lib/pkgconfig/lib${library}.pc"
+          test -d "/usr/local/include/lib${library}"
+        done
+
+    - name: Save verified FFmpeg cache
+      if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ffmpeg
+        key: ${{ steps.cache-ffmpeg.outputs.cache-primary-key }}
 
     - name: Compile mimalloc
       if: inputs.use-mimalloc == 'true'
