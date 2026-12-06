@@ -67,6 +67,7 @@ Frame::Frame()
     m_picStruct = 0;
     m_edgePic = nullptr;
     m_gaussianPic = nullptr;
+    m_gaussianPicValid = false;
     m_thetaPic = nullptr;
     m_edgeBitPlane = nullptr;
     m_edgeBitPic = nullptr;

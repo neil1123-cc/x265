@@ -53,6 +53,14 @@ using namespace X265_NS;
 
 namespace {
 
+template<typename T>
+T averageQG8x8(const Lowres& frame, const T* values, int x, int y)
+{
+    int indices[4];
+    frame.getQG8x8Indices(x, y, indices);
+    return (values[indices[0]] + values[indices[1]] + values[indices[2]] + values[indices[3]]) / 4;
+}
+
 /* Compute variance to derive AC energy of each block */
 inline uint32_t acEnergyVar(Frame *curFrame, uint64_t sum_ssd, int shift, int plane)
 {
@@ -218,6 +226,7 @@ static void gaussianBlur5x5(pixel* dst, const pixel* src, intptr_t stride, int h
 
 void edgeFilter(Frame *curFrame, x265_param* param)
 {
+    curFrame->m_gaussianPicValid = false;
     int height = curFrame->m_fencPic->m_picHeight;
     int width = curFrame->m_fencPic->m_picWidth;
     intptr_t stride = curFrame->m_fencPic->m_stride;
@@ -227,7 +236,8 @@ void edgeFilter(Frame *curFrame, x265_param* param)
     const intptr_t sampleCount = stride * paddedHeight;
 
     std::fill_n(curFrame->m_edgePic, sampleCount, pixel(0));
-    std::fill_n(curFrame->m_gaussianPic, sampleCount, pixel(0));
+    if (!param->rc.aqFastEdge)
+        std::fill_n(curFrame->m_gaussianPic, sampleCount, pixel(0));
     std::fill_n(curFrame->m_thetaPic, sampleCount, pixel(0));
 
     pixel *src = (pixel*)curFrame->m_fencPic->m_picOrg[0];
@@ -238,7 +248,8 @@ void edgeFilter(Frame *curFrame, x265_param* param)
     for (int i = 0; i < height; i++)
     {
         std::memcpy(edgePic, src, width * sizeof(pixel));
-        std::memcpy(refPic, src, width * sizeof(pixel));
+        if (!param->rc.aqFastEdge)
+            std::memcpy(refPic, src, width * sizeof(pixel));
         src += stride;
         edgePic += stride;
         refPic += stride;
@@ -248,7 +259,13 @@ void edgeFilter(Frame *curFrame, x265_param* param)
     src = (pixel*)curFrame->m_fencPic->m_picOrg[0];
     refPic = curFrame->m_gaussianPic + curFrame->m_fencPic->m_lumaMarginY * stride + curFrame->m_fencPic->m_lumaMarginX;
     edgePic = curFrame->m_edgePic + curFrame->m_fencPic->m_lumaMarginY * stride + curFrame->m_fencPic->m_lumaMarginX;
-    gaussianBlur5x5(refPic, src, stride, height, width);
+    if (!param->rc.aqFastEdge)
+    {
+        gaussianBlur5x5(refPic, src, stride, height, width);
+        curFrame->m_gaussianPicValid = true;
+    }
+    else
+        refPic = src;
 
     if(!computeEdge(edgePic, refPic, edgeTheta, stride, height, width, true))
         x265_log(nullptr, X265_LOG_ERROR, "Failed edge computation!");
@@ -483,14 +500,17 @@ void LookaheadTLD::xPreanalyze(Frame* curFrame)
 
 void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
 {
+    curFrame->m_gaussianPicValid = false;
     /* Actual adaptive quantization */
-    int maxCol = curFrame->m_fencPic->m_picWidth;
-    int maxRow = curFrame->m_fencPic->m_picHeight;
+    const int maxCol = curFrame->m_fencPic->m_picWidth;
+    const int maxRow = curFrame->m_fencPic->m_picHeight;
+    Lowres& lowres = curFrame->m_lowres;
+    const bool qg8 = param->rc.qgSize == 8;
     int blockCount, loopIncr;
     float modeOneConst, modeTwoConst;
-    if (param->rc.qgSize == 8)
+    if (qg8)
     {
-        blockCount = curFrame->m_lowres.maxBlocksInRowFullRes * curFrame->m_lowres.maxBlocksInColFullRes;
+        blockCount = lowres.maxBlocksInRowFullRes * lowres.maxBlocksInColFullRes;
         modeOneConst = 11.427f;
         modeTwoConst = 8.f;
         loopIncr = 8;
@@ -555,6 +575,9 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
                 double avg_adj_pow2 = 0, avg_adj = 0, qp_adj = 0;
                 double bias_strength = 0.f;
                 double strength = 0.f;
+                const float aq1Scale = 1.0397f;
+                const bool limitAq1 = param->rc.limitAq1 && param->rc.aqMode >= X265_AQ_AUTO_VARIANCE &&
+                                      param->rc.aqMode <= X265_AQ_EDGE_BIASED;
 
                 if (param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED)
                     edgeFilter(curFrame, param);
@@ -569,12 +592,16 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
                 if (param->rc.aqMode == X265_AQ_AUTO_VARIANCE || param->rc.aqMode == X265_AQ_AUTO_VARIANCE_BIASED || param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED)
                 {
                     double bit_depth_correction = 1.f / (1 << (2 * (X265_DEPTH - 8)));
+                    const double limitAq1Strength = param->rc.limitAq1Strength * aq1Scale;
                     for (int blockY = 0; blockY < maxRow; blockY += loopIncr)
                     {
                         for (int blockX = 0; blockX < maxCol; blockX += loopIncr)
                         {
                             uint32_t energy, edgeDensity, avgAngle;
                             energy = acEnergyCu(curFrame, blockX, blockY, param->internalCsp, param->rc.qgSize);
+                            // Cache the AQ1 limit so acEnergyCu does not accumulate weighted prediction statistics twice.
+                            if (limitAq1)
+                                curFrame->m_lowres.qpAqOffset[blockXY] = limitAq1Strength * (X265_LOG2(X265_MAX(energy, 1)) - (modeOneConst + 2 * (X265_DEPTH - 8)));
                             if (param->rc.aqMode == X265_AQ_EDGE || param->rc.aqMode == X265_AQ_EDGE_BIASED)
                             {
                                 edgeDensity = edgeDensityCu(curFrame, avgAngle, blockX, blockY, param->rc.qgSize);
@@ -605,10 +632,10 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
                     avg_adj_pow2 /= blockCount;
                     strength = param->rc.aqStrength * avg_adj;
                     avg_adj = avg_adj - 0.5f * (avg_adj_pow2 - modeTwoConst) / avg_adj;
-                    bias_strength = param->rc.aqStrength;
+                    bias_strength = param->rc.aqBiasStrength * param->rc.aqStrength;
                 }
                 else
-                    strength = param->rc.aqStrength * 1.0397f;
+                    strength = param->rc.aqStrength * aq1Scale;
 
                 blockXY = 0;
                 for (int blockY = 0; blockY < maxRow; blockY += loopIncr)
@@ -644,18 +671,15 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
                             else
                                 qp_adj = strength * (qp_adj - avg_adj);
                             qp_adj += dark_bias;
-                            if (param->rc.limitAq1)
-                            {
-                                uint32_t energy = acEnergyCu(curFrame, blockX, blockY, param->internalCsp, param->rc.qgSize);
-                                double aq1_qp_adj = param->rc.limitAq1Strength * (X265_LOG2(X265_MAX(energy, 1)) - (modeOneConst + 2 * (X265_DEPTH - 8)));
-                                qp_adj = X265_MIN(qp_adj, aq1_qp_adj);
-                            }
                         }
                         else
                         {
                             uint32_t energy = acEnergyCu(curFrame, blockX, blockY, param->internalCsp, param->rc.qgSize);
                             qp_adj = strength * (X265_LOG2(X265_MAX(energy, 1)) - (modeOneConst + 2 * (X265_DEPTH - 8)));
                         }
+
+                        if (limitAq1)
+                            qp_adj = X265_MIN(qp_adj, curFrame->m_lowres.qpAqOffset[blockXY]);
 
                         if (param->bHDR10Opt)
                         {
@@ -690,23 +714,15 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
                 }
             }
         }
-
-        if (param->rc.qgSize == 8)
-        {
-            for (int cuY = 0; cuY < heightInCU; cuY++)
-            {
-                for (int cuX = 0; cuX < widthInCU; cuX++)
-                {
-                    const int cuXY = cuX + cuY * widthInCU;
-                    curFrame->m_lowres.invQscaleFactor8x8[cuXY] = (curFrame->m_lowres.invQscaleFactor[cuX * 2 + cuY * widthInCU * 4] +
-                        curFrame->m_lowres.invQscaleFactor[cuX * 2 + cuY * widthInCU * 4 + 1] +
-                        curFrame->m_lowres.invQscaleFactor[cuX * 2 + cuY * widthInCU * 4 + curFrame->m_lowres.maxBlocksInRowFullRes] +
-                        curFrame->m_lowres.invQscaleFactor[cuX * 2 + cuY * widthInCU * 4 + curFrame->m_lowres.maxBlocksInRowFullRes + 1]) / 4;
-                }
-            }
-        }
     }
 
+    if (qg8 && lowres.invQscaleFactor8x8)
+        for (int cuY = 0; cuY < heightInCU; cuY++)
+            for (int cuX = 0; cuX < widthInCU; cuX++)
+                lowres.invQscaleFactor8x8[cuX + cuY * widthInCU] = averageQG8x8(lowres, lowres.invQscaleFactor, cuX, cuY);
+
+    int varianceWidth = maxCol;
+    int varianceHeight = maxRow;
     if (param->bEnableWeightedPred || param->bEnableWeightedBiPred)
     {
         if (param->rc.bStatRead && param->rc.cuTree && IS_REFERENCED(curFrame))
@@ -718,10 +734,15 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
 
         int hShift = CHROMA_H_SHIFT(param->internalCsp);
         int vShift = CHROMA_V_SHIFT(param->internalCsp);
-        maxCol = ((maxCol + 8) >> 4) << 4;
-        maxRow = ((maxRow + 8) >> 4) << 4;
-        int width[3]  = { maxCol, maxCol >> hShift, maxCol >> hShift };
-        int height[3] = { maxRow, maxRow >> vShift, maxRow >> vShift };
+        const int wpWidth = qg8 ? lowres.maxBlocksInRowFullRes * 8 : ((maxCol + 8) >> 4) << 4;
+        const int wpHeight = qg8 ? lowres.maxBlocksInColFullRes * 8 : ((maxRow + 8) >> 4) << 4;
+        int width[3]  = { wpWidth, wpWidth >> hShift, wpWidth >> hShift };
+        int height[3] = { wpHeight, wpHeight >> vShift, wpHeight >> vShift };
+        if (!qg8)
+        {
+            varianceWidth = wpWidth;
+            varianceHeight = wpHeight;
+        }
 
         for (int i = 0; i < 3; i++)
         {
@@ -736,17 +757,17 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
     {
         uint64_t blockXY = 0, rowVariance = 0;
         curFrame->m_lowres.frameVariance = 0;
-        for (int blockY = 0; blockY < maxRow; blockY += loopIncr)
+        for (int blockY = 0; blockY < varianceHeight; blockY += loopIncr)
         {
-            for (int blockX = 0; blockX < maxCol; blockX += loopIncr)
+            for (int blockX = 0; blockX < varianceWidth; blockX += loopIncr)
             {
                 curFrame->m_lowres.blockVariance[blockXY] = acEnergyCu(curFrame, blockX, blockY, param->internalCsp, param->rc.qgSize);
                 rowVariance += curFrame->m_lowres.blockVariance[blockXY];
                 blockXY++;
             }
-            curFrame->m_lowres.frameVariance += (rowVariance / maxCol);
+            curFrame->m_lowres.frameVariance += (rowVariance / varianceWidth);
         }
-        curFrame->m_lowres.frameVariance /= maxRow;
+        curFrame->m_lowres.frameVariance /= varianceHeight;
     }
 }
 
@@ -946,8 +967,9 @@ void LookaheadTLD::weightsAnalyse(Lowres& fenc, Lowres& ref)
         guessScale = sqrtf((float)fenc.wp_ssd[0] / ref.wp_ssd[0]);
     else
         guessScale = 1.0f;
-    fencMean = (float)fenc.wp_sum[0] / (fenc.lines * fenc.width) / (1 << (X265_DEPTH - 8));
-    refMean = (float)ref.wp_sum[0] / (fenc.lines * fenc.width) / (1 << (X265_DEPTH - 8));
+    const int numpixels = fenc.m_qgSize == 8 ? fenc.maxBlocksInRowFullRes * fenc.maxBlocksInColFullRes * 16 : fenc.lines * fenc.width;
+    fencMean = (float)fenc.wp_sum[0] / numpixels / (1 << (X265_DEPTH - 8));
+    refMean = (float)ref.wp_sum[0] / numpixels / (1 << (X265_DEPTH - 8));
 
     /* Early termination */
     if (fabsf(refMean - fencMean) < 0.5f && fabsf(1.f - guessScale) < epsilon)
@@ -1024,11 +1046,9 @@ int32_t Lookahead::estimateNoise(Frame* curFrame)
     intptr_t stride = curFrame->m_fencPic->m_stride;
     const pixel* src = curFrame->m_fencPic->m_picOrg[0];
 
-    /* Blur source for Sobel: reuse m_gaussianPic (5×5 Gaussian, already computed by
-     * edgeFilter() during xPreanalyzeQp) when AQ-edge mode ran it; otherwise compute
-     * a 3×3 box blur inline. */
+    /* Reuse the AQ4 Gaussian only when this frame's preanalysis produced it. */
     const pixel *blurSrc;
-    if (m_param->rc.aqMode == X265_AQ_EDGE)
+    if (m_param->rc.aqMode == X265_AQ_EDGE && curFrame->m_gaussianPicValid)
     {
         blurSrc = curFrame->m_gaussianPic
                 + curFrame->m_fencPic->m_lumaMarginY * stride
@@ -1679,10 +1699,7 @@ void Lookahead::getEstimatedPictureCost(Frame *curFrame)
                         {
                             double qpOffset;
                             if (curFrame->m_param->rc.qgSize == 8)
-                                qpOffset = (qp_offset[lowresCol * 2 + lowresRow * widthInLowresCu * 4] +
-                                qp_offset[lowresCol * 2 + lowresRow * widthInLowresCu * 4 + 1] +
-                                qp_offset[lowresCol * 2 + lowresRow * widthInLowresCu * 4 + curFrame->m_lowres.maxBlocksInRowFullRes] +
-                                qp_offset[lowresCol * 2 + lowresRow * widthInLowresCu * 4 + curFrame->m_lowres.maxBlocksInRowFullRes + 1]) / 4;
+                                qpOffset = averageQG8x8(*frames[b], qp_offset, lowresCol, lowresRow);
                             else
                                 qpOffset = qp_offset[lowresCuIdx];
                             lowresCuCost = (uint16_t)((lowresCuCost * x265_exp2fix8(qpOffset) + 128) >> 8);
@@ -3804,18 +3821,43 @@ void Lookahead::calcMotionAdaptiveQuantFrame(Lowres **frames, int p0, int p1, in
     sd = std::sqrt((avg_adj_pow2 - (avg_adj * avg_adj)));
     if (sd > 0)
     {
+        Lowres& frame = *frames[b];
+        const bool qg8 = m_param->rc.qgSize == 8;
+        // HEVC AQ derives its inverse scales from its own offsets.
+        const bool updateInvQscale = !m_param->rc.hevcAq;
         for (uint16_t blocky = 0; blocky < m_8x8Height; blocky++)
         {
             int cuIndex = blocky * strideInCU;
             for (uint16_t blockx = 0; blockx < m_8x8Width; blockx++, cuIndex++)
             {
-                qp_adj = frames[b]->qpAqMotionOffset[cuIndex];
+                qp_adj = frame.qpAqMotionOffset[cuIndex];
                 qp_adj = (qp_adj - avg_adj) / sd;
                 if (qp_adj > 1)
                 {
-                    frames[b]->qpAqOffset[cuIndex] += qp_adj;
-                    frames[b]->qpCuTreeOffset[cuIndex] += qp_adj;
-                    frames[b]->invQscaleFactor[cuIndex] += x265_exp2fix8(qp_adj);
+                    if (qg8)
+                    {
+                        int indices[4];
+                        frame.getQG8x8Indices(blockx, blocky, indices);
+                        const int cols = indices[1] == indices[0] ? 1 : 2;
+                        const int rows = indices[2] == indices[0] ? 1 : 2;
+                        for (int y = 0; y < rows; y++)
+                            for (int x = 0; x < cols; x++)
+                            {
+                                const int index = indices[2 * y + x];
+                                frame.qpAqOffset[index] += qp_adj;
+                                frame.qpCuTreeOffset[index] += qp_adj;
+                                if (updateInvQscale)
+                                    frame.invQscaleFactor[index] = x265_exp2fix8(frame.qpAqOffset[index]);
+                            }
+                        if (updateInvQscale)
+                            frame.invQscaleFactor8x8[cuIndex] = averageQG8x8(frame, frame.invQscaleFactor, blockx, blocky);
+                    }
+                    else
+                    {
+                        frame.qpAqOffset[cuIndex] += qp_adj;
+                        frame.qpCuTreeOffset[cuIndex] += qp_adj;
+                        frame.invQscaleFactor[cuIndex] += x265_exp2fix8(qp_adj);
+                    }
                 }
             }
         }
@@ -4035,6 +4077,7 @@ void Lookahead::estimateCUPropagate(Lowres **frames, double averageDuration, int
 
 void Lookahead::computeCUTreeQpOffset(Lowres *frame, double averageDuration, int ref0Distance)
 {
+    // These terms are subtracted from the AQ offsets, so clamp them against the negated bounds.
     int fpsFactor = (int)(CLIP_DURATION(averageDuration) / CLIP_DURATION((double)m_param->fpsDenom / m_param->fpsNum) * 256);
     uint32_t loopIncr = (m_param->rc.qgSize == 8) ? 8 : 16;
 
@@ -4058,16 +4101,16 @@ void Lookahead::computeCUTreeQpOffset(Lowres *frame, double averageDuration, int
             {
                 const int cuXY = cuX + cuY * m_8x8Width;
                 int intracost = ((frame->intraCost[cuXY] / 4) * frame->invQscaleFactor8x8[cuXY] + 128) >> 8;
+                double log2_ratio = 0;
                 if (intracost)
                 {
                     int propagateCost = ((frame->propagateCost[cuXY] / 4)  * fpsFactor + 128) >> 8;
-                    double log2_ratio = X265_LOG2(intracost + propagateCost) - X265_LOG2(intracost) + weightdelta;
-
-                    pcCuTree8x8[cuX * 2 + cuY * m_8x8Width * 4] = log2_ratio;
-                    pcCuTree8x8[cuX * 2 + cuY * m_8x8Width * 4 + 1] = log2_ratio;
-                    pcCuTree8x8[cuX * 2 + cuY * m_8x8Width * 4 + frame->maxBlocksInRowFullRes] = log2_ratio;
-                    pcCuTree8x8[cuX * 2 + cuY * m_8x8Width * 4 + frame->maxBlocksInRowFullRes + 1] = log2_ratio;
+                    log2_ratio = X265_LOG2(intracost + propagateCost) - X265_LOG2(intracost) + weightdelta;
                 }
+                int indices[4];
+                frame->getQG8x8Indices(cuX, cuY, indices);
+                for (int index : indices)
+                    pcCuTree8x8[index] = log2_ratio;
             }
         }
 
@@ -4111,7 +4154,7 @@ void Lookahead::computeCUTreeQpOffset(Lowres *frame, double averageDuration, int
                         }
                     }
 
-                    double qp_offset = x265_clip3(m_cuTreeMinQpOffset, m_cuTreeMaxQpOffset, (m_cuTreeStrength * log2_ratio) / blockXY);
+                    double qp_offset = x265_clip3(-m_cuTreeMaxQpOffset, -m_cuTreeMinQpOffset, (m_cuTreeStrength * log2_ratio) / blockXY);
 
                     *pcCuTree = *pcQP - qp_offset;
                 }
@@ -4163,7 +4206,7 @@ void Lookahead::computeCUTreeQpOffset(Lowres *frame, double averageDuration, int
                         }
                     }
 
-                    double qp_offset = x265_clip3(m_cuTreeMinQpOffset, m_cuTreeMaxQpOffset, (m_cuTreeStrength * log2_ratio) / blockXY);
+                    double qp_offset = x265_clip3(-m_cuTreeMaxQpOffset, -m_cuTreeMinQpOffset, (m_cuTreeStrength * log2_ratio) / blockXY);
 
                     *pcCuTree = *pcQP - qp_offset;
 
@@ -4199,11 +4242,11 @@ void Lookahead::cuTreeFinish(Lowres *frame, double averageDuration, int ref0Dist
                     {
                         int propagateCost = ((frame->propagateCost[cuXY]) / 4 * fpsFactor + 128) >> 8;
                         double log2_ratio = X265_LOG2(intracost + propagateCost) - X265_LOG2(intracost) + weightdelta;
-                        double qp_offset = x265_clip3(m_cuTreeMinQpOffset, m_cuTreeMaxQpOffset, m_cuTreeStrength * log2_ratio);
-                        frame->qpCuTreeOffset[cuX * 2 + cuY * m_8x8Width * 4] = frame->qpAqOffset[cuX * 2 + cuY * m_8x8Width * 4] - qp_offset;
-                        frame->qpCuTreeOffset[cuX * 2 + cuY * m_8x8Width * 4 + 1] = frame->qpAqOffset[cuX * 2 + cuY * m_8x8Width * 4 + 1] - qp_offset;
-                        frame->qpCuTreeOffset[cuX * 2 + cuY * m_8x8Width * 4 + frame->maxBlocksInRowFullRes] = frame->qpAqOffset[cuX * 2 + cuY * m_8x8Width * 4 + frame->maxBlocksInRowFullRes] - qp_offset;
-                        frame->qpCuTreeOffset[cuX * 2 + cuY * m_8x8Width * 4 + frame->maxBlocksInRowFullRes + 1] = frame->qpAqOffset[cuX * 2 + cuY * m_8x8Width * 4 + frame->maxBlocksInRowFullRes + 1] - qp_offset;
+                        double qp_offset = x265_clip3(-m_cuTreeMaxQpOffset, -m_cuTreeMinQpOffset, m_cuTreeStrength * log2_ratio);
+                        int indices[4];
+                        frame->getQG8x8Indices(cuX, cuY, indices);
+                        for (int index : indices)
+                            frame->qpCuTreeOffset[index] = frame->qpAqOffset[index] - qp_offset;
                     }
                 }
             }
@@ -4217,7 +4260,7 @@ void Lookahead::cuTreeFinish(Lowres *frame, double averageDuration, int ref0Dist
                 {
                     int propagateCost = (frame->propagateCost[cuIndex] * fpsFactor + 128) >> 8;
                     double log2_ratio = X265_LOG2(intracost + propagateCost) - X265_LOG2(intracost) + weightdelta;
-                    double qp_offset = x265_clip3(m_cuTreeMinQpOffset, m_cuTreeMaxQpOffset, m_cuTreeStrength * log2_ratio);
+                    double qp_offset = x265_clip3(-m_cuTreeMaxQpOffset, -m_cuTreeMinQpOffset, m_cuTreeStrength * log2_ratio);
                     frame->qpCuTreeOffset[cuIndex] = frame->qpAqOffset[cuIndex] - qp_offset;
                 }
             }
@@ -4254,10 +4297,7 @@ int64_t Lookahead::frameCostRecalculate(Lowres** frames, int p0, int p1, int b)
                 double qp_adj;
 
                 if (m_param->rc.qgSize == 8)
-                    qp_adj = (pcQPCuTree[cux * 2 + cuy * m_8x8Width * 4] +
-                    pcQPCuTree[cux * 2 + cuy * m_8x8Width * 4 + 1] +
-                    pcQPCuTree[cux * 2 + cuy * m_8x8Width * 4 + frames[b]->maxBlocksInRowFullRes] +
-                    pcQPCuTree[cux * 2 + cuy * m_8x8Width * 4 + frames[b]->maxBlocksInRowFullRes + 1]) / 4;
+                    qp_adj = averageQG8x8(*frames[b], pcQPCuTree, cux, cuy);
                 else
                     qp_adj = *(pcQPCuTree + cuxy);
 
@@ -4285,10 +4325,7 @@ int64_t Lookahead::frameCostRecalculate(Lowres** frames, int p0, int p1, int b)
                 int cuCost = frames[b]->lowresCosts[b - p0][p1 - b][cuxy] & LOWRES_COST_MASK;
                 double qp_adj;
                 if (m_param->rc.qgSize == 8)
-                    qp_adj = (qp_offset[cux * 2 + cuy * m_8x8Width * 4] +
-                    qp_offset[cux * 2 + cuy * m_8x8Width * 4 + 1] +
-                    qp_offset[cux * 2 + cuy * m_8x8Width * 4 + frames[b]->maxBlocksInRowFullRes] +
-                    qp_offset[cux * 2 + cuy * m_8x8Width * 4 + frames[b]->maxBlocksInRowFullRes + 1]) / 4;
+                    qp_adj = averageQG8x8(*frames[b], qp_offset, cux, cuy);
                 else 
                     qp_adj = qp_offset[cuxy];
                 cuCost = (cuCost * x265_exp2fix8(qp_adj) + 128) >> 8;

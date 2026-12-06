@@ -254,7 +254,7 @@ void weightAnalyse(Slice& slice, Frame& frame, x265_param& param)
     int numpixels[3];
     int w16 = ((fencPic->m_picWidth  + 15) >> 4) << 4;
     int h16 = ((fencPic->m_picHeight + 15) >> 4) << 4;
-    numpixels[0] = w16 * h16;
+    numpixels[0] = param.rc.qgSize == 8 ? fenc.maxBlocksInRowFullRes * fenc.maxBlocksInColFullRes * 64 : w16 * h16;
     numpixels[1] = numpixels[2] = numpixels[0] >> (cache.hshift + cache.vshift);
 
     for (int list = 0; list < cache.numPredDir; list++)

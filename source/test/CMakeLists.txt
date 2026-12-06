@@ -50,7 +50,8 @@ add_executable(TestBench ${NASM_SRC}
     mbdstharness.cpp mbdstharness.h
     ipfilterharness.cpp ipfilterharness.h
     intrapredharness.cpp intrapredharness.h
-    mcstfharness.cpp mcstfharness.h)
+    mcstfharness.cpp mcstfharness.h
+    paramharness.cpp)
 
 target_link_libraries(TestBench x265-static ${PLATFORM_LIBS})
 if(X265_CXX20_WARNING_OPTIONS)

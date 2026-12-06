@@ -1,0 +1,976 @@
+/****************************************************************************
+ * Copyright (C) 2026 x265 project
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *****************************************************************************/
+
+#include "common.h"
+#include "analysis.h"
+#include "frame.h"
+#include "framedata.h"
+#include "param.h"
+#include "picyuv.h"
+#include "primitives.h"
+#include "rdcost.h"
+#include "ratecontrol.h"
+#include "slicetype.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+
+using namespace X265_NS;
+
+namespace X265_NS {
+void weightAnalyse(Slice& slice, Frame& frame, x265_param& param);
+}
+
+static bool testFiniteAdaptiveQuantAndCuTreeOptions()
+{
+    x265_param defaults;
+    PARAM_NS::x265_param_default(&defaults);
+    defaults.sourceWidth = defaults.sourceHeight = 64;
+    defaults.fpsNum = 25;
+    defaults.fpsDenom = 1;
+    defaults.logLevel = X265_LOG_NONE;
+    defaults.rc.aqMode = X265_AQ_AUTO_VARIANCE_BIASED;
+    defaults.rc.limitAq1 = 1;
+
+    using RateControlOptions = decltype(defaults.rc);
+    const struct {
+        const char* name;
+        double RateControlOptions::*option;
+        double min, max;
+    } cases[] = {
+        { "aq-bias-strength", &RateControlOptions::aqBiasStrength, 0, 3 },
+        { "limit-aq1-strength", &RateControlOptions::limitAq1Strength, 0, 3 },
+        { "cutree-minqpoffs", &RateControlOptions::cuTreeMinQpOffset, -QP_MAX_MAX, QP_MIN },
+        { "cutree-maxqpoffs", &RateControlOptions::cuTreeMaxQpOffset, QP_MIN, QP_MAX_MAX },
+    };
+    const struct {
+        const char* name;
+        uint64_t bits;
+    } nonfiniteValues[] = {
+        { "NaN", 0x7ff8000000000000ULL },
+        { "-NaN", 0xfff8000000000000ULL },
+        { "+Inf", 0x7ff0000000000000ULL },
+        { "-Inf", 0xfff0000000000000ULL },
+    };
+
+    bool ok = true;
+    for (const auto& test : cases)
+    {
+        for (const auto& nonfinite : nonfiniteValues)
+        {
+            x265_param param = defaults;
+            param.rc.*test.option = std::bit_cast<double>(nonfinite.bits);
+            if (!x265_check_params(&param))
+            {
+                std::fprintf(stderr, "%s accepts %s assigned through x265_param\n", test.name, nonfinite.name);
+                ok = false;
+            }
+        }
+        for (double invalid : { test.min - 1, test.max + 1 })
+        {
+            x265_param param = defaults;
+            param.rc.*test.option = invalid;
+            if (!x265_check_params(&param))
+            {
+                std::fprintf(stderr, "%s accepts out-of-range value %g\n", test.name, invalid);
+                ok = false;
+            }
+        }
+        for (double boundary : { test.min, test.max, (test.min + test.max) / 2,
+                                 std::bit_cast<double>(uint64_t{1} << 63) })
+        {
+            x265_param param = defaults;
+            param.rc.*test.option = boundary;
+            if (x265_check_params(&param))
+            {
+                std::fprintf(stderr, "%s rejects valid boundary %g\n", test.name, boundary);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+static bool testSsimRdParsing()
+{
+    x265_param defaults;
+    PARAM_NS::x265_param_default(&defaults);
+    const struct {
+        const char* name;
+        const char* value;
+        int expected;
+    } cases[] = {
+        { "ssim-rd", nullptr, 1 },
+        { "ssim-rd", "true", 1 },
+        { "ssim-rd", "1", 1 },
+        { "ssim-rd", "yes", 1 },
+        { "ssim-rd", "false", 0 },
+        { "ssim-rd", "0", 0 },
+        { "ssim-rd", "no", 0 },
+        { "no-ssim-rd", nullptr, 0 },
+        { "no-ssim-rd", "true", 0 },
+        { "no-ssim-rd", "false", 1 },
+        { "ssim-rd", "", -1 },
+        { "ssim-rd", "2", -1 },
+        { "ssim-rd", "truex", -1 },
+        { "no-ssim-rd", "2", -1 },
+    };
+    for (int initial : { 0, 1 })
+        for (const auto& test : cases)
+        {
+            x265_param param = defaults;
+            param.bSsimRd = initial;
+            param.psyRd = 3.0;
+            const int result = PARAM_NS::x265_param_parse(&param, test.name, test.value);
+            const bool invalid = test.expected < 0;
+            if (result != (invalid ? X265_PARAM_BAD_VALUE : 0) ||
+                param.bSsimRd != (invalid ? initial : test.expected) ||
+                param.psyRd != (test.expected == 1 ? 0.0 : 3.0))
+            {
+                std::fprintf(stderr, "%s=%s (initial=%d) returned %d, ssim-rd=%d, psy-rd=%g\n",
+                             test.name, test.value ? test.value : "(null)", initial,
+                             result, param.bSsimRd, param.psyRd);
+                return false;
+            }
+        }
+    return true;
+}
+
+static bool testAqFastEdgeParsing()
+{
+    x265_param defaults;
+    PARAM_NS::x265_param_default(&defaults);
+    if (defaults.rc.aqFastEdge)
+        return false;
+    const struct {
+        const char* name;
+        const char* value;
+        int expected;
+    } cases[] = {
+        { "aq-fast-edge", nullptr, 1 },
+        { "aq-fast-edge", "false", 0 },
+        { "aq-fast-edge", "1", 1 },
+        { "no-aq-fast-edge", nullptr, 0 },
+        { "no-aq-fast-edge", "false", 1 },
+        { "aq-fast-edge", "", -1 },
+        { "aq-fast-edge", "invalid", -1 },
+        { "no-aq-fast-edge", "2", -1 },
+    };
+    for (auto parse : { PARAM_NS::x265_param_parse, PARAM_NS::x265_zone_param_parse })
+        for (int initial : { 0, 1 })
+            for (const auto& test : cases)
+            {
+                x265_param param = defaults;
+                param.rc.aqFastEdge = initial;
+                const int result = parse(&param, test.name, test.value);
+                const bool invalid = test.expected < 0;
+                if (result != (invalid ? X265_PARAM_BAD_VALUE : 0) ||
+                    param.rc.aqFastEdge != (invalid ? initial : test.expected))
+                {
+                    std::fprintf(stderr, "%s=%s failed AQ fast-edge parsing (initial=%d, result=%d)\n",
+                                 test.name, test.value ? test.value : "(null)", initial, result);
+                    return false;
+                }
+            }
+    return true;
+}
+
+static bool testPsyOptions()
+{
+    x265_param defaults;
+    PARAM_NS::x265_param_default(&defaults);
+    defaults.psyRd = 1.0;
+    x265_param custom = defaults;
+    if (PARAM_NS::x265_param_parse(&custom, "psy-iscale", "192") ||
+        PARAM_NS::x265_param_parse(&custom, "psy-pscale", "128") ||
+        PARAM_NS::x265_param_parse(&custom, "psy-bscale", "0"))
+    {
+        std::fprintf(stderr, "Failed to parse per-slice psy-rd scales\n");
+        return false;
+    }
+
+    RDCost defaultCost, customCost;
+    defaultCost.setPsyRdScale(defaults);
+    customCost.setPsyRdScale(custom);
+    SPS sps{};
+    PPS pps{};
+    Slice slice;
+    slice.m_sps = &sps;
+    slice.m_pps = &pps;
+    const struct {
+        SliceType type;
+        int qp;
+        uint32_t defaultWeight, customWeight;
+    } cases[] = {
+        { I_SLICE, 30, 8109, 16219 },
+        { P_SLICE, 30, 21626, 10813 },
+        { B_SLICE, 30, 25342, 0 },
+        { I_SLICE, 40, 8013, 16028 },
+        { P_SLICE, QP_MAX_SPEC, 0, 0 },
+    };
+    for (const auto& test : cases)
+    {
+        slice.m_sliceType = test.type;
+        defaultCost.setQP(slice, test.qp);
+        customCost.setQP(slice, test.qp);
+        if (defaultCost.m_psyRd != test.defaultWeight || customCost.m_psyRd != test.customWeight)
+        {
+            std::fprintf(stderr, "Unexpected psy-rd scale for slice %d at QP %d: default %u, custom %u\n",
+                         test.type, test.qp, defaultCost.m_psyRd, customCost.m_psyRd);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool testQScaleOptions()
+{
+    struct TestRateControl : RateControl
+    {
+        using RateControl::RateControl;
+        using RateControl::getQScale;
+    };
+
+    x265_param* param = PARAM_NS::x265_param_alloc();
+    if (!param)
+        return false;
+    PARAM_NS::x265_param_default(param);
+    param->sourceWidth = param->sourceHeight = 64;
+    param->fpsNum = 50;
+    param->fpsDenom = 1;
+    param->rc.qCompress = 0.5;
+    param->rc.cuTree = 1;
+    TestRateControl rc(*param, nullptr);
+
+    RateControlEntry rce;
+    rce.sliceType = P_SLICE;
+    rce.coeffBits = 1;
+    const double durationEstimate = std::sqrt(2.0);
+    const double rateFactor = 2.0;
+    const struct
+    {
+        int mode;
+        int cuTree;
+        int hevcAq;
+        double complexity;
+        double estimate;
+    } cases[] = {
+        { 0, 1, 0, 16.0, durationEstimate },
+        { 0, 0, 0, 16.0, 4.0 },
+        { 0, 1, 1, 16.0, 4.0 },
+        { 1, 0, 1, 16.0, durationEstimate },
+        { 2, 1, 0, 16.0, 4.0 },
+        { 3, 1, 0, 16.0, durationEstimate },
+        { 3, 1, 0, 0.25, 0.5 },
+        { 4, 1, 0, 16.0, 4.0 },
+        { 4, 1, 0, 0.25, durationEstimate },
+        { 5, 1, 0, 16.0, durationEstimate },
+    };
+
+    bool ok = true;
+    for (const auto& c : cases)
+    {
+        param->rc.qScaleMode = c.mode;
+        param->rc.cuTree = c.cuTree;
+        param->rc.hevcAq = c.hevcAq;
+        rce.blurredComplexity = c.complexity;
+        const double result = rc.getQScale(&rce, rateFactor);
+        if (!(std::fabs(result - c.estimate / rateFactor) < 1e-12 &&
+              std::fabs(rc.m_lastRceq - c.estimate) < 1e-12))
+        {
+            std::fprintf(stderr, "qscale mode %d, cuTree %d, hevcAq %d, complexity %g: expected %g, got %g\n",
+                         c.mode, c.cuTree, c.hevcAq, c.complexity, c.estimate / rateFactor, result);
+            ok = false;
+        }
+    }
+
+    param->rc.qScaleMode = 1;
+    param->rc.cuTree = 0;
+    param->rc.hevcAq = 0;
+    param->fpsNum = 2147483648U;
+    param->fpsDenom = 67108864;
+    const double largeFpsQScale = rc.getQScale(&rce, rateFactor);
+    if (!(std::fabs(largeFpsQScale - std::sqrt(32.0 / 25.0) / rateFactor) < 1e-12))
+    {
+        std::fprintf(stderr, "qscale duration calculation failed for %u/%u fps: qscale %.17g\n",
+                     param->fpsNum, param->fpsDenom, largeFpsQScale);
+        ok = false;
+    }
+
+    rce.coeffBits = 0;
+    rce.blurredComplexity = 0.0;
+    rc.m_lastQScaleFor[P_SLICE] = 7.0;
+    rc.m_lastRceq = 11.0;
+    for (int mode = 0; mode <= 4; ++mode)
+    {
+        param->rc.qScaleMode = mode;
+        if (rc.getQScale(&rce, rateFactor) != 7.0 || rc.m_lastRceq != 11.0)
+        {
+            std::fprintf(stderr, "qscale mode %d lost the zero-cost fallback\n", mode);
+            ok = false;
+        }
+    }
+    rc.destroy();
+    PARAM_NS::x265_param_free(param);
+    return ok;
+}
+
+static bool testBFrameCrfQScale()
+{
+    struct TestRateControl : RateControl
+    {
+        using RateControl::RateControl;
+        using RateControl::rateEstimateQscale;
+    };
+
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    param.sourceWidth = param.sourceHeight = 64;
+    param.fpsNum = 25;
+    param.fpsDenom = 1;
+    param.rc.rateControlMode = X265_RC_CRF;
+    param.rc.qCompress = 0.5;
+    param.bConfigRCFrame = 1;
+    param.bEnableSBRC = 0;
+
+    Frame current, refs[2];
+    FrameData refData[2];
+    Slice b, refSlices[2];
+    current.m_targetCrf = 23;
+    current.m_lowres.sliceType = X265_TYPE_B;
+    b.m_sliceType = B_SLICE;
+    b.m_poc = 1;
+    for (int i = 0; i < 2; ++i)
+    {
+        refSlices[i].m_sliceType = P_SLICE;
+        refSlices[i].m_poc = 2 * i;
+        refData[i].m_slice = &refSlices[i];
+        refData[i].m_avgQpRc = 23.0;
+        refs[i].m_encData = &refData[i];
+        b.m_refFrameList[i][0] = &refs[i];
+    }
+
+    TestRateControl rc(param, nullptr);
+    rc.m_curSlice = &b;
+    rc.m_sliceType = B_SLICE;
+    rc.m_bRcReConfig = true;
+    rc.m_isGrainEnabled = false;
+    rc.m_predType = 0;
+    rc.m_pred[0] = {};
+    rc.m_pred[0].count = 1;
+    rc.m_sliderPos = 0;
+    std::fill_n(rc.m_satdCostWindow, 50, 0);
+
+    const auto estimateWithReusedEntry = [&](int staleCost) {
+        RateControlEntry entry;
+        entry.sliceType = B_SLICE;
+        entry.coeffBits = staleCost;
+        entry.blurredComplexity = staleCost;
+        return rc.rateEstimateQscale(&current, &entry);
+    };
+
+    bool ok = true;
+    for (int mode = 2; mode <= 4; ++mode)
+    {
+        param.rc.qScaleMode = mode;
+        rc.m_currentSatd = 64;
+        const double first = estimateWithReusedEntry(0);
+        const double reused = estimateWithReusedEntry(256);
+        rc.m_currentSatd = 256;
+        const double higher = estimateWithReusedEntry(256);
+        if (!(std::fabs(first - reused) < 1e-9) || (mode != 3 && !(higher > reused)))
+        {
+            std::fprintf(stderr, "CRF B-frame qscale mode %d: fresh %g, reused %g, higher current SATD %g\n",
+                         mode, first, reused, higher);
+            ok = false;
+        }
+    }
+    rc.destroy();
+    return ok;
+}
+
+static bool testAdaptiveQuantOptions(int qgSize)
+{
+    constexpr int width = 64;
+    const int rows = width / (qgSize == 8 ? 8 : 16);
+    const int blocks = rows * rows;
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    param.sourceWidth = param.sourceHeight = width;
+    param.internalCsp = X265_CSP_I420;
+    param.rc.qgSize = qgSize;
+    param.rc.aqMode = X265_AQ_EDGE;
+    param.rc.limitAq1Strength = 1.25;
+    param.bEnableWeightedPred = 1;
+
+    Frame frame;
+    if (!frame.create(&param, nullptr))
+    {
+        frame.destroy();
+        std::fprintf(stderr, "Failed to create the AQ test frame\n");
+        return false;
+    }
+    const int depthScale = 1 << (X265_DEPTH - 8);
+    for (int plane = 0; plane < 3; ++plane)
+    {
+        const int planeWidth = plane ? width / 2 : width;
+        const int stride = plane ? frame.m_fencPic->m_strideC : frame.m_fencPic->m_stride;
+        pixel* samples = frame.m_fencPic->m_picOrg[plane];
+        for (int y = 0; y < planeWidth; ++y)
+            for (int x = 0; x < planeWidth; ++x)
+                samples[y * stride + x] = (x < planeWidth / 2 ? (plane ? 64 : 16) :
+                    (24 + ((x * x + (y + 3 * plane) * (5 * x + 13)) % 192))) * depthScale;
+    }
+
+    LookaheadTLD lookahead;
+    const int lowresRows = frame.m_lowres.maxBlocksInRow;
+    lookahead.init(lowresRows, lowresRows, lowresRows * lowresRows);
+    using Offsets = std::array<double, (width / 8) * (width / 8)>;
+    const auto run = [&](int mode, double strength, double bias, bool limit) {
+        param.rc.aqMode = mode;
+        param.rc.aqStrength = strength;
+        param.rc.aqBiasStrength = bias;
+        param.rc.limitAq1 = limit;
+        lookahead.calcAdaptiveQuantFrame(&frame, &param);
+        Offsets offsets{};
+        std::copy_n(frame.m_lowres.qpAqOffset, blocks, offsets.begin());
+        return offsets;
+    };
+    const Offsets aq1 = run(X265_AQ_VARIANCE, param.rc.limitAq1Strength, 1.0, false);
+    bool ok = true;
+    for (int mode = X265_AQ_AUTO_VARIANCE; mode <= X265_AQ_EDGE_BIASED; ++mode)
+    {
+        const Offsets unlimited = run(mode, 1.0, 1.0, false);
+        const auto& lowres = frame.m_lowres;
+        const std::array<uint64_t, 3> wpSum = { lowres.wp_sum[0], lowres.wp_sum[1], lowres.wp_sum[2] };
+        const std::array<uint64_t, 3> wpSsd = { lowres.wp_ssd[0], lowres.wp_ssd[1], lowres.wp_ssd[2] };
+        const Offsets limited = run(mode, 1.0, 1.0, true);
+        bool capped = false;
+        for (int i = 0; i < blocks; ++i)
+        {
+            const double expected = std::min(unlimited[i], aq1[i]);
+            capped |= aq1[i] < unlimited[i] - 1e-9;
+            if (!(std::fabs(limited[i] - expected) <= 1e-9))
+            {
+                std::fprintf(stderr, "AQ%d QG=%d block %d: expected limit %g, got %g\n", mode, qgSize, i, expected, limited[i]);
+                ok = false;
+                break;
+            }
+        }
+        if (!capped || !std::equal(wpSum.begin(), wpSum.end(), lowres.wp_sum) ||
+            !std::equal(wpSsd.begin(), wpSsd.end(), lowres.wp_ssd))
+        {
+            std::fprintf(stderr, "AQ%d QG=%d: cap did not bind or changed weighted prediction statistics\n", mode, qgSize);
+            ok = false;
+        }
+    }
+
+    for (const int mode : { X265_AQ_AUTO_VARIANCE_BIASED, X265_AQ_EDGE_BIASED })
+    {
+        const Offsets unbiased = run(mode - 1, 1.0, 1.0, false);
+        const Offsets zeroBias = run(mode, 1.0, 0.0, false);
+        const Offsets unitBias = run(mode, 1.0, 1.0, false);
+        const Offsets doubleBias = run(mode, 1.0, 2.0, false);
+        const Offsets halfStrengthZeroBias = run(mode, 0.5, 0.0, false);
+        const Offsets halfStrengthUnitBias = run(mode, 0.5, 1.0, false);
+        if (!(std::fabs(zeroBias[0] - unbiased[0]) <= 1e-9) || !(unitBias[0] < zeroBias[0]) ||
+            !(std::fabs(doubleBias[0] - (2 * unitBias[0] - zeroBias[0])) <= 1e-9) ||
+            !(std::fabs((halfStrengthUnitBias[0] - halfStrengthZeroBias[0]) -
+                        0.5 * (unitBias[0] - zeroBias[0])) <= 1e-9))
+        {
+            std::fprintf(stderr, "AQ%d QG=%d: unexpected dark block offsets for biases 0 / 1 / 2 (%g / %g / %g)\n",
+                         mode, qgSize, zeroBias[0], unitBias[0], doubleBias[0]);
+            ok = false;
+        }
+    }
+    param.lookaheadSlices = 0;
+    Lookahead noise(&param, nullptr);
+    for (const int mode : { X265_AQ_EDGE, X265_AQ_EDGE_BIASED })
+    {
+        param.rc.aqFastEdge = 0;
+        const Offsets blurred = run(mode, 1.0, 1.0, false);
+        const int32_t expectedNoise = noise.estimateNoise(&frame);
+        ok &= frame.m_gaussianPicValid && expectedNoise >= 0;
+        // Poison the old cache so a fast-path noise estimate must recompute it.
+        std::fill_n(frame.m_gaussianPic, frame.m_fencPic->m_stride *
+                    (width + 2 * frame.m_fencPic->m_lumaMarginY), pixel(0));
+        param.rc.aqFastEdge = 1;
+        const Offsets fast = run(mode, 1.0, 1.0, false);
+        const int32_t fastNoise = noise.estimateNoise(&frame);
+        if (frame.m_gaussianPicValid || fastNoise != expectedNoise ||
+            std::equal(blurred.begin(), blurred.begin() + blocks, fast.begin()))
+        {
+            std::fprintf(stderr, "AQ%d QG=%d: fast edge changed noise (%d/%d) or did not change AQ offsets\n",
+                         mode, qgSize, expectedNoise, fastNoise);
+            ok = false;
+        }
+    }
+    param.rc.aqFastEdge = 0;
+    run(X265_AQ_EDGE, 1.0, 1.0, false);
+    run(X265_AQ_EDGE, 0.0, 1.0, false);
+    if (frame.m_gaussianPicValid)
+    {
+        std::fprintf(stderr, "Skipped AQ retained a stale Gaussian cache\n");
+        ok = false;
+    }
+    for (const int mode : { X265_AQ_AUTO_VARIANCE, X265_AQ_AUTO_VARIANCE_BIASED })
+    {
+        const Offsets normal = run(mode, 1.0, 1.0, false);
+        param.rc.aqFastEdge = 1;
+        const Offsets fast = run(mode, 1.0, 1.0, false);
+        ok &= std::equal(normal.begin(), normal.begin() + blocks, fast.begin());
+        param.rc.aqFastEdge = 0;
+    }
+    noise.destroy();
+    param.rc.aqMode = X265_AQ_EDGE;
+    frame.destroy();
+    return ok;
+}
+
+static bool testCuTreeOffsetBounds(int qgSize, bool hevcAq)
+{
+    struct TestLookahead : Lookahead
+    {
+        using Lookahead::Lookahead;
+        using Lookahead::cuTreeFinish;
+    };
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    param.sourceWidth = param.sourceHeight = 64;
+    param.fpsNum = 25;
+    param.fpsDenom = 1;
+    param.lookaheadSlices = 0;
+    param.rc.qgSize = qgSize;
+    param.rc.hevcAq = hevcAq;
+    param.rc.cuTree = 1;
+    param.rc.cuTreeStrength = 2.0;
+    param.rc.cuTreeMinQpOffset = -1.0;
+    param.rc.cuTreeMaxQpOffset = 4.0;
+
+    Frame frame;
+    if (!frame.create(&param, nullptr))
+    {
+        frame.destroy();
+        std::fprintf(stderr, "Failed to create the CU-tree test frame\n");
+        return false;
+    }
+    Lowres& lowres = frame.m_lowres;
+    const int lowresBlocks = lowres.maxBlocksInRow * lowres.maxBlocksInCol;
+    const int fullresBlocks = qgSize == 8 ? 4 * lowresBlocks : lowresBlocks;
+    std::fill_n(lowres.intraCost, lowresBlocks, 16);
+    std::fill_n(lowres.propagateCost, lowresBlocks, 240);
+    std::fill_n(lowres.invQscaleFactor, fullresBlocks, 256);
+    std::fill_n(lowres.qpAqOffset, fullresBlocks, 2.5);
+    if (qgSize == 8)
+        std::fill_n(lowres.invQscaleFactor8x8, lowresBlocks, 256);
+
+    TestLookahead lookahead(&param, nullptr);
+    lookahead.cuTreeFinish(&lowres, 0.04, 0);
+    bool ok = true;
+    if (hevcAq)
+    {
+        for (unsigned depth = 0; depth < 4; ++depth)
+        {
+            const PicQPAdaptationLayer& layer = lowres.pAQLayer[depth];
+            for (unsigned i = 0; i < layer.numAQPartInWidth * layer.numAQPartInHeight; ++i)
+                ok &= std::fabs((layer.dCuTreeOffset[i] - layer.dQpOffset[i]) - param.rc.cuTreeMinQpOffset) <= 1e-9;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < fullresBlocks; ++i)
+            ok &= std::fabs((lowres.qpCuTreeOffset[i] - lowres.qpAqOffset[i]) - param.rc.cuTreeMinQpOffset) <= 1e-9;
+    }
+    if (!ok)
+        std::fprintf(stderr, "CU-tree QG=%d HEVC-AQ=%d: offset failed to clamp to the signed lower bound\n", qgSize, hevcAq);
+    lookahead.destroy();
+    frame.destroy();
+    return ok;
+}
+
+static bool testAqOptions()
+{
+    bool ok = true;
+    for (const int qgSize : { 8, 16, 32 })
+    {
+        ok = testAdaptiveQuantOptions(qgSize) && ok;
+        ok = testCuTreeOffsetBounds(qgSize, false) && ok;
+        ok = testCuTreeOffsetBounds(qgSize, true) && ok;
+    }
+    return ok;
+}
+
+static bool testQG8Grid(int width, int height, bool hevcAq)
+{
+    struct TestLookahead : Lookahead
+    {
+        using Lookahead::Lookahead;
+        using Lookahead::calcMotionAdaptiveQuantFrame;
+        using Lookahead::cuTreeFinish;
+        using Lookahead::frameCostRecalculate;
+    };
+    struct TestAnalysis : Analysis
+    {
+        using Analysis::calculateQpforCuSize;
+    };
+
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    param.sourceWidth = width;
+    param.sourceHeight = height;
+    param.internalCsp = X265_CSP_I400;
+    param.fpsNum = 25;
+    param.fpsDenom = 1;
+    param.maxLog2CUSize = g_log2Size[param.maxCUSize];
+    param.lookaheadSlices = 0;
+    param.rc.qgSize = 8;
+    param.rc.aqMode = X265_AQ_AUTO_VARIANCE;
+    param.rc.hevcAq = hevcAq;
+    param.rc.qpAdaptationRange = 6.0;
+    param.rc.cuTree = 1;
+    param.rc.cuTreeStrength = 2.0;
+    param.bAQMotion = !hevcAq;
+    param.bEnableWeightedPred = 1;
+
+    Frame frame;
+    if (!frame.create(&param, nullptr))
+    {
+        frame.destroy();
+        std::fprintf(stderr, "Failed to create the QG=8 grid test frame\n");
+        return false;
+    }
+
+    constexpr int scale = 1 << (X265_DEPTH - 8);
+    constexpr int baseQp = 32;
+    const int cols = width / 8;
+    const int rows = height / 8;
+    const int lowCols = (width + 15) / 16;
+    const int lowRows = (height + 15) / 16;
+    const intptr_t stride = frame.m_fencPic->m_stride;
+    pixel* samples = frame.m_fencPic->m_picOrg[0];
+    std::array<double, 81> aq{};
+    double sum = 0.0, sumSquares = 0.0;
+    uint64_t totalVariance = 0;
+    for (int y = 0; y < rows; ++y)
+    {
+        for (int x = 0; x < cols; ++x)
+        {
+            const int amplitude = 2 + (17 * x + 29 * y + 5 * x * y) % 47;
+            for (int dy = 0; dy < 8; ++dy)
+                for (int dx = 0; dx < 8; ++dx)
+                    samples[(y * 8 + dy) * stride + x * 8 + dx] = (128 + ((dx + dy) % 2 ? amplitude : -amplitude)) * scale;
+
+            // Each checkerboard has zero AC mean. HEVC AQ sees the same variance in each quadrant.
+            const int variance = amplitude * amplitude;
+            totalVariance += variance;
+            const double activity = hevcAq ? 1.0 + variance * scale * scale : std::pow(1.0 + 64.0 * variance, 0.1);
+            aq[y * cols + x] = activity;
+            sum += activity;
+            sumSquares += activity * activity;
+        }
+    }
+    const double average = sum / (cols * rows);
+    const double bias = (sumSquares / (cols * rows) - 8.0) / (2 * average);
+    for (int index = 0; index < cols * rows; ++index)
+    {
+        const double activity = aq[index];
+        aq[index] = hevcAq ? 6 * std::log2((2 * activity + average) / (activity + 2 * average))
+                          : average * (activity - average + bias);
+    }
+
+    // Lowres::init also samples the padded right and bottom edges.
+    for (int y = 0; y < height; ++y)
+        std::fill_n(samples + y * stride + width, lowCols * 16 - width + 1, samples[y * stride + width - 1]);
+    for (int y = height; y <= lowRows * 16; ++y)
+        std::copy_n(samples + (height - 1) * stride, lowCols * 16 + 1, samples + y * stride);
+
+    LookaheadTLD lookaheadTld;
+    lookaheadTld.init(lowCols, lowRows, lowCols * lowRows);
+    lookaheadTld.calcAdaptiveQuantFrame(&frame, &param);
+    Lowres& lowres = frame.m_lowres;
+    bool ok = lowres.wp_sum[0] == 128ULL * scale * width * height &&
+              lowres.wp_ssd[0] == 64 * totalVariance * scale * scale;
+    if (!ok)
+        std::fprintf(stderr, "%dx%d HEVC-AQ=%d weighted prediction statistics differ from the visible picture\n", width, height, hevcAq);
+    lowres.sliceType = X265_TYPE_P;
+
+    FrameData frameData;
+    frame.m_encData = &frameData;
+    TestAnalysis analysis;
+    analysis.m_frame = &frame;
+    analysis.m_param = &param;
+    CUData ctu;
+    CUGeom geom{};
+    geom.depth = param.maxLog2CUSize - 3;
+    const auto checkBlockQps = [&](const char* stage, bool applyCuTree) {
+        param.rc.cuTree = applyCuTree;
+        for (int y = 0; y < rows; ++y)
+        {
+            for (int x = 0; x < cols; ++x)
+            {
+                ctu.m_cuPelX = x * 8;
+                ctu.m_cuPelY = y * 8;
+                const int expected = static_cast<int>(baseQp + aq[y * cols + x] + 0.5);
+                const int actual = analysis.calculateQpforCuSize(ctu, geom, 0, baseQp);
+                if (actual != expected)
+                {
+                    std::fprintf(stderr, "%dx%d HEVC-AQ=%d %s QP at (%d, %d) expected %d, got %d\n",
+                                 width, height, hevcAq, stage, x, y, expected, actual);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    const auto averageVisible = [&](int lx, int ly, auto valueAt) {
+        decltype(valueAt(0)) total = 0;
+        int count = 0;
+        for (int y = 2 * ly; y < std::min(2 * ly + 2, rows); ++y)
+            for (int x = 2 * lx; x < std::min(2 * lx + 2, cols); ++x, ++count)
+                total += valueAt(y * cols + x);
+        return total / count;
+    };
+    const auto checkLowresScales = [&](const char* stage) {
+        for (int ly = 0; ly < lowRows; ++ly)
+        {
+            for (int lx = 0; lx < lowCols; ++lx)
+            {
+                const int expected = averageVisible(lx, ly, [&](int index) { return x265_exp2fix8(aq[index]); });
+                const int actual = lowres.invQscaleFactor8x8[ly * lowCols + lx];
+                if (actual != expected)
+                {
+                    std::fprintf(stderr, "%dx%d HEVC-AQ=%d %s inverse QScale at (%d, %d) expected %d, got %d\n",
+                                 width, height, hevcAq, stage, lx, ly, expected, actual);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    ok = checkBlockQps("AQ", false) && ok;
+    ok = checkLowresScales("AQ") && ok;
+
+    // With unity QScale, the chosen costs produce exact, nonuniform powers of two.
+    const auto propagationPower = [](int lx, int ly) { return 1 + (lx + 2 * ly) % 3; };
+    for (int ly = 0; ly < lowRows; ++ly)
+    {
+        for (int lx = 0; lx < lowCols; ++lx)
+        {
+            const int index = ly * lowCols + lx;
+            lowres.intraCost[index] = 64;
+            lowres.propagateCost[index] = 64 * ((1 << propagationPower(lx, ly)) - 1);
+            lowres.invQscaleFactor8x8[index] = 256;
+        }
+    }
+    param.rc.cuTree = 1;
+    TestLookahead lookahead(&param, nullptr);
+    lookahead.cuTreeFinish(&lowres, 0.04, 0);
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < cols; ++x)
+            aq[y * cols + x] -= param.rc.cuTreeStrength * propagationPower(x / 2, y / 2);
+    ok = checkBlockQps("CU-tree", true) && ok;
+
+    Lowres* frames[] = { &lowres };
+    uint16_t* costs = lowres.lowresCosts[0][0];
+    std::fill_n(costs, lowCols * lowRows, 0);
+    bool costOk = true;
+    for (int ly = 0; ly < lowRows; ++ly)
+    {
+        for (int lx = 0; lx < lowCols; ++lx)
+        {
+            const int index = ly * lowCols + lx;
+            costs[index] = 256;
+            lookahead.frameCostRecalculate(frames, 0, 0, 0);
+            const int actual = lowres.rowSatds[0][0][ly];
+            costs[index] = 0;
+            const int expected = x265_exp2fix8(averageVisible(lx, ly, [&](int block) { return aq[block]; }));
+            if (actual != expected && costOk)
+            {
+                std::fprintf(stderr, "%dx%d HEVC-AQ=%d CU-tree lowres cost at (%d, %d) expected %d, got %d\n",
+                             width, height, hevcAq, lx, ly, expected, actual);
+                costOk = false;
+            }
+        }
+    }
+
+    if (!hevcAq)
+    {
+        const int tileCount = lowCols * lowRows;
+        const int statsCount = 4 * tileCount;
+        std::fill_n(lowres.qpAqOffset, statsCount, 0.0);
+        std::fill_n(lowres.qpCuTreeOffset, statsCount, 0.0);
+        std::fill_n(lowres.invQscaleFactor, statsCount, 256);
+        std::fill_n(lowres.invQscaleFactor8x8, tileCount, 256);
+        std::fill_n(lowres.lowresCosts[1][0], tileCount, 1 << LOWRES_COST_SHIFT);
+        MV* motion = lowres.lowresMvs[0][1];
+        std::fill_n(motion, tileCount, MV(0, 0));
+        motion[tileCount - 1] = MV(8, 0);
+        Lowres* motionFrames[] = { nullptr, &lowres };
+        lookahead.calcMotionAdaptiveQuantFrame(motionFrames, 0, 1, 1);
+
+        // One nonzero displacement has a population z-score of sqrt(N - 1).
+        aq.fill(0.0);
+        for (int y = 2 * (lowRows - 1); y < rows; ++y)
+            for (int x = 2 * (lowCols - 1); x < cols; ++x)
+                aq[y * cols + x] = std::sqrt(tileCount - 1.0);
+        ok = checkBlockQps("motion AQ", false) && ok;
+        ok = checkBlockQps("motion CU-tree", true) && ok;
+        ok = checkLowresScales("motion AQ") && ok;
+
+        // Model a previously buffered stats record, whose visible QG offsets are in raster order.
+        std::array<double, 100> stats;
+        stats.fill(-12.0);
+        for (int index = 0; index < cols * rows; ++index)
+            stats[index] = aq[index] = (index % 13) - 6;
+        std::array<uint16_t, 100> packed{};
+        primitives.fix8Pack(packed.data(), stats.data(), statsCount);
+        RateControl rc(param, nullptr);
+        RateControlEntry entry;
+        entry.sliceType = P_SLICE;
+        entry.keptAsRef = true;
+        int order = 0;
+        rc.m_encOrder = &order;
+        rc.m_rce2Pass = &entry;
+        rc.m_cuTreeStats.qpBuffer[0] = packed.data();
+        rc.m_cuTreeStats.qpBufPos = 0;
+        frame.m_poc = 0;
+        param.rc.bStatRead = 1;
+        std::fill_n(lowres.invQscaleFactor8x8, tileCount, 0);
+        const bool read = rc.cuTreeReadFor2Pass(&frame);
+        lookaheadTld.calcAdaptiveQuantFrame(&frame, &param);
+        ok = read && checkLowresScales("pass 2") && ok;
+        rc.m_cuTreeStats.qpBuffer[0] = nullptr;
+        rc.m_rce2Pass = nullptr;
+        rc.m_encOrder = nullptr;
+        rc.destroy();
+
+        param.rc.bStatRead = 0;
+        param.rc.aqMode = X265_AQ_NONE;
+        param.rc.cuTree = 0;
+        lowres.init(frame.m_fencPic, 1, false);
+        if (!std::all_of(lowres.qpAqOffset, lowres.qpAqOffset + statsCount, [](double value) { return value == 0; }) ||
+            !std::all_of(lowres.qpCuTreeOffset, lowres.qpCuTreeOffset + statsCount, [](double value) { return value == 0; }) ||
+            !std::all_of(lowres.invQscaleFactor, lowres.invQscaleFactor + statsCount, [](int value) { return value == 256; }) ||
+            !std::all_of(lowres.invQscaleFactor8x8, lowres.invQscaleFactor8x8 + tileCount, [](int value) { return value == 256; }))
+        {
+            std::fprintf(stderr, "%dx%d motion-only frame reuse retained old QG=8 offsets\n", width, height);
+            ok = false;
+        }
+    }
+    else
+    {
+        std::fill_n(lowres.intraCost, lowCols * lowRows, 0);
+        lookahead.cuTreeFinish(&lowres, 0.04, 0);
+        for (int y = 0; y < rows; ++y)
+            for (int x = 0; x < cols; ++x)
+                aq[y * cols + x] += param.rc.cuTreeStrength * propagationPower(x / 2, y / 2);
+        ok = checkBlockQps("zero-intra reuse", true) && ok;
+    }
+
+    lookahead.destroy();
+    frame.m_encData = nullptr;
+    frame.destroy();
+    return costOk && ok;
+}
+
+static bool testQG8WeightedPrediction(int width, int height)
+{
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    param.sourceWidth = width;
+    param.sourceHeight = height;
+    param.internalCsp = X265_CSP_I420;
+    param.rc.qgSize = 8;
+    param.bEnableWeightedPred = 1;
+
+    constexpr int scale = 1 << (X265_DEPTH - 8);
+    constexpr int lumaOffset = 40;
+    const int lowCols = (width + 15) / 16;
+    const int lowRows = (height + 15) / 16;
+    const int tileCount = lowCols * lowRows;
+    Frame frames[2];
+    const bool createdRef = frames[0].create(&param, nullptr);
+    const bool createdInput = frames[1].create(&param, nullptr);
+    if (!createdRef || !createdInput)
+    {
+        frames[0].destroy();
+        frames[1].destroy();
+        std::fprintf(stderr, "Failed to create QG=8 weighted prediction test frames\n");
+        return false;
+    }
+
+    LookaheadTLD lookaheadTld;
+    lookaheadTld.init(lowCols, lowRows, tileCount);
+    for (int poc = 0; poc < 2; ++poc)
+    {
+        Frame& frame = frames[poc];
+        frame.m_poc = poc;
+        PicYuv& pic = *frame.m_fencPic;
+        // Lowres downsampling also reads the padded right and bottom edges.
+        for (int y = 0; y <= lowRows * 16; ++y)
+            for (int x = 0; x <= lowCols * 16; ++x)
+            {
+                const bool bright = ((std::min(x, width - 1) / 16 + std::min(y, height - 1) / 16) % 2) != 0;
+                pic.m_picOrg[0][y * pic.m_stride + x] = ((bright ? 144 : 48) + poc * lumaOffset) * scale;
+            }
+        for (int plane = 1; plane < 3; ++plane)
+            for (int y = 0; y < height / 2; ++y)
+                std::fill_n(pic.m_picOrg[plane] + y * pic.m_strideC, width / 2, 128 * scale);
+        frame.m_lowres.init(&pic, poc, false);
+        lookaheadTld.calcAdaptiveQuantFrame(&frame, &param);
+        std::fill_n(frame.m_lowres.intraCost, tileCount, 16384);
+    }
+
+    Slice slice;
+    slice.m_sliceType = P_SLICE;
+    slice.m_poc = 1;
+    slice.m_numRefIdx[0] = 1;
+    slice.m_refFrameList[0][0] = &frames[0];
+    weightAnalyse(slice, frames[1], param);
+    const WeightParam& weight = slice.m_weightPredTable[0][0][0];
+    const bool ok = weight.wtPresent && weight.inputWeight == (1 << weight.log2WeightDenom) && weight.inputOffset == lumaOffset;
+    if (!ok)
+        std::fprintf(stderr, "%dx%d QG=8 weighted prediction expected unity weight and offset %d, got %d/%d %+d (enabled=%d)\n",
+                     width, height, lumaOffset, weight.inputWeight, 1 << weight.log2WeightDenom, weight.inputOffset, weight.wtPresent);
+    frames[0].destroy();
+    frames[1].destroy();
+    return ok;
+}
+
+static bool testQG8Grids()
+{
+    const int sizes[][2] = { { 64, 64 }, { 72, 64 }, { 64, 72 }, { 72, 72 } };
+    bool ok = true;
+    for (const auto& size : sizes)
+    {
+        for (const bool hevcAq : { false, true })
+            ok = testQG8Grid(size[0], size[1], hevcAq) && ok;
+        ok = testQG8WeightedPrediction(size[0], size[1]) && ok;
+    }
+    return ok;
+}
+
+bool testEncoderParams()
+{
+    bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
+    ok = testSsimRdParsing() && ok;
+    ok = testAqFastEdgeParsing() && ok;
+    ok = testPsyOptions() && ok;
+    ok = testQScaleOptions() && ok;
+    ok = testBFrameCrfQScale() && ok;
+    ok = testAqOptions() && ok;
+    ok = testQG8Grids() && ok;
+    if (ok)
+        std::printf("Encoder parameter tests passed (%d bit)\n", X265_DEPTH);
+    return ok;
+}
