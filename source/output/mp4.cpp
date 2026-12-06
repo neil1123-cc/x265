@@ -438,7 +438,8 @@ void MP4Muxer::cleanupHandle()
     {
         if (m_fileOpen)
         {
-            lsmash_close_file(&m_fileParam);
+            if (lsmash_close_file(&m_fileParam) < 0)
+                m_fail = true;
             m_fileOpen = false;
         }
         lsmash_destroy_root(m_root);
