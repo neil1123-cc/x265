@@ -2946,12 +2946,12 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
                         continue;
 
                     /* Skip search if already done */
-                    if (frames[b]->lowresMvs[0][i][0].x != 0x7FFF)
+                    if (frames[b]->lowresMvs[0][i][0].x != Lowres::MV_NOT_SEARCHED)
                         continue;
 
                     /* perform search to p1 at same distance, if possible */
                     int p1 = b + i;
-                    if (p1 >= numFrames || frames[b]->lowresMvs[1][i][0].x != 0x7FFF)
+                    if (p1 >= numFrames || frames[b]->lowresMvs[1][i][0].x != Lowres::MV_NOT_SEARCHED)
                         p1 = b;
 
                     estGroup.add(p0, p1, b);
@@ -2973,7 +2973,7 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
 
                         /* only measure frame cost in this pass if motion searches
                          * are already done */
-                        if (frames[b]->lowresMvs[0][i][0].x == 0x7FFF)
+                        if (frames[b]->lowresMvs[0][i][0].x == Lowres::MV_NOT_SEARCHED)
                             continue;
 
                         int p0 = b - i;
@@ -2985,7 +2985,7 @@ void Lookahead::slicetypeAnalyse(Lowres **frames, bool bKeyframe)
                                 break;
 
                             /* ensure P1 search is done */
-                            if (j && frames[b]->lowresMvs[1][j][0].x == 0x7FFF)
+                            if (j && frames[b]->lowresMvs[1][j][0].x == Lowres::MV_NOT_SEARCHED)
                                 continue;
 
                             /* ensure frame cost is not done */
@@ -4294,14 +4294,14 @@ int64_t CostEstimateGroup::estimateFrameCost(LookaheadTLD& tld, int p0, int p1, 
     else
     {
         bool bDoSearch[2];
-        bDoSearch[0] = fenc->lowresMvs[0][b - p0][0].x == 0x7FFF;
-        bDoSearch[1] = p1 > b && fenc->lowresMvs[1][p1 - b][0].x == 0x7FFF;
+        bDoSearch[0] = fenc->lowresMvs[0][b - p0][0].x == Lowres::MV_NOT_SEARCHED;
+        bDoSearch[1] = p1 > b && fenc->lowresMvs[1][p1 - b][0].x == Lowres::MV_NOT_SEARCHED;
 
 #if CHECKED_BUILD
-        X265_CHECK(!(p0 < b && fenc->lowresMvs[0][b - p0][0].x == 0x7FFE), "motion search batch duplication L0\n");
-        X265_CHECK(!(p1 > b && fenc->lowresMvs[1][p1 - b][0].x == 0x7FFE), "motion search batch duplication L1\n");
-        if (bDoSearch[0]) fenc->lowresMvs[0][b - p0][0].x = 0x7FFE;
-        if (bDoSearch[1]) fenc->lowresMvs[1][p1 - b][0].x = 0x7FFE;
+        X265_CHECK(!(p0 < b && fenc->lowresMvs[0][b - p0][0].x == Lowres::MV_SEARCH_IN_PROGRESS), "motion search batch duplication L0\n");
+        X265_CHECK(!(p1 > b && fenc->lowresMvs[1][p1 - b][0].x == Lowres::MV_SEARCH_IN_PROGRESS), "motion search batch duplication L1\n");
+        if (bDoSearch[0]) fenc->lowresMvs[0][b - p0][0].x = Lowres::MV_SEARCH_IN_PROGRESS;
+        if (bDoSearch[1]) fenc->lowresMvs[1][p1 - b][0].x = Lowres::MV_SEARCH_IN_PROGRESS;
 #endif
 
         fenc->weightedRef[b - p0].isWeighted = false;
