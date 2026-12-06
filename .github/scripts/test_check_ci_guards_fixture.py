@@ -583,6 +583,8 @@ def write_repo(repo, script_file):
         'test_check_abr_ctor_top_guards.py',
         'check_abr_queue_picture_guards.py',
         'test_check_abr_queue_picture_guards.py',
+        'check_abr_output_transaction.py',
+        'check_abr_queue_shutdown.py',
         'check_abr_thread_queue_state_guards.py',
         'test_check_abr_thread_queue_state_guards.py',
         'check_abr_counter_state_guards.py',

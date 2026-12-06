@@ -4990,7 +4990,7 @@ def validate_gnu20_diagnostic_steps(repo_root):
                 ('--forbidden-file-flag=source/encoder/encoder.cpp=-DENABLE_MKV', 'Windows GCC diagnostics must actively reject MKV macro on encoder.cpp'),
                 ('--forbidden-file-flag=source/encoder/encoder.cpp=-DENABLE_LSMASH', 'Windows GCC diagnostics must actively reject L-SMASH macro on encoder.cpp'),
                 ('--required-file-substring=source/common/winxp.cpp', 'Windows GCC diagnostics must actively require winxp.cpp coverage'),
-                ('--required-file-flag=source/common/winxp.cpp=-D_WIN32_WINNT=_WIN32_WINNT_WIN7', 'Windows GCC diagnostics must actively require Win7 winxp.cpp macro'),
+                ('--required-file-flag=source/common/winxp.cpp=-D_WIN32_WINNT=0x0A00', 'Windows GCC diagnostics must actively require the Windows 10 target macro'),
                 ('--forbidden-file-flag=source/common/winxp.cpp=-D_WIN32_WINNT=_WIN32_WINNT_WINXP', 'Windows GCC diagnostics must actively reject WinXP winxp.cpp macro'),
             ),
         ),
