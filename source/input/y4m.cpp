@@ -123,6 +123,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int inputFormat)
     info.csp = colorSpace;
     info.depth = depth;
     info.frameCount = frameCount;
+    info.frameCountIsEstimate = frameCount <= 0;
     size_t estFrameSize = framesize + sizeof(header) + 1; /* assume basic FRAME\n headers */
     /* try to estimate frame count, if this is not stdin */
     if (ifs != stdin && !stream.isPipe())
@@ -141,7 +142,10 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int inputFormat)
                     return;
                 }
                 if (size > cur && (uint64_t)(size - cur) / estFrameSize <= INT_MAX)
+                {
                     info.frameCount = (int)((uint64_t)(size - cur) / estFrameSize);
+                    info.frameCountIsEstimate = true;
+                }
                 else if (size < 0)
                     clearerr(ifs);
             }

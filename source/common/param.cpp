@@ -1425,7 +1425,14 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         p->rc.bStatRead = pass & 2;
         p->rc.dataShareMode = X265_SHARE_MODE_FILE;
     }
-    OPT("stats") snprintf(p->rc.statFileName, X265_MAX_STRING_SIZE, "%s", value);
+    OPT("stats")
+    {
+        const size_t length = std::strlen(value);
+        if (bValueWasNull || length >= sizeof(p->rc.statFileName))
+            bError = true;
+        else
+            std::memcpy(p->rc.statFileName, value, length + 1);
+    }
     OPT("scaling-list") snprintf(p->scalingLists, X265_MAX_STRING_SIZE, "%s", value);
     OPT2("pools", "numa-pools") snprintf(p->numaPools, X265_MAX_STRING_SIZE, "%s", value);
     OPT("lambda-file") snprintf(p->rc.lambdaFileName, X265_MAX_STRING_SIZE, "%s", value);

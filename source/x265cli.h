@@ -556,7 +556,8 @@ static inline bool rejectCliExitRequest(int argc, char** argv, const char* conte
         bool bForceY4m;
         bool bDither;
         uint32_t seek;              // number of frames to skip from the beginning
-        uint32_t framesToBeEncoded; // number of frames to encode
+        uint32_t framesToBeEncoded; // hard input frame limit (zero for EOF)
+        uint32_t expectedFrames;    // expected input frame count for progress and encoder setup
         uint64_t totalbytes;
         int64_t startTime;
         int64_t prevUpdateTime;
@@ -575,6 +576,8 @@ static inline bool rejectCliExitRequest(int argc, char** argv, const char* conte
         std::string reconFileNames[MAX_LAYERS];
         int reconBitDepth;
         char* deferredLogFile;
+        OutputStaging* statsStaging = nullptr;
+        std::string stagedStats[2];
 
         /* ABR ladder settings */
         bool isAbrLadderConfig;
@@ -604,11 +607,11 @@ static inline bool rejectCliExitRequest(int argc, char** argv, const char* conte
 #if ENABLE_MULTIVIEW
             multiViewConfig = NULL;
 #endif
-            reconPlayCmd = NULL;
-            api = NULL;
-            param = NULL;
-            vmafData = NULL;
-            framesToBeEncoded = seek = 0;
+            reconPlayCmd = nullptr;
+            api = nullptr;
+            param = nullptr;
+            vmafData = nullptr;
+            expectedFrames = framesToBeEncoded = seek = 0;
             totalbytes = 0;
             bProgress = true;
             bForceY4m = false;
@@ -641,6 +644,8 @@ static inline bool rejectCliExitRequest(int argc, char** argv, const char* conte
         bool parse(int argc, char **argv);
         bool openOutputs(OutputStaging* staging);
         bool checkAuxiliaryOutputs(const OutputStaging& staging) const;
+        bool prepareStats();
+        bool protectStatsInputs();
         bool parseZoneParam(int argc, char **argv, x265_param* globalParam, int zonefileCount);
         bool parseQPFile(x265_picture &pic_org);
         bool parseZoneFile();

@@ -3096,9 +3096,6 @@ void Encoder::printSummary()
                 (float)100.0 * (m_rateControl->m_numEntries - m_rpsInSpsCount) / m_rateControl->m_numEntries);
         }
 
-        const uint32_t processedFrames = m_param->bEnableFrameDuplication ? m_dupFramesRead : m_analyzeAll[layer].m_numPics;
-        if (m_param->totalFrames && (uint32_t)m_param->totalFrames > processedFrames)
-            x265_log(m_param, X265_LOG_ERROR, "not all %d frames encoded.\n", m_param->totalFrames);
         if (m_analyzeAll[layer].m_numPics)
         {
             int p = 0;

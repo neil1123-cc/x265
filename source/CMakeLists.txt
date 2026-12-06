@@ -1212,7 +1212,7 @@ endif(ENABLE_ZIMG)
 
 if(ENABLE_CLI)
     file(GLOB InputFiles input/input.cpp input/yuv.cpp input/y4m.cpp input/*.h)
-    file(GLOB OutputFiles output/output.cpp output/reconplay.cpp output/staging.cpp output/*.h
+    file(GLOB OutputFiles output/output.cpp output/reconplay.cpp output/staging.cpp output/reader.cpp output/*.h
                           output/yuv.cpp output/y4m.cpp # recon
                           output/gop.cpp
                           output/raw.cpp)               # muxers

@@ -973,6 +973,19 @@ jobs:
         build/all/test/TestBench.exe --testbench motion --nobench
         python x265/.github/scripts/check_ratecontrol_regressions.py --encoder build/all/x265.exe
 
+    - name: CLI Output Failure and Path Regressions
+      if: matrix.target_cpu == 'x86-64'
+      run: |
+        python x265/source/test/check_cli_output.py --encoder build/all/x265.exe --output-dir .tmp-cli-output
+        python x265/source/test/check_analysis_output.py --encoder build/all/x265.exe --output-dir .tmp-analysis-output
+        python x265/source/test/check_cli_long_paths.py --encoder build/all/x265.exe --output-dir .tmp-cli-long-paths
+
+    - name: Transactional Output Reader Regression
+      if: matrix.target_cpu == 'x86-64'
+      run: >-
+        python x265/source/test/check_output_reader.py --encoder build/all/x265.exe
+        --harness build/all/test/OutputStagingTest.exe --output-dir .tmp-output-reader
+
     - name: Console Interrupt Regressions
       if: matrix.target_cpu == 'x86-64'
       run: |

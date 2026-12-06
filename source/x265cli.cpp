@@ -29,6 +29,14 @@
 #include "abrEncApp.h"
 #include "svt.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+
 #ifdef ENABLE_LAVF
 #include "libavformat/version.h"
 #include "libavcodec/version.h"
@@ -66,6 +74,7 @@ namespace X265_NS {
         H0("\nExecutable Options:\n");
         H0("-h/--help                        Show this help text and exit\n");
         H0("   --fullhelp                    Show all options and exit\n");
+        H0("   --with-output-lock FILE... -- PROGRAM ARGS...  Read transactional outputs while holding their directory locks\n");
         H0("-V/--version                     Show version info and exit\n");
         H0("\nOutput Options:\n");
         H0("-o/--output <filename>           Output file name. Default is raw bitstream"
@@ -625,14 +634,15 @@ namespace X265_NS {
         int64_t time = x265_mdate();
 
         int64_t elapsed = time - startTime;
+        const uint32_t progressFrames = param->chunkEnd ? param->chunkEnd : param->totalFrames;
 
         if (param->pgfn && frameNum && !(prevUpdateTimeFile && time - prevUpdateTimeFile < UPDATE_INTERVAL_FILE)) {
             // Update progress file
             snprintf(buf, sizeof(buf),
-                "{\n \"current_frame\": %u,\n \"total_frames\": %u,\n \"current_size\": %" PRIu64 ",\n \"elapsed\": %" PRIu64 "\n}",
-                frameNum, framesToBeEncoded, totalbytes, elapsed
+                "{\n \"current_frame\": %u,\n \"total_frames\": %u,\n \"current_size\": %" PRIu64 ",\n \"elapsed\": %" PRId64 "\n}",
+                frameNum, progressFrames, totalbytes, elapsed
             );
-            FILE* fp = fopen(param->pgfn, "wb");
+            FILE* fp = x265_fopen(param->pgfn, "wb");
             if (fp) {
                 fputs(buf, fp);
                 fclose(fp);
@@ -654,25 +664,26 @@ namespace X265_NS {
         file_prec    = totalbytes < 1048576000 ? 2 : totalbytes < 10485760000 ? 1 : 0;
         file_num     = totalbytes < 1048576 ? (double) totalbytes / 1024. : (double) totalbytes / 1048576.;
         file_unit    = totalbytes < 1048576 ? "K": "M";
-        if (framesToBeEncoded)
+        if (expectedFrames)
         {
-            eta        = (int)(elapsed * (framesToBeEncoded - frameNum) / ((int64_t)frameNum * 1000000));
-            percentage = 100. * frameNum / (param->chunkEnd ? param->chunkEnd : param->totalFrames);
+            const uint32_t remainingFrames = progressFrames - X265_MIN(progressFrames, frameNum);
+            eta        = (int)(elapsed * remainingFrames / ((int64_t)frameNum * 1000000));
+            percentage = progressFrames ? 100. * frameNum / progressFrames : 0.;
             eta_hh     = eta / 3600;
             eta_mm     = ( eta / 60 ) % 60;
             eta_ss     = eta % 60;
-            estsz      = (double) totalbytes * framesToBeEncoded / (frameNum * 1024.);
+            estsz      = (double) totalbytes * progressFrames / (frameNum * 1024.);
             estsz_prec = estsz < 1024000 ? 2 : estsz < 10240000 ? 1 : 0;
             estsz_num  = estsz < 1024 ? estsz : estsz / 1024;
             estsz_unit = estsz < 1024 ? "K" : "M";
-            snprintf(buf, sizeof(buf), "x265 [%.1f%%] %d/%d frames, %.*f fps, %.*f kb/s, %.*f %sB, eta %d:%02d:%02d, est.size %.*f %sB",
-                    percentage, frameNum, (param->chunkEnd ? param->chunkEnd : param->totalFrames), fps_prec, fps, bitrate_prec, bitrate,
+            snprintf(buf, sizeof(buf), "x265 [%.1f%%] %u/%u frames, %.*f fps, %.*f kb/s, %.*f %sB, eta %d:%02d:%02d, est.size %.*f %sB",
+                    percentage, frameNum, progressFrames, fps_prec, fps, bitrate_prec, bitrate,
                     file_prec, file_num, file_unit,
                     eta_hh, eta_mm, eta_ss,
                     estsz_prec, estsz_num, estsz_unit);
         }
         else
-            snprintf(buf, sizeof(buf), "x265 %d frames: %.*f fps, %.*f kb/s, %.*f %sB",
+            snprintf(buf, sizeof(buf), "x265 %u frames: %.*f fps, %.*f kb/s, %.*f %sB",
                     frameNum, fps_prec, fps, bitrate_prec, bitrate,
                     file_prec, file_num, file_unit);
 
@@ -680,17 +691,17 @@ namespace X265_NS {
         {
             char buf_stylish[200];
             int secs = elapsed / 1000000;
-            if (framesToBeEncoded)
+            if (expectedFrames)
             {
-                snprintf(buf_stylish, sizeof(buf_stylish), "x265 [%5.1f%%]  %6d/%-6d  %5.*f  %6.*f  %3d:%02d:%02d  %3d:%02d:%02d  %6.*f %1sB  %6.*f %1sB",
-                        percentage, frameNum, framesToBeEncoded, fps_prec, fps, bitrate_prec, bitrate,
+                snprintf(buf_stylish, sizeof(buf_stylish), "x265 [%5.1f%%]  %6u/%-6u  %5.*f  %6.*f  %3d:%02d:%02d  %3d:%02d:%02d  %6.*f %1sB  %6.*f %1sB",
+                        percentage, frameNum, progressFrames, fps_prec, fps, bitrate_prec, bitrate,
                         secs/3600, (secs/60)%60, secs%60, eta_hh, eta_mm, eta_ss,
                         file_prec, file_num, file_unit,
                         estsz_prec, estsz_num, estsz_unit);
             }
             else
             {
-                snprintf(buf_stylish, sizeof(buf_stylish), "x265 %6d  %5.*f  %6.*f  %3d:%02d:%02d  %6.*f %1sB",
+                snprintf(buf_stylish, sizeof(buf_stylish), "x265 %6u  %5.*f  %6.*f  %3d:%02d:%02d  %6.*f %1sB",
                         frameNum, fps_prec, fps, bitrate_prec, bitrate,
                         secs/3600, (secs/60)%60, secs%60,
                         file_prec, file_num, file_unit);
@@ -700,7 +711,12 @@ namespace X265_NS {
         else
             fprintf(stderr, "%s       \r", buf + 5);
 
+#if _WIN32
+        if (GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_CHAR)
+            SetConsoleTitle(buf);
+#else
         SetConsoleTitle(buf);
+#endif
         fflush(stderr); // needed in windows
         prevUpdateTime = time;
     }
@@ -829,6 +845,66 @@ namespace X265_NS {
         std::memcpy(dst, src, length + 1);
         return true;
     }
+
+#if _WIN32
+    static bool ordinaryStatsComponent(const std::wstring& name)
+    {
+        if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
+            name.find_first_of(L":<>\"|?*") != std::wstring::npos ||
+            std::any_of(name.begin(), name.end(), [](wchar_t ch) { return ch < L' '; }))
+            return false;
+
+        auto stem = name.substr(0, name.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ')
+            stem.pop_back();
+        for (auto& ch : stem)
+            if (ch >= L'a' && ch <= L'z')
+                ch -= L'a' - L'A';
+        if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" ||
+            stem == L"CONIN$" || stem == L"CONOUT$" || stem == L"CLOCK$")
+            return false;
+        return stem.size() != 4 || (stem.compare(0, 3, L"COM") != 0 && stem.compare(0, 3, L"LPT") != 0) ||
+            std::wcschr(L"0123456789\u00B9\u00B2\u00B3", stem.back()) == nullptr;
+    }
+
+    static std::string relativeStatsPath(const char* filename)
+    {
+        namespace fs = std::filesystem;
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, filename, -1, nullptr, 0))
+            return {};
+        fs::path path = fs::u8path(filename);
+        const auto name = path.native();
+        if (name.compare(0, 8, LR"(\\?\UNC\)") == 0)
+            path = LR"(\\)" + name.substr(8);
+        else if (name.compare(0, 4, LR"(\\?\)") == 0)
+        {
+            if (name.size() < 7 || name[5] != L':' || name[6] != L'\\')
+                return {};
+            path = name.substr(4);
+        }
+        else if (name.compare(0, 4, LR"(\\.\)") == 0)
+            return {};
+        path.make_preferred();
+        if (!path.is_absolute() || path != path.lexically_normal())
+            return {};
+        for (const auto& component : path.relative_path())
+            if (!ordinaryStatsComponent(component.native()))
+                return {};
+
+        std::error_code error;
+        const auto cwd = fs::current_path(error);
+        if (error)
+            return {};
+        const auto relative = path.lexically_relative(cwd);
+        if (relative.empty())
+            return {};
+        // Avoid silently changing the destination when it has special Windows path syntax.
+        const auto resolved = fs::absolute(relative, error);
+        if (error || resolved != path)
+            return {};
+        return relative.u8string();
+    }
+#endif
 
     static bool tokenizeConfigFileArgs(char* start, char** args, int maxArgs, int& argCount, const char* context)
     {
@@ -1120,19 +1196,58 @@ namespace X265_NS {
              !strcmp(long_options[long_options_index].name, name2))
 
                 if (0);
-                OPT2("frame-skip", "seek") this->seek = (uint32_t)x265_atoi(optarg, bError);
-                OPT("frames") this->framesToBeEncoded = (uint32_t)x265_atoi(optarg, bError);
+                OPT2("frame-skip", "seek")
+                {
+                    int parsedSeek = 0;
+                    if (!parseCliIntOptarg(optarg, parsedSeek))
+                        bError = true;
+                    else
+                        seek = (uint32_t)parsedSeek;
+                }
+                OPT("frames")
+                {
+                    int parsedFrames = 0;
+                    if (!parseCliIntOptarg(optarg, parsedFrames))
+                        bError = true;
+                    else
+                        framesToBeEncoded = (uint32_t)parsedFrames;
+                }
                 OPT("no-progress") this->bProgress = false;
                 OPT("output") outputfn = optarg;
+                OPT("stats")
+                {
+                    const char* value = optarg;
+                    const char* filename = *value == '=' ? value + 1 : value;
+                    size_t length = std::strlen(filename);
+#if _WIN32
+                    std::string relative;
+                    if (length >= sizeof(param->rc.statFileName))
+                    {
+                        relative = relativeStatsPath(filename);
+                        if (!relative.empty())
+                        {
+                            length = relative.size();
+                            // param_parse consumes one leading '=' before copying the filename.
+                            if (relative.front() == '=')
+                                relative.insert(relative.begin(), '=');
+                            value = relative.c_str();
+                        }
+                    }
+#endif
+                    if (length >= sizeof(param->rc.statFileName))
+                    {
+                        x265_log(param, X265_LOG_ERROR, "--stats path exceeds %zu bytes; use a shorter relative path\n",
+                                 sizeof(param->rc.statFileName) - 1);
+                        return true;
+                    }
+                    bError |= api->param_parse(param, "stats", value) != 0;
+                }
                 OPT("log-file")
                 {
                     bError |= api->param_parse(param, "log-file", optarg) != 0;
-                    if (isAbrLadderConfig)
-                    {
-                        std::free(deferredLogFile);
-                        deferredLogFile = param->logfn;
-                        param->logfn = nullptr;
-                    }
+                    std::free(deferredLogFile);
+                    deferredLogFile = param->logfn;
+                    param->logfn = nullptr;
                 }
                 OPT("input")
                 {
@@ -1322,9 +1437,15 @@ namespace X265_NS {
         }
         if (!param->vui.aspectRatioIdc && info[0].sarWidth && info[0].sarHeight)
             setParamAspectRatio(param, info[0].sarWidth, info[0].sarHeight);
-        if (this->framesToBeEncoded == 0 && info[0].frameCount > (int)seek)
-            this->framesToBeEncoded = info[0].frameCount - seek;
-        param->totalFrames = this->framesToBeEncoded;
+        expectedFrames = framesToBeEncoded;
+        if (!expectedFrames && info[0].frameCount > (int)seek)
+        {
+            expectedFrames = info[0].frameCount - seek;
+            // Raw input must read to EOF to detect a partial frame after the estimated count.
+            if (!info[0].frameCountIsEstimate)
+                framesToBeEncoded = expectedFrames;
+        }
+        param->totalFrames = expectedFrames;
 
 #ifdef SVT_HEVC
         if (svtEnabled)
@@ -1366,10 +1487,10 @@ namespace X265_NS {
             if (width && height)
                 p += snprintf(buf + p, sizeof(buf) - p, " sar %d:%d", width, height);
 
-            if (framesToBeEncoded <= 0 || info[0].frameCount <= 0)
-                strcpy(buf + p, " unknown frame count");
+            if (!expectedFrames || info[0].frameCount <= 0)
+                std::snprintf(buf + p, sizeof(buf) - p, " unknown frame count");
             else
-                snprintf(buf + p, sizeof(buf) - p, " frames %u - %d of %d", this->seek, this->seek + this->framesToBeEncoded - 1, info[0].frameCount);
+                std::snprintf(buf + p, sizeof(buf) - p, " frames %u - %u of %d", seek, seek + expectedFrames - 1, info[0].frameCount);
 
             for (int view = 0; view < viewCount; view++)
                 general_log(param, input[view]->getName(), X265_LOG_INFO, "%s\n", buf);
@@ -1418,12 +1539,37 @@ namespace X265_NS {
         outputInfo = info[0];
         outputFileName = outputfn;
         reconBitDepth = reconFileBitDepth;
-        return isAbrLadderConfig ? false : openOutputs(nullptr);
+        return false;
     }
 
     bool CLIOptions::checkAuxiliaryOutputs(const OutputStaging& staging) const
     {
-        if (!staging.checkAuxiliary(deferredLogFile) || !staging.checkAuxiliary(param->csvfn) ||
+        for (const char* name : inputfn)
+        {
+            if (!name || !*name || !std::strcmp(name, "-"))
+                continue;
+#ifdef ENABLE_VPYSYNTH
+            const char* extension = std::strrchr(name, '.');
+            if (!bForceY4m && *name == '[' && extension && !std::strcmp(extension, ".vpy"))
+            {
+                if (const char* separator = std::strstr(name, "]://"))
+                {
+                    const std::string library(name + 1, separator);
+                    if (!staging.checkAuxiliary(library.c_str()))
+                        return false;
+                    name = separator + 4;
+                }
+            }
+#endif
+#if _WIN32
+            // An opened pipe can report ERROR_PIPE_BUSY to a disk path query.
+            if (!_strnicmp(name, R"(\\.\pipe\)", 9) || !_strnicmp(name, R"(\\?\pipe\)", 9))
+                continue;
+#endif
+            if (!staging.checkAuxiliary(name))
+                return false;
+        }
+        if (!staging.checkAuxiliary(deferredLogFile) || !staging.checkAuxiliary(param->logfn) || !staging.checkAuxiliary(param->csvfn) ||
             !staging.checkAuxiliary(param->pgfn))
             return false;
         const auto checkStats = [&staging](const char* name) {
@@ -1433,10 +1579,10 @@ namespace X265_NS {
         if (param->rc.bStatWrite)
         {
             const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
-            if (!checkStats(name))
+            if (stagedStats[0].empty() && !staging.checkAuxiliary(name))
                 return false;
             if (param->rc.cuTree && (!param->rc.bStatRead || param->analysisMultiPassRefine) &&
-                !checkStats((std::string(name) + ".cutree").c_str()))
+                stagedStats[1].empty() && !staging.checkAuxiliary((std::string(name) + ".cutree").c_str()))
                 return false;
             if (param->analysisMultiPassRefine || param->analysisMultiPassDistortion)
             {
@@ -1449,6 +1595,32 @@ namespace X265_NS {
         if (*param->analysisSave && param->bUseAnalysisFile && !checkStats(param->analysisSave))
             return false;
         return true;
+    }
+
+    bool CLIOptions::prepareStats()
+    {
+        if (!param->rc.bStatWrite)
+            return true;
+        const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
+        if (!statsStaging || !statsStaging->prepare(name, stagedStats[0]))
+            return false;
+        // configure() can disable CU-tree, so its companion is optional at publication.
+        if (param->rc.cuTree && !param->rc.bStatRead &&
+            !statsStaging->prepare((std::string(name) + ".cutree").c_str(), stagedStats[1], false, true))
+            return false;
+        return true;
+    }
+
+    bool CLIOptions::protectStatsInputs()
+    {
+        if (!param->rc.bStatRead)
+            return true;
+        if (!statsStaging)
+            return false;
+        const char* name = *param->rc.statFileName ? param->rc.statFileName : "x265_2pass.log";
+        if (!param->rc.bStatWrite && !statsStaging->protectInput(name))
+            return false;
+        return !param->rc.cuTree || statsStaging->protectInput((std::string(name) + ".cutree").c_str());
     }
 
     bool CLIOptions::openOutputs(OutputStaging* staging)

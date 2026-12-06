@@ -66,8 +66,39 @@ Command line executable return codes::
 	0. encode successful
 	1. unable to parse command line
 	2. unable to open encoder
-	3. unable to generate stream headers
+	3. unable to write, finalize or publish outputs
 	4. encoder abort
+
+.. option:: --with-output-lock FILE... -- PROGRAM ARGS...
+
+	Run a foreground reader with the directory locks used by CLI file
+	output transactions. This must be the first option. List at least one output
+	path in every directory the reader will access, followed by ``--`` and the
+	program and its arguments. The program is launched directly, without a shell.
+
+	For example::
+
+	    x265 --with-output-lock high/movie.hevc low/movie.hevc -- python verify.py
+
+	Interrupted transactions are recovered before the reader starts. Locks are
+	held until it exits; its exit status is returned. A busy directory, invalid
+	recovery record or launch failure returns a nonzero status without starting
+	the reader. This command requires write access to the output directories.
+	It does not wait for an ongoing encoder; retry after that encoder finishes.
+
+	The reader inherits the locks so killing the wrapper cannot release them
+	while the reader still runs. Run the actual reader in the foreground; do not
+	close its inherited handles or detach background readers. On Windows, the
+	reader is placed in a job that ends when the wrapper exits.
+	The Windows command requires Windows 10 or later; unsupported systems fail
+	before starting the reader. This does not change the normal encoding path.
+
+	This protocol applies to single-pass, ABR and multi-pass transactional
+	outputs and cooperating readers. Streamed outputs, logs, CSV, analysis
+	files and third-party writers do not participate. Reading the fixed paths
+	directly without the protocol can still observe publication between files.
+
+	**CLI ONLY**
 
 Logging/Statistic Options
 =========================
@@ -560,6 +591,17 @@ frame counts) are only applicable to the CLI application.
 	Bitstream output file name. If there are two extra CLI options, the
 	first is implicitly the input filename and the second is the output
 	filename, making the :option:`--output` option optional.
+
+	Regular bitstream, GOP and reconstruction files use the output transaction
+	described under :option:`--abr-ladder`, including ordinary single-pass jobs.
+	Existing files are replaced only after encoding and output finalization
+	succeed. Failures preserve the old files; publication failures are rolled
+	back using backups and persistent recovery records. Interrupted transactions
+	are recovered before opening inputs on the next invocation using an affected
+	output directory. Output paths must not overlap input video paths.
+	``-o -`` streams to stdout. Windows ``NUL`` and existing POSIX character
+	devices or FIFOs also stream directly; these streams cannot be rolled back.
+	Use stdout redirection when the destination is managed by another program.
 
 	The output file will always contain a raw HEVC bitstream, the CLI
 	does not support any container file formats.
@@ -1896,6 +1938,10 @@ Quality, rate control and rate distortion options
 
 	Specify file name of of the multi-pass stats file. If unspecified
 	the encoder will use x265_2pass.log
+	The public parameter field holds at most 255 UTF-8 bytes. The Windows CLI
+	can shorten a longer absolute name to an equivalent relative name when it
+	fits that field; the resolved filesystem path may exceed ``MAX_PATH``.
+	Names that still do not fit are rejected instead of truncated.
 
 .. option:: --slow-firstpass, --no-slow-firstpass
 
@@ -2895,18 +2941,20 @@ ABR-ladder Options
 	This requires free space for the new outputs and backups alongside the old
 	files.
 
-	A later ABR invocation using any participating output directory checks the
+	A later CLI invocation using any participating output directory checks the
 	recovery records before opening inputs. An unfinished publication is rolled
 	back; a completed publication only needs its recovery files cleaned up.
 	If records are damaged, required backups are missing, or a destination has
 	been changed externally, recovery stops and retains the available files.
 	Do not remove the reported recovery directories until recovery is complete.
 	The ``.x265-abr.lock`` file remains in each output directory; its OS lock
-	is released when the process exits. Concurrent ABR jobs sharing an output
+	is released when the process exits. Concurrent CLI jobs sharing an output
 	directory are rejected while the lock is held.
 
-	Output destinations must be distinct regular files; symbolic links and
-	devices are rejected. On Windows, a not-yet-existing DOS short-name-style
+	Transactional destinations must be distinct regular files; symbolic links
+	are rejected. Main bitstreams sent to Windows ``NUL`` or existing POSIX
+	character devices and FIFOs stream directly without transaction protection.
+	On Windows, a not-yet-existing DOS short-name-style
 	destination such as ``VIDEO~1.HEV`` is rejected because publishing another
 	file can create that alias. Existing short names are resolved to their real
 	long names for publication and duplicate checks. Auxiliary log and statistics
@@ -2915,7 +2963,7 @@ ABR-ladder Options
 	Auxiliary files and external reconstruction commands are not staged.
 	A single stdout output (``-o -``) is streamed directly and cannot be rolled
 	back. Other programs can still observe a mixture of old and new files
-	during publication or rollback. The directory locks coordinate ABR jobs;
+	during publication or rollback. The directory locks coordinate CLI jobs;
 	they do not prevent unrelated programs from modifying the same files.
 	Use output directories whose permissions prevent untrusted users from
 	altering recovery records or backups. Record checksums detect corruption;

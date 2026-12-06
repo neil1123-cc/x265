@@ -50,6 +50,7 @@ struct InputFileInfo
     int sarWidth;
     int sarHeight;
     int frameCount;
+    bool frameCountIsEstimate = false;
     int timebaseNum;
     int timebaseDenom;
 

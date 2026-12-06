@@ -49,19 +49,20 @@ def run_case(exe, clip, case, stage, forced=False, worker_crash=False):
     holder_gate = case / "release-holder"
     if worker_crash:
         env["X265_INTERRUPT_HOLDER_GATE"] = str(holder_gate)
-    original = {}
+    stats = ["--bitrate", "200", "--pass", "1", "--stats", "result.stats", "--cutree"]
+    original = {"result.hevc": b"old stream", "result.stats": b"old stats",
+                "result.stats.cutree": b"old cutree"}
     if stage == "async":
         (case / "other.yuv").write_bytes(FRAME * 8)
         (case / "ladder.txt").write_text(
-            f'[base:0:nil] {" ".join(OPTIONS + ["--bitrate", "200"])} --input "{clip}" -o result.hevc\n'
+            f'[base:0:nil] {" ".join(OPTIONS + stats)} --input "{clip}" -o result.hevc\n'
             f'[other:0:nil] {" ".join(OPTIONS + RAW_OPTIONS)} --input other.yuv --bitrate 150 -o sibling.hevc\n',
             encoding="utf-8",
         )
-        original["result.hevc"] = b"old stream"
         original["sibling.hevc"] = b"old sibling stream"
         args = ["--abr-ladder", "ladder.txt"]
     else:
-        args = [*OPTIONS, "--input", clip, "-o", "-"]
+        args = [*OPTIONS, *stats, "--input", clip, "-o", "result.hevc"]
     for name, content in original.items():
         (case / name).write_bytes(content)
     baseline = {path.name for path in case.iterdir()} | {"stderr.log", ".x265-abr.lock"}
@@ -122,7 +123,7 @@ def run_case(exe, clip, case, stage, forced=False, worker_crash=False):
         encoder.wait(timeout=5)
         if holder is not None:
             wait_for(lambda: worker_stopped(holder), 3)
-    print(f"{case.name}: exit {exit_code}, worker stopped")
+    print(f"{case.name}: exit {exit_code}, worker stopped, old bytes retained")
 
 
 def compare_stdout(exe, clip, case):
