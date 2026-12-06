@@ -13,13 +13,25 @@ make_runtime_y4m() {
 
 smoke_raw() {
   make_runtime_y4m smoke_raw.y4m 160 90 24 12 yuv420p
-  build/all/x265.exe --input smoke_raw.y4m --input-res 160x90 --fps 24 --frames 12 --output smoke_raw.hevc
+  python "$(dirname "${BASH_SOURCE[0]}")/check_lookahead_flush.py" --encoder build/all/x265.exe --input smoke_raw.y4m
   test -s smoke_raw.hevc
   ffprobe -v error -show_entries stream=codec_name,codec_type,width,height -select_streams v:0 -of default=noprint_wrappers=1 smoke_raw.hevc > smoke_raw_probe.txt
   grep -q "codec_name=hevc" smoke_raw_probe.txt
   grep -q "codec_type=video" smoke_raw_probe.txt
   grep -q "width=160" smoke_raw_probe.txt
   grep -q "height=90" smoke_raw_probe.txt
+
+  # Exercise SAO row completion with one CTU column, including a following row.
+  local sao_height sao_prefix
+  for sao_height in 64 128; do
+    sao_prefix="smoke_sao_64x${sao_height}"
+    make_runtime_y4m "${sao_prefix}.y4m" 64 "$sao_height" 24 12 yuv420p
+    build/all/x265.exe --input "${sao_prefix}.y4m" --frames 12 --ctu 64 --sao --frame-threads 1 --pools none --no-wpp --no-progress --output "${sao_prefix}.hevc" > "${sao_prefix}.log" 2>&1
+    test -s "${sao_prefix}.hevc"
+    ffmpeg -v error -xerror -i "${sao_prefix}.hevc" -f null -
+    ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=noprint_wrappers=1 "${sao_prefix}.hevc" > "${sao_prefix}_count.txt"
+    grep -qx 'nb_read_frames=12' "${sao_prefix}_count.txt"
+  done
 }
 
 smoke_cli_long_input() {

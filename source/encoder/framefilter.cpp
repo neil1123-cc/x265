@@ -580,18 +580,18 @@ void FrameFilter::ParallelFilter::processTasks(int /*workerThreadId*/)
         // TODO: move processPostCu() into processSaoUnitCu()
         if (m_frameFilter->m_useSao)
         {
-            const CUData* ctu = m_encData->getPicCTU(m_rowAddr + numCols - 2);
-            const bool currColStartsSliceRow = ctu->m_bFirstRowInSlice;
-            const uint32_t currSaoRowAddr = currColStartsSliceRow ? 0 : m_rowAddr;
             const uint32_t prevSaoRowAddr = prevColStartsSliceRow ? 0 : m_rowAddr;
 
             // Save SAO bottom row reference pixels
             copySaoAboveRef(ctuPrev, reconPic, cuAddr, numCols - 1);
 
             // SAO Decide
-            // NOTE: reduce condition check for 1 CU only video, Why someone play with it?
             if (numCols >= 2)
+            {
+                const CUData* ctu = m_encData->getPicCTU(cuAddr - 1);
+                const uint32_t currSaoRowAddr = ctu->m_bFirstRowInSlice ? 0 : m_rowAddr;
                 m_sao.rdoSaoUnitCu(saoParam, currSaoRowAddr, numCols - 2, cuAddr - 1);
+            }
 
             if (numCols >= 1)
                 m_sao.rdoSaoUnitCu(saoParam, prevSaoRowAddr, numCols - 1, cuAddr);

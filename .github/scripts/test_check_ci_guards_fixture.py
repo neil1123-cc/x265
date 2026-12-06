@@ -910,6 +910,7 @@ def write_repo(repo, script_file):
         'validate_release_assets.sh',
         'verify_ci_archive.sh',
         'runtime_smoke_suite.sh',
+        'check_lookahead_flush.py',
         'mp4_smoke_suite.sh',
         'run_python_ci_guard_bundle.py',
     )

@@ -3594,14 +3594,12 @@ def validate_raw_smoke(repo_root):
     if 'make_runtime_y4m smoke_raw.y4m 160 90 24 12 yuv420p' not in active_lines:
         fail('RAW smoke must generate 12-frame yuv420p input', build)
 
-    require_x265_command(active_lines, build, 'RAW smoke', 'smoke_raw', 'build/all/x265.exe', (
-        ('--input', 'smoke_raw.y4m'),
-        ('--input-res', '160x90'),
-        ('--fps', '24'),
-        ('--frames', '12'),
-        ('--output', 'smoke_raw.hevc'),
-    ))
+    helper = (repo_root / RUNTIME_SMOKE_SUITE).with_name('check_lookahead_flush.py')
+    if not helper.is_file():
+        fail('missing RAW lookahead flush helper', helper)
     for required, message in {
+        'python "$(dirname "${BASH_SOURCE[0]}")/check_lookahead_flush.py" --encoder build/all/x265.exe --input smoke_raw.y4m':
+            'RAW smoke must run the lookahead flush helper with build/all/x265.exe and smoke_raw.y4m',
         'test -s smoke_raw.hevc': 'RAW smoke must require non-empty HEVC output',
         'ffprobe -v error -show_entries stream=codec_name,codec_type,width,height -select_streams v:0 -of default=noprint_wrappers=1 smoke_raw.hevc > smoke_raw_probe.txt': 'RAW smoke must capture HEVC probe output',
         'grep -q "codec_name=hevc" smoke_raw_probe.txt': 'RAW smoke must require HEVC codec',
