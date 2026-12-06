@@ -576,7 +576,7 @@ namespace X265_NS {
         H0("   --fovea-sigma <float>         Gaussian sigma in pixels (0=auto: 95px = 2.5 deg @ 60cm/24in). Default 0.\n");
         H0("   --fovea-gaze-file <path>      Per-frame gaze file (format: 'frame_num x y', one per line). Overrides --fovea-gaze.\n");
         H0("   --[no-]cutree                 Enable cutree for Adaptive Quantization. Default %s\n", OPT(param->rc.cuTree));
-        H1("   --cutree-strength <float>     Overrides the strength of cutree Adaptive Quantization. Default %.2f\n", param->rc.cuTreeStrength);
+        H1("   --cutree-strength <float>     CU-tree strength [0,3]; -1 derives it from qcomp and hevc-aq. Default -1\n");
         H1("   --cutree-minqpoffs <float>    Sets a hard lower limit on cutree QP offset. Default %.2f\n", param->rc.cuTreeMinQpOffset);
         H1("   --cutree-maxqpoffs <float>    Sets a hard upper limit on cutree QP offset. Default %.2f\n", param->rc.cuTreeMaxQpOffset);
         H0("   --[no-]rc-grain               Enable rate-control mode to handle grains specifically. Turned on with tune grain. Default %s\n", OPT(param->rc.bEnableGrain));

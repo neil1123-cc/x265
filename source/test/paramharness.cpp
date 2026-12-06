@@ -23,11 +23,15 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 using namespace X265_NS;
 
 namespace X265_NS {
 void weightAnalyse(Slice& slice, Frame& frame, x265_param& param);
+#if !EXPORT_C_API
+const x265_api* x265_api_get(int bitDepth);
+#endif
 }
 
 static bool testFiniteAdaptiveQuantAndCuTreeOptions()
@@ -46,11 +50,14 @@ static bool testFiniteAdaptiveQuantAndCuTreeOptions()
         const char* name;
         double RateControlOptions::*option;
         double min, max;
+        double extraBoundary = std::bit_cast<double>(uint64_t{1} << 63);
     } cases[] = {
         { "aq-bias-strength", &RateControlOptions::aqBiasStrength, 0, 3 },
         { "limit-aq1-strength", &RateControlOptions::limitAq1Strength, 0, 3 },
         { "cutree-minqpoffs", &RateControlOptions::cuTreeMinQpOffset, -QP_MAX_MAX, QP_MIN },
         { "cutree-maxqpoffs", &RateControlOptions::cuTreeMaxQpOffset, QP_MIN, QP_MAX_MAX },
+        { "cutree-strength", &RateControlOptions::cuTreeStrength, 0, 3, -1 },
+        { "qcomp", &RateControlOptions::qCompress, 0.5, 1, 0.6 },
     };
     const struct {
         const char* name;
@@ -75,7 +82,7 @@ static bool testFiniteAdaptiveQuantAndCuTreeOptions()
                 ok = false;
             }
         }
-        for (double invalid : { test.min - 1, test.max + 1 })
+        for (double invalid : { test.min - 2, test.min - 0.5, test.max + 0.1 })
         {
             x265_param param = defaults;
             param.rc.*test.option = invalid;
@@ -85,8 +92,7 @@ static bool testFiniteAdaptiveQuantAndCuTreeOptions()
                 ok = false;
             }
         }
-        for (double boundary : { test.min, test.max, (test.min + test.max) / 2,
-                                 std::bit_cast<double>(uint64_t{1} << 63) })
+        for (double boundary : { test.min, test.max, (test.min + test.max) / 2, test.extraBoundary })
         {
             x265_param param = defaults;
             param.rc.*test.option = boundary;
@@ -95,6 +101,98 @@ static bool testFiniteAdaptiveQuantAndCuTreeOptions()
                 std::fprintf(stderr, "%s rejects valid boundary %g\n", test.name, boundary);
                 ok = false;
             }
+        }
+    }
+    return ok;
+}
+
+static bool testCuTreeStrength()
+{
+#if EXPORT_C_API
+    const x265_api* api = x265_api_get(0);
+#else
+    const x265_api* api = X265_NS::x265_api_get(0);
+#endif
+    if (!api)
+        return false;
+
+    const struct {
+        const char* name;
+        const char* options[3][2];
+        double expected;
+        double requested = -1.0;
+        bool hevcAq = false;
+        bool direct = false;
+        bool cqp = false;
+    } cases[] = {
+        { "default", {}, 2.0 },
+        { "repeated qcomp", { { "qcomp", "0.5" }, { "qcomp", "0.75" } }, 1.25 },
+        { "qcomp before HEVC AQ", { { "qcomp", "0.75" }, { "hevc-aq", "1" } }, 1.5, -1.0, true },
+        { "HEVC AQ before qcomp", { { "hevc-aq", "1" }, { "qcomp", "0.75" } }, 1.5, -1.0, true },
+        { "strength before qcomp", { { "cutree-strength", "1.75" }, { "qcomp", "0.75" } }, 1.75, 1.75 },
+        { "qcomp before strength", { { "qcomp", "0.75" }, { "cutree-strength", "1.75" } }, 1.75, 1.75 },
+        { "zero before repeated qcomp", { { "cutree-strength", "-0" }, { "qcomp", "0.5" }, { "qcomp", "0.75" } }, 0.0, 0.0 },
+        { "restore auto", { { "cutree-strength", "1.75" }, { "qcomp", "0.75" }, { "cutree-strength", "-1" } }, 1.25 },
+        { "direct API auto", {}, 1.5, -1.0, true, true },
+        { "direct API CQP", {}, 1.25, -1.0, false, true, true },
+    };
+    auto checkSerialized = [](x265_param& param, const char* name, const char* phase, double expected) {
+        char* options = x265_param2string(&param, 0, 0);
+        const char* field = options ? std::strstr(options, " cutree-strength=") : nullptr;
+        double value;
+        char end;
+        const bool matches = field && std::sscanf(field, " cutree-strength=%lf%c", &value, &end) == 2 &&
+                             end == ' ' && std::fabs(value - expected) < 1e-12;
+        X265_FREE(options);
+        if (!matches)
+            std::fprintf(stderr, "CU-tree strength: %s %s serialization expected %g\n", name, phase, expected);
+        return matches;
+    };
+    bool ok = true;
+    for (const auto& test : cases)
+    {
+        x265_param param;
+        api->param_default(&param);
+        param.sourceWidth = param.sourceHeight = 64;
+        param.fpsNum = 25;
+        param.fpsDenom = 1;
+        param.frameNumThreads = 1;
+        std::memcpy(param.numaPools, "none", sizeof("none"));
+        param.logLevel = X265_LOG_NONE;
+
+        if (test.direct)
+        {
+            param.rc.qCompress = 0.75;
+            param.rc.hevcAq = 1;
+            if (test.cqp)
+                param.rc.rateControlMode = X265_RC_CQP;
+        }
+        bool parsed = true;
+        for (const auto& option : test.options)
+        {
+            if (option[0] && api->param_parse(&param, option[0], option[1]))
+                parsed = false;
+        }
+        if (parsed)
+            ok = checkSerialized(param, test.name, "before open", test.cqp ? 1.5 : test.expected) && ok;
+        x265_encoder* encoder = parsed ? api->encoder_open(&param) : nullptr;
+        if (!encoder)
+        {
+            std::fprintf(stderr, "CU-tree strength: setup failed for %s\n", test.name);
+            ok = false;
+            continue;
+        }
+        x265_param actual{};
+        api->encoder_parameters(encoder, &actual);
+        ok = checkSerialized(actual, test.name, "after open", test.expected) && ok;
+        api->encoder_close(encoder);
+        if (!(std::fabs(actual.rc.cuTreeStrength - test.expected) < 1e-12) ||
+            param.rc.cuTreeStrength != test.requested || !!actual.rc.hevcAq != test.hevcAq)
+        {
+            std::fprintf(stderr, "CU-tree strength: %s got %g (requested %g, HEVC AQ %d), expected %g (%g, %d)\n",
+                         test.name, actual.rc.cuTreeStrength, param.rc.cuTreeStrength, actual.rc.hevcAq,
+                         test.expected, test.requested, test.hevcAq);
+            ok = false;
         }
     }
     return ok;
@@ -321,6 +419,79 @@ static bool testQScaleOptions()
     }
     rc.destroy();
     PARAM_NS::x265_param_free(param);
+    return ok;
+}
+
+static bool testPass2QScaleHistory()
+{
+    struct TestRateControl : RateControl
+    {
+        using RateControl::RateControl;
+        using RateControl::analyseABR2Pass;
+        using RateControl::getDiffLimitedQScale;
+    };
+
+    x265_param param;
+    PARAM_NS::x265_param_default(&param);
+    param.sourceWidth = param.sourceHeight = 64;
+    param.fpsNum = 25;
+    param.fpsDenom = 1;
+    param.rc.rateControlMode = X265_RC_ABR;
+    param.rc.bStatRead = 1;
+    param.rc.pbFactor = 1.5;
+
+    TestRateControl rc(param, nullptr);
+    rc.m_lastNonBPictType = -1;
+    rc.m_lastAccumPNorm = 1.0;
+    rc.m_accumPNorm = 0.0;
+    rc.m_accumPQp = 0.0;
+    const struct {
+        int type;
+        bool reference;
+        double input, expected;
+    } cases[] = {
+        { I_SLICE, true,  4.0, 4.0 },
+        { P_SLICE, true,  6.0, 6.0 },
+        { B_SLICE, true,  2.0, 6.0 },
+        { B_SLICE, false, 2.0, 9.0 },
+    };
+
+    bool ok = true;
+    for (const auto& test : cases)
+    {
+        RateControlEntry entry;
+        entry.sliceType = test.type;
+        entry.keptAsRef = test.reference;
+        entry.coeffBits = 1;
+        const double q = rc.getDiffLimitedQScale(&entry, test.input);
+        if (q != test.expected)
+        {
+            std::fprintf(stderr, "Pass 2 slice type %d (reference=%d): expected qscale %g, got %g\n",
+                         test.type, test.reference, test.expected, q);
+            ok = false;
+        }
+    }
+    rc.m_numEntries = 1;
+    rc.m_rce2Pass = new (std::nothrow) RateControlEntry[1];
+    if (!rc.m_rce2Pass)
+    {
+        rc.destroy();
+        return false;
+    }
+    rc.m_rce2Pass[0].sliceType = B_SLICE;
+    rc.m_rce2Pass[0].qScale = 1.0;
+    rc.m_rce2Pass[0].coeffBits = 1;
+    param.logLevel = X265_LOG_NONE;
+    for (bool reference : { true, false })
+    {
+        rc.m_rce2Pass[0].keptAsRef = reference;
+        if (rc.analyseABR2Pass(1000))
+        {
+            std::fprintf(stderr, "Pass 2 accepted an initial B frame (reference=%d)\n", reference);
+            ok = false;
+        }
+    }
+    rc.destroy();
     return ok;
 }
 
@@ -963,10 +1134,12 @@ static bool testQG8Grids()
 bool testEncoderParams()
 {
     bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
+    ok = testCuTreeStrength() && ok;
     ok = testSsimRdParsing() && ok;
     ok = testAqFastEdgeParsing() && ok;
     ok = testPsyOptions() && ok;
     ok = testQScaleOptions() && ok;
+    ok = testPass2QScaleHistory() && ok;
     ok = testBFrameCrfQScale() && ok;
     ok = testAqOptions() && ok;
     ok = testQG8Grids() && ok;

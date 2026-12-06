@@ -654,7 +654,7 @@ void x265_param_default(x265_param* param)
     param->rc.aqFastEdge = 0;
     param->rc.qpAdaptationRange = 1.0;
     param->rc.cuTree = 1;
-    param->rc.cuTreeStrength = (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress);
+    param->rc.cuTreeStrength = -1.0;
     param->rc.cuTreeMinQpOffset = -QP_MAX_MAX;
     param->rc.cuTreeMaxQpOffset = QP_MAX_MAX;
     param->rc.qScaleMode = 0;
@@ -2767,17 +2767,7 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         bNameWasBool = true;
         p->rc.hevcAq = x265_atobool(value, bError);
     }
-    OPT("qcomp")
-    {
-        double qCompress = 0.0;
-        if (!parseOptionDoubleToken(value, std::strlen(value), qCompress))
-            bError = true;
-        else
-        {
-            p->rc.qCompress = qCompress;
-            p->rc.cuTreeStrength = (p->rc.hevcAq ? 6.0 : 5.0) * (1.0 - qCompress);
-        }
-    }
+    OPT("qcomp") bError |= !parseOptionDoubleToken(value, std::strlen(value), p->rc.qCompress);
     OPT("cutree-strength") bError |= !parseOptionDoubleToken(value, std::strlen(value), p->rc.cuTreeStrength);
     OPT("cutree-minqpoffs") bError |= !parseOptionDoubleToken(value, std::strlen(value), p->rc.cuTreeMinQpOffset);
     OPT("cutree-maxqpoffs") bError |= !parseOptionDoubleToken(value, std::strlen(value), p->rc.cuTreeMaxQpOffset);
@@ -3837,6 +3827,12 @@ static bool isInRangeFromZero(const double& value, double endpoint)
            (valueBits ^ (endpointBits & signBit)) <= (endpointBits & ~signBit);
 }
 
+double x265_cuTreeStrength(const x265_param* param)
+{
+    return std::bit_cast<uint64_t>(param->rc.cuTreeStrength) == std::bit_cast<uint64_t>(-1.0)
+        ? (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress) : param->rc.cuTreeStrength;
+}
+
 int x265_check_params(x265_param* param)
 {
     if (!param)
@@ -3969,8 +3965,10 @@ int x265_check_params(x265_param* param)
         "qp adaptation range is out of range");
     CHECK(param->rc.qScaleMode > 4 || param->rc.qScaleMode < 0,
           "Invalid qScale mode. Valide modes 0,1,2,3,4");
-    CHECK(param->rc.cuTree && (param->rc.cuTreeStrength < 0.0 || param->rc.cuTreeStrength > 3.0),
-          "cuTreeStrength must be between 0.0 and 3.0");
+    CHECK(param->rc.cuTree &&
+          std::bit_cast<uint64_t>(param->rc.cuTreeStrength) != std::bit_cast<uint64_t>(-1.0) &&
+          !isInRangeFromZero(param->rc.cuTreeStrength, 3),
+          "cuTreeStrength must be -1 (automatic) or between 0.0 and 3.0");
     CHECK(!isInRangeFromZero(param->rc.cuTreeMinQpOffset, -QP_MAX_MAX),
           "cuTreeMinQpOffset exceeds supported range (-69 to 0)");
     CHECK(!isInRangeFromZero(param->rc.cuTreeMaxQpOffset, QP_MAX_MAX),
@@ -4073,7 +4071,7 @@ int x265_check_params(x265_param* param)
         "max-vbv-fullness must be a fraction 0 - 100");
     CHECK(param->rc.bitrate < 0,
           "Target bitrate can not be less than zero");
-    CHECK(param->rc.qCompress < 0.5 || param->rc.qCompress > 1.0,
+    CHECK(!isInRangeFromZero(param->rc.qCompress, 1.0) || param->rc.qCompress < 0.5,
           "qCompress must be between 0.5 and 1.0");
     if (param->noiseReductionIntra)
         CHECK(0 > param->noiseReductionIntra || param->noiseReductionIntra > 2000, "Valid noise reduction range 0 - 2000");
@@ -4355,7 +4353,8 @@ int x265_check_params(x265_param* param)
     }
 
     double expectedCuTreeStrength = (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress);
-    if (param->rc.cuTree && (param->rc.cuTreeStrength - expectedCuTreeStrength > 0.01 ||
+    if (param->rc.cuTree && param->rc.cuTreeStrength != -1.0 &&
+        (param->rc.cuTreeStrength - expectedCuTreeStrength > 0.01 ||
         expectedCuTreeStrength - param->rc.cuTreeStrength > 0.01))
     {
         x265_log(param, X265_LOG_INFO,
@@ -4754,7 +4753,7 @@ char *x265_param2string(x265_param* p, int padx, int pady)
         s += snprintf(s, bufSize - (s - buf), " aq-fast-edge");
     s += snprintf(s, bufSize - (s - buf), " limit-aq1-strength=%.2f", p->rc.limitAq1Strength);
     BOOL(p->rc.cuTree, "cutree");
-    s += snprintf(s, bufSize - (s - buf), " cutree-strength=%.2f", p->rc.cuTreeStrength);
+    s += snprintf(s, bufSize - (s - buf), " cutree-strength=%.2f", x265_cuTreeStrength(p));
     s += snprintf(s, bufSize - (s - buf), " cutree-minqpoffs=%.2f", p->rc.cuTreeMinQpOffset);
     s += snprintf(s, bufSize - (s - buf), " cutree-maxqpoffs=%.2f", p->rc.cuTreeMaxQpOffset);
     s += snprintf(s, bufSize - (s - buf), " zone-count=%d", p->rc.zoneCount);

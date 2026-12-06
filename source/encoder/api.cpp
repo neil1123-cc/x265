@@ -345,6 +345,9 @@ x265_encoder *x265_encoder_open(x265_param *p)
         goto fail;
     }
 
+    // Resolve automatic strength after configuration has finalized HEVC AQ.
+    param->rc.cuTreeStrength = x265_cuTreeStrength(param);
+
     if (!param->bResetZoneConfig && param->rc.zonefileCount)
     {
         param->rc.zones = x265_zone_alloc(param->rc.zonefileCount, 1);
