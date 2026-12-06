@@ -3469,6 +3469,9 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
         list.serialize(NAL_UNIT_PPS, bs, layer);
     }
 
+    if (m_param->bSingleSeiNal)
+        bs.resetBits();
+
 #if ENABLE_ALPHA
     if (m_param->numScalableLayers > 1)
     {
@@ -3495,9 +3498,6 @@ void Encoder::getStreamHeaders(NALList& list, Entropy& sbacCoder, Bitstream& bs)
         m_multiview_4.writeSEImessages(bs, m_sps, NAL_UNIT_PREFIX_SEI, list, m_param->bSingleSeiNal, 0);
     }
 #endif
-
-    if (m_param->bSingleSeiNal)
-        bs.resetBits();
 
     if (m_param->bEmitHDR10SEI)
     {
