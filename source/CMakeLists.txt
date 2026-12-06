@@ -842,8 +842,8 @@ if(WIN32)
         # intrinsics introduced after XP
         x265_add_definitions(-D_WIN32_WINNT=_WIN32_WINNT_WINXP -D_WIN32_WINNT_WIN7=0x0601)
     else(WINXP_SUPPORT)
-        # default to targeting Windows 7 for the NUMA APIs
-        x265_add_definitions(-D_WIN32_WINNT=_WIN32_WINNT_WIN7)
+        # Default binaries target Windows 10 and newer.
+        x265_add_definitions(-D_WIN32_WINNT=0x0A00)
     endif(WINXP_SUPPORT)
 endif()
 

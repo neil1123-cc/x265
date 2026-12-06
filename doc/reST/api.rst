@@ -604,7 +604,7 @@ thus becomes the default bit-depth for the combined library.
 	Windows packagers might want to build libx265 with WINXP_SUPPORT
 	enabled. This makes the resulting binaries functional on XP and
 	Vista. Without this flag, the minimum supported host O/S is Windows
-	7. Also note that binaries built with WINXP_SUPPORT will *not* have
+	10. Also note that binaries built with WINXP_SUPPORT will *not* have
 	NUMA support and they will have slightly less performance.
 
 	STATIC_LINK_CRT is also recommended so end-users will not need to
