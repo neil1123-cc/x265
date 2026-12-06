@@ -24,14 +24,16 @@
 #ifndef X265_VPY_H
 #define X265_VPY_H
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
-#include <unordered_map>
 
-#include <vapoursynth/VSScript.h>
-#include <vapoursynth/VSHelper.h>
+#include <vapoursynth/VSScript4.h>
+
+#if VSSCRIPT_API_VERSION < VS_MAKE_VERSION(4, 1)
+#error VapourSynth input requires VSScript API 4.1 or later
+#endif
 
 #include "input.h"
 
@@ -41,43 +43,13 @@
     using func_t = FARPROC;
     using string_t = LPCWSTR;
 #else
-    #include <unistd.h>
-    #define Sleep(x) usleep(x)
     #include <dlfcn.h>
     using lib_t = void*;
     using func_t = void*;
     using string_t = const char*;
-    #define __stdcall
 #endif
 
 #define BUFFER_SIZE 4096
-
-#ifdef X86_64
-    #define LOAD_VS_FUNC(name, _) \
-    {\
-        vss_func.name = reinterpret_cast<decltype(vss_func.name)>((void*)vs_address("vsscript_" #name));\
-        if (!vss_func.name) goto fail;\
-    }
-#else
-    #define LOAD_VS_FUNC(name, decorated_name) \
-    {\
-        vss_func.name = reinterpret_cast<decltype(vss_func.name)>((void*)vs_address(decorated_name));\
-        if (!vss_func.name) goto fail;\
-    }
-#endif
-
-struct VSFDCallbackData {
-    const VSAPI* vsapi {nullptr};
-    std::mutex reorderMapMutex;
-    std::unordered_map<int, const VSFrameRef*> reorderMap;
-    int parallelRequests {1};
-    std::atomic<int> outputFrames {0};
-    std::atomic<int> requestedFrames {0};
-    std::atomic<int> completedFrames {0};
-    int totalFrames {-1};
-    int startFrame {0};
-    std::atomic<bool> isRunning {true};
-};
 
 namespace X265_NS {
 
@@ -88,51 +60,52 @@ protected:
     int nextFrame {0};
 
     bool vpyFailed {false};
+    bool (*isCancelled)() = nullptr;
 
     size_t frame_size {0};
     uint8_t* frame_buffer {nullptr};
     char real_filename[BUFFER_SIZE] {0};
     InputFileInfo _info;
 
-    lib_t vss_library;
-
-    struct {
-        int (VS_CC *init)();
-        int (VS_CC *finalize)();
-        int (VS_CC *evaluateFile)(VSScript** handle, const char* scriptFilename, int flags);
-        void (VS_CC *freeScript)(VSScript* handle);
-        const char* (VS_CC *getError)(VSScript* handle);
-        VSNodeRef* (VS_CC *getOutput)(VSScript* handle, int index);
-        VSCore* (VS_CC *getCore)(VSScript* handle);
-        const VSAPI* (VS_CC *getVSApi2)(int version);
-    } vss_func;
-
+    lib_t vss_library {nullptr};
+    const VSSCRIPTAPI* vssapi = nullptr;
     const VSAPI* vsapi = nullptr;
 
     VSScript* script = nullptr;
 
-    VSNodeRef* node = nullptr;
+    VSNode* node = nullptr;
 
-    const VSFrameRef* frame0 = nullptr;
+    const VSFrame* frame0 = nullptr;
 
-    VSFDCallbackData vpyCallbackData;
+    std::mutex frameMutex;
+    std::condition_variable frameChanged;
+    struct FrameSlot
+    {
+        const VSFrame* frame;
+        bool ready;
+    };
+    FrameSlot* reorderFrames = nullptr;
+    int reorderCapacity = 0;
+    int totalFrames {0};
+    int parallelRequests {1};
+    int nextRequest {0};
+    int requestsInFlight {0};
+    bool asyncFailed {false};
+    bool stopped {false};
 
     void load_vs();
+    bool cancelled() const { return isCancelled && isCancelled(); }
+    bool requestNextFrame();
+    static void VS_CC frameDoneCallback(void*, const VSFrame*, int, VSNode*, const char*);
 
+    string_t libname = nullptr;
+    void vs_open();
     #if _WIN32
-        string_t libname = L"vsscript";
         wchar_t libname_buffer[BUFFER_SIZE];
-        void vs_open() { vss_library = LoadLibraryW(libname); }
         void vs_close() { FreeLibrary(vss_library); vss_library = nullptr; }
         func_t vs_address(LPCSTR func) { return GetProcAddress(vss_library, func); }
     #else
-        #ifdef __MACH__
-            string_t libname = "libvapoursynth-script.dylib";
-        #else
-            string_t libname = "libvapoursynth-script.so";
-        #endif
         char libname_buffer[BUFFER_SIZE];
-        void vs_open() { vss_library = dlopen(libname, RTLD_GLOBAL | RTLD_LAZY | RTLD_NOW); }
         void vs_close() { dlclose(vss_library); vss_library = nullptr; }
         func_t vs_address(const char * func) { return dlsym(vss_library, func); }
     #endif
@@ -145,11 +118,12 @@ public:
 
     void release();
 
-    bool isEof() const { return nextFrame >= vpyCallbackData.totalFrames; }
+    bool isEof() const { return nextFrame >= totalFrames; }
 
     bool isFail() { return vpyFailed; }
 
     void startReader();
+    void stopReader();
 
     bool readPicture(x265_picture&);
 

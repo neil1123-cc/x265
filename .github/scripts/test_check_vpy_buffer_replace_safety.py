@@ -11,10 +11,11 @@ CHECKER = Path(__file__).with_name('check_vpy_buffer_replace_safety.py')
 NORMALIZED_PROBES = (
     'VPYInput::load_vs must guard VapourSynth API discovery before clearing vpyFailed',
     'VPYInput::VPYInput must sanitize evaluateFile error text before logging script-load failures',
-    'frameDoneCallback must publish async frame completion before handling null-frame failure',
-    'VPYInput::release must drain reorderMap under lock and clear frame0 before freeing it',
-    'VPYInput::readPicture must wait on reorderMap entries, fail fast on null frames, and clear frame0 before freeing',
+    'frameDoneCallback must publish the result, complete the request, and notify while holding the frame lock',
+    'VPYInput::~VPYInput must drain pending callbacks before freeing input resources',
+    'VPYInput::readPicture must wait for the next slot, fail on null frames, and advance under the frame lock',
 )
+CONSTANT_FORMAT_GUARD = 'if (format.colorFamily == cfUndefined || vi->width <= 0 || vi->height <= 0)'
 
 
 def write_targets(root, contents):
@@ -49,7 +50,12 @@ def valid_cpp_text():
     return '\n'.join((
         'void VPYInput::load_vs()',
         '{',
-        '    vpyCallbackData.vsapi = vsapi = vss_func.getVSApi2(VAPOURSYNTH_API_VERSION);',
+        '    if (!getScriptAPI)',
+        '        return;',
+        '    vssapi = getScriptAPI(VS_MAKE_VERSION(4, 1));',
+        '    if (!vssapi)',
+        '        return;',
+        '    vsapi = vssapi->getVSAPI(VS_MAKE_VERSION(4, 0));',
         '    if(!vsapi)',
         '    {',
         '        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth API\\n");',
@@ -59,29 +65,49 @@ def valid_cpp_text():
         '}',
         'VPYInput::VPYInput(InputFileInfo& info)',
         '{',
-        '    if(vss_func.evaluateFile(&script, real_filename, efSetWorkingDir))',
+        '    if (cancelled())',
         '    {',
-        '        const char* scriptError = vss_func.getError(script);',
+        '        vpyFailed = true;',
+        '        return;',
+        '    }',
+        '    load_vs();',
+        '    if (vpyFailed || cancelled())',
+        '        return;',
+        '    script = vssapi->createScript(nullptr);',
+        '    if (cancelled() || !script)',
+        '        return;',
+        '    vssapi->evalSetWorkingDir(script, 1);',
+        '    const int scriptResult = vssapi->evaluateFile(script, real_filename);',
+        '    if (cancelled())',
+        '    {',
+        '        vpyFailed = true;',
+        '        return;',
+        '    }',
+        '    if (scriptResult)',
+        '    {',
+        '        const char* scriptError = vssapi->getError(script);',
         '        general_log(nullptr, "vpy", X265_LOG_ERROR, "Can\'t evaluate script: %s\\n", scriptError ? scriptError : "unknown VapourSynth script error");',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    node = vss_func.getOutput(script, 0);',
-        '    VSCore* core = vss_func.getCore(script);',
+        '    node = vssapi->getOutputNode(script, 0);',
+        '    if (cancelled())',
+        '    {',
+        '        vpyFailed = true;',
+        '        return;',
+        '    }',
+        '    if (!node || vsapi->getNodeType(node) != mtVideo)',
+        '        return;',
+        '    VSCore* core = vssapi->getCore(script);',
         '    if(!core)',
         '    {',
         '        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth core\\n");',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    const VSCoreInfo* core_info = vsapi->getCoreInfo(core);',
-        '    if(!core_info)',
-        '    {',
-        '        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to query VapourSynth core info\\n");',
-        '        vpyFailed = true;',
-        '        return;',
-        '    }',
-        '    vpyCallbackData.parallelRequests = core_info->numThreads;',
+        '    VSCoreInfo coreInfo{};',
+        '    vsapi->getCoreInfo(core, &coreInfo);',
+        '    parallelRequests = (std::max)(1, coreInfo.numThreads);',
         '    const VSVideoInfo* vi = vsapi->getVideoInfo(node);',
         '    if(!vi)',
         '    {',
@@ -89,60 +115,85 @@ def valid_cpp_text():
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    if(!isConstantFormat(vi))',
+        '    const VSVideoFormat& format = vi->format;',
+        f'    {CONSTANT_FORMAT_GUARD}',
         '    {',
         '        general_log(nullptr, "vpy", X265_LOG_ERROR, "only constant video formats are supported\\n");',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    if(!vi->format)',
+        '    frame0 = vsapi->getFrame(nextFrame, node, errbuf, sizeof(errbuf));',
+        '    if (cancelled())',
         '    {',
-        '        general_log(nullptr, "vpy", X265_LOG_ERROR, "VapourSynth returned a null video format\\n");',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    frame0 = vsapi->getFrame(nextFrame, node, errbuf, sizeof(errbuf));',
         '    if(!frame0)',
         '    {',
         '        general_log(nullptr, "vpy", X265_LOG_ERROR, "%s occurred while getting frame 0\\n", errbuf);',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    const VSMap* frameProps0 = vsapi->getFramePropsRO(frame0);',
+        '    const VSMap* frameProps0 = vsapi->getFramePropertiesRO(frame0);',
         '    if(!frameProps0)',
         '    {',
         '        general_log(nullptr, "vpy", X265_LOG_ERROR, "failed to get VapourSynth frame properties for frame 0\\n");',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    info.sarWidth = vsapi->propNumElements(frameProps0, "_SARNum") > 0 ? vsapi->propGetInt(frameProps0, "_SARNum", 0, nullptr) : 0;',
-        '    info.depth = vi->format->bitsPerSample;',
-        '    const char* pixelType = vi->format->name ? vi->format->name : "unknown";',
+        '    info.sarWidth = vsapi->mapNumElements(frameProps0, "_SARNum") > 0 ? vsapi->mapGetInt(frameProps0, "_SARNum", 0, nullptr) : 0;',
+        '    info.depth = format.bitsPerSample;',
         '    bool supportedFormat = false;',
         '    supportedFormat = true;',
         '    if (!supportedFormat)',
         '    {',
-        '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n", pixelType);',
+        '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n",',
+        '                    vsapi->getVideoFormatName(&format, pixelType) ? pixelType : "unknown");',
         '        vpyFailed = true;',
         '        return;',
         '    }',
-        '    vpyCallbackData.reorderMap[nextFrame] = frame0;',
-        '    ++vpyCallbackData.completedFrames;',
+        '    reorderFrames = new (std::nothrow) FrameSlot[capacity]{};',
+        '    reorderFrames[nextFrame % reorderCapacity] = {frame0, true};',
+        '    nextRequest = nextFrame + 1;',
         '    _info = info;',
         '}',
-        'static void frameDoneCallback(void* userData, const VSFrameRef* f, const int n, VSNodeRef* node, const char*)',
+        'void VS_CC VPYInput::frameDoneCallback(void* userData, const VSFrame* frame, int n, VSNode*, const char*)',
         '{',
-        '    std::lock_guard<std::mutex> lock(vpyCallbackData->reorderMapMutex);',
-        '    vpyCallbackData->reorderMap[n] = f;',
-        '    ++vpyCallbackData->completedFrames;',
-        '    if(!f)',
+        '    auto* input = static_cast<VPYInput*>(userData);',
+        '    std::lock_guard<std::mutex> lock(input->frameMutex);',
+        '    if (!frame && !input->stopped && !input->cancelled())',
+        '        input->asyncFailed = true;',
+        '    input->reorderFrames[n % input->reorderCapacity] = {frame, true};',
+        '    --input->requestsInFlight;',
+        '    input->frameChanged.notify_all();',
+        '}',
+        'bool VPYInput::requestNextFrame()',
+        '{',
+        '    int n;',
         '    {',
-        '        vpyCallbackData->isRunning = false;',
-        '        return;',
+        '        std::lock_guard<std::mutex> lock(frameMutex);',
+        '        if (stopped || asyncFailed || cancelled() || nextRequest >= totalFrames ||',
+        '            nextRequest - nextFrame >= reorderCapacity)',
+        '            return false;',
+        '        n = nextRequest++;',
+        '        ++requestsInFlight;',
         '    }',
+        '    vsapi->getFrameAsync(n, node, frameDoneCallback, this);',
+        '    return true;',
         '}',
         'VPYInput::~VPYInput()',
         '{',
+        '    {',
+        '        std::unique_lock<std::mutex> lock(frameMutex);',
+        '        stopped = true;',
+        '        frameChanged.notify_all();',
+        '        frameChanged.wait(lock, [this] { return requestsInFlight == 0; });',
+        '    }',
+        '    for (int i = 0; i < reorderCapacity; ++i)',
+        '        if (reorderFrames[i].frame)',
+        '            vsapi->freeFrame(reorderFrames[i].frame);',
+        '    delete[] reorderFrames;',
+        '    X265_FREE(frame_buffer);',
         '    if(frame0 && vsapi)',
         '    {',
         '        vsapi->freeFrame(frame0);',
@@ -153,46 +204,46 @@ def valid_cpp_text():
         '        vsapi->freeNode(node);',
         '        node = nullptr;',
         '    }',
-        '    if (vss_func.freeScript)',
-        '        vss_func.freeScript(script);',
+        '    if (script)',
+        '        vssapi->freeScript(script);',
         '    script = nullptr;',
-        '    if (vss_func.finalize)',
-        '        vss_func.finalize();',
+        '    if(vss_library)',
+        '        vs_close();',
         '}',
         'void VPYInput::startReader()',
         '{',
-        '    const int intitalRequestSize = std::min<int>(vpyCallbackData.parallelRequests, vpyCallbackData.totalFrames - requestStart);',
+        '    if (vpyFailed || cancelled())',
+        '        return;',
+        '    for (int i = 0; i < parallelRequests && requestNextFrame(); ++i)',
+        '    {}',
+        '}',
+        'void VPYInput::stopReader()',
+        '{',
+        '    std::lock_guard<std::mutex> lock(frameMutex);',
+        '    stopped = true;',
+        '    frameChanged.notify_all();',
         '}',
         'void VPYInput::release()',
         '{',
-        '    std::lock_guard<std::mutex> lock(vpyCallbackData.reorderMapMutex);',
-        '    auto currentFrameItr = vpyCallbackData.reorderMap.find(frame);',
-        '    currentFrame = currentFrameItr->second;',
-        '    vpyCallbackData.reorderMap.erase(currentFrameItr);',
-        '    if (currentFrame == frame0)',
-        '        frame0 = nullptr;',
-        '    vsapi->freeFrame(currentFrame);',
+        '    delete this;',
         '}',
         'bool VPYInput::readPicture(x265_picture& pic)',
         '{',
-        '    if(nextFrame >= vpyCallbackData.totalFrames)',
+        '    if (vpyFailed || cancelled() || isEof())',
         '        return false;',
-        '    while (true)',
         '    {',
-        '        std::lock_guard<std::mutex> lock(vpyCallbackData.reorderMapMutex);',
-        '        auto currentFrameItr = vpyCallbackData.reorderMap.find(nextFrame);',
-        '        if (currentFrameItr != vpyCallbackData.reorderMap.end())',
-        '        {',
-        '            currentFrame = currentFrameItr->second;',
-        '            vpyCallbackData.reorderMap.erase(currentFrameItr);',
-        '            break;',
-        '        }',
+        '        std::unique_lock<std::mutex> lock(frameMutex);',
+        '        FrameSlot& slot = reorderFrames[nextFrame % reorderCapacity];',
+        '        frameChanged.wait(lock, [this, &slot] { return stopped || cancelled() || slot.ready; });',
+        '        if (stopped || cancelled())',
+        '            return false;',
+        '        currentFrame = slot.frame;',
+        '        slot = {};',
         '    }',
-        '    ++vpyCallbackData.outputFrames;',
         '    if(!currentFrame)',
         '    {',
         '        vpyFailed = true;',
-        '        vpyCallbackData.isRunning = false;',
+        '        stopReader();',
         '        return false;',
         '    }',
         '    if (requiredFrameSize > frame_size || frame_buffer == nullptr)',
@@ -204,18 +255,24 @@ def valid_cpp_text():
         '        frame_buffer = newFrameBuffer;',
         '        frame_size = requiredFrameSize;',
         '    }',
-        '    if (currentFrame == frame0)',
-        '        frame0 = nullptr;',
         '    vsapi->freeFrame(currentFrame);',
+        '    {',
+        '        std::lock_guard<std::mutex> lock(frameMutex);',
+        '        ++nextFrame;',
+        '    }',
+        '    requestNextFrame();',
         '}',
     )) + '\n'
 
 
 def valid_header_text():
     return '\n'.join((
+        '#include <condition_variable>',
         '#include <mutex>',
-        'std::mutex reorderMapMutex;',
-        'bool isEof() const { return nextFrame >= vpyCallbackData.totalFrames; }',
+        'std::mutex frameMutex;',
+        'std::condition_variable frameChanged;',
+        'int requestsInFlight {0};',
+        'bool isEof() const { return nextFrame >= totalFrames; }',
     )) + '\n'
 
 
@@ -247,11 +304,15 @@ def main():
         write_targets(
             root,
             {
-                'source/input/vpy.cpp': valid_cpp_text().replace('while (true)\n', 'while (!!!vpyCallbackData.reorderMap[nextFrame])\n', 1),
+                'source/input/vpy.cpp': valid_cpp_text().replace(
+                    'frameChanged.wait(lock, [this, &slot] { return stopped || cancelled() || slot.ready; });',
+                    'while (!!!reorderMap[nextFrame]) {}',
+                    1,
+                ),
                 'source/input/vpy.h': valid_header_text(),
             },
         )
-        expect_fail(run_checker(root), 'forbidden VPY buffer replace safety regression: while (!!!vpyCallbackData.reorderMap[nextFrame])')
+        expect_fail(run_checker(root), 'forbidden VPY buffer replace safety regression: while (!!!reorderMap[nextFrame])')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -262,7 +323,7 @@ def main():
                     '    if(!currentFrame)\n'
                     '    {\n'
                     '        vpyFailed = true;\n'
-                    '        vpyCallbackData.isRunning = false;\n'
+                    '        stopReader();\n'
                     '        return false;\n'
                     '    }\n',
                     '',
@@ -278,8 +339,8 @@ def main():
         write_targets(
             root,
             {
-                'source/input/vpy.cpp': valid_cpp_text().replace('#include <mutex>\n', '', 1),
-                'source/input/vpy.h': 'std::mutex reorderMapMutex;\n',
+                'source/input/vpy.cpp': valid_cpp_text(),
+                'source/input/vpy.h': valid_header_text().replace('#include <mutex>\n', '', 1),
             },
         )
         expect_fail(run_checker(root), 'missing VPY async frame header guardrail: #include <mutex>')
@@ -290,13 +351,13 @@ def main():
             root,
             {
                 'source/input/vpy.cpp': valid_cpp_text().replace(
-                    '    if (vss_func.freeScript)\n'
-                    '        vss_func.freeScript(script);\n'
+                    '    if (script)\n'
+                    '        vssapi->freeScript(script);\n'
                     '    script = nullptr;\n'
-                    '    if (vss_func.finalize)\n'
-                    '        vss_func.finalize();\n',
-                    '    vss_func.freeScript(script);\n'
-                    '    vss_func.finalize();\n',
+                    '    if(vss_library)\n'
+                    '        vs_close();\n',
+                    '    vssapi->freeScript(script);\n'
+                    '    vs_close();\n',
                     1,
                 ),
                 'source/input/vpy.h': valid_header_text(),
@@ -349,9 +410,9 @@ def main():
             root,
             {
                 'source/input/vpy.cpp': valid_cpp_text().replace(
-                    '    if(!vi->format)\n'
+                    f'    {CONSTANT_FORMAT_GUARD}\n'
                     '    {\n'
-                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "VapourSynth returned a null video format\\n");\n'
+                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "only constant video formats are supported\\n");\n'
                     '        vpyFailed = true;\n'
                     '        return;\n'
                     '    }\n',
@@ -361,7 +422,7 @@ def main():
                 'source/input/vpy.h': valid_header_text(),
             },
         )
-        expect_fail(run_checker(root), 'missing VPY async frame guardrail: if(!vi->format)')
+        expect_fail(run_checker(root), f'missing VPY async frame guardrail: {CONSTANT_FORMAT_GUARD}')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -369,13 +430,13 @@ def main():
             root,
             {
                 'source/input/vpy.cpp': valid_cpp_text().replace(
-                    '    if(!isConstantFormat(vi))\n'
+                    f'    {CONSTANT_FORMAT_GUARD}\n'
                     '    {\n'
                     '        general_log(nullptr, "vpy", X265_LOG_ERROR, "only constant video formats are supported\\n");\n'
                     '        vpyFailed = true;\n'
                     '        return;\n'
                     '    }\n',
-                    '    if(!isConstantFormat(vi))\n'
+                    f'    {CONSTANT_FORMAT_GUARD}\n'
                     '    {\n'
                     '        general_log(nullptr, "vpy", X265_LOG_ERROR, "only constant video formats are supported\\n");\n'
                     '        vpyFailed = true;\n'
@@ -393,14 +454,14 @@ def main():
             root,
             {
                 'source/input/vpy.cpp': valid_cpp_text().replace(
-                    '        const char* scriptError = vss_func.getError(script);\n',
+                    '        const char* scriptError = vssapi->getError(script);\n',
                     '',
                     1,
                 ),
                 'source/input/vpy.h': valid_header_text(),
             },
         )
-        expect_fail(run_checker(root), 'missing VPY async frame guardrail: const char* scriptError = vss_func.getError(script);')
+        expect_fail(run_checker(root), 'missing VPY async frame guardrail: const char* scriptError = vssapi->getError(script);')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -408,11 +469,14 @@ def main():
             root,
             {
                 'source/input/vpy.cpp': valid_cpp_text().replace(
+                    '        const char* scriptError = vssapi->getError(script);\n'
+                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "Can\'t evaluate script: %s\\n", scriptError ? scriptError : "unknown VapourSynth script error");\n'
                     '        vpyFailed = true;\n'
                     '        return;\n',
+                    '        const char* scriptError = vssapi->getError(script);\n'
+                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "Can\'t evaluate script: %s\\n", scriptError ? scriptError : "unknown VapourSynth script error");\n'
                     '        vpyFailed = true;\n'
-                    '        vss_func.freeScript(script);\n'
-                    '        vss_func.finalize();\n'
+                    '        vssapi->freeScript(script);\n'
                     '        return;\n',
                     1,
                 ),
@@ -447,26 +511,28 @@ def main():
             root,
             {
                 'source/input/vpy.cpp': valid_cpp_text().replace(
-                    '    const char* pixelType = vi->format->name ? vi->format->name : "unknown";\n'
                     '    bool supportedFormat = false;\n'
                     '    supportedFormat = true;\n'
                     '    if (!supportedFormat)\n'
                     '    {\n'
-                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n", pixelType);\n'
+                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n",\n'
+                    '                    vsapi->getVideoFormatName(&format, pixelType) ? pixelType : "unknown");\n'
                     '        vpyFailed = true;\n'
                     '        return;\n'
                     '    }\n'
-                    '    vpyCallbackData.reorderMap[nextFrame] = frame0;\n'
-                    '    ++vpyCallbackData.completedFrames;\n'
+                    '    reorderFrames = new (std::nothrow) FrameSlot[capacity]{};\n'
+                    '    reorderFrames[nextFrame % reorderCapacity] = {frame0, true};\n'
+                    '    nextRequest = nextFrame + 1;\n'
                     '    _info = info;\n',
-                    '    vpyCallbackData.reorderMap[nextFrame] = frame0;\n'
-                    '    ++vpyCallbackData.completedFrames;\n'
-                    '    const char* pixelType = vi->format->name ? vi->format->name : "unknown";\n'
+                    '    reorderFrames = new (std::nothrow) FrameSlot[capacity]{};\n'
+                    '    reorderFrames[nextFrame % reorderCapacity] = {frame0, true};\n'
+                    '    nextRequest = nextFrame + 1;\n'
                     '    bool supportedFormat = false;\n'
                     '    supportedFormat = true;\n'
                     '    if (!supportedFormat)\n'
                     '    {\n'
-                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n", pixelType);\n'
+                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n",\n'
+                    '                    vsapi->getVideoFormatName(&format, pixelType) ? pixelType : "unknown");\n'
                     '        vpyFailed = true;\n'
                     '        return;\n'
                     '    }\n'
@@ -486,7 +552,8 @@ def main():
                 'source/input/vpy.cpp': valid_cpp_text().replace(
                     '    if (!supportedFormat)\n'
                     '    {\n'
-                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n", pixelType);\n'
+                    '        general_log(nullptr, "vpy", X265_LOG_ERROR, "not supported pixel type: %s\\n",\n'
+                    '                    vsapi->getVideoFormatName(&format, pixelType) ? pixelType : "unknown");\n'
                     '        vpyFailed = true;\n'
                     '        return;\n'
                     '    }\n',
@@ -497,6 +564,28 @@ def main():
             },
         )
         expect_fail(run_checker(root), 'missing VPY async frame guardrail: if (!supportedFormat)')
+
+    async_regressions = (
+        ('input->frameChanged.notify_all();', '',
+         NORMALIZED_PROBES[2]),
+        ('        ++requestsInFlight;\n    }', '    }\n    ++requestsInFlight;',
+         'VPYInput::requestNextFrame must reserve a request under the frame lock before dispatch'),
+        ('frameChanged.wait(lock, [this] { return requestsInFlight == 0; });', '',
+         NORMALIZED_PROBES[3]),
+        ('return stopped || cancelled() || slot.ready;',
+         'return slot.ready;', NORMALIZED_PROBES[4]),
+    )
+    for before, after, diagnostic in async_regressions:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_targets(
+                root,
+                {
+                    'source/input/vpy.cpp': valid_cpp_text().replace(before, after, 1),
+                    'source/input/vpy.h': valid_header_text(),
+                },
+            )
+            expect_fail(run_checker(root), diagnostic)
 
     print('VPY buffer replace safety tests passed')
 

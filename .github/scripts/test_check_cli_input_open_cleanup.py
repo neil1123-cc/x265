@@ -37,7 +37,7 @@ def expect_fail(result, expected):
 
 
 PASS_SOURCE = '\n'.join((
-    'if (!this->input[i] || this->input[i]->isFail())',
+    'if (!this->input[i] || this->input[i]->isFail() || AbrEncoder::isInterrupted())',
     '{',
     '    for (int releaseIdx = 0; releaseIdx <= i; releaseIdx++)',
     '    {',
@@ -64,7 +64,7 @@ def main():
             root,
             {
                 'source/x265cli.cpp': '\n'.join((
-                    'if (!this->input[i] || this->input[i]->isFail())',
+                    'if (!this->input[i] || this->input[i]->isFail() || AbrEncoder::isInterrupted())',
                     '{',
                     '    return true;',
                     '}',
@@ -79,7 +79,7 @@ def main():
             root,
             {
                 'source/x265cli.cpp': '\n'.join((
-                    'if (!this->input[i] || this->input[i]->isFail())',
+                    'if (!this->input[i] || this->input[i]->isFail() || AbrEncoder::isInterrupted())',
                     '{',
                     '    if (this->input[releaseIdx])',
                     '    {',
@@ -94,6 +94,18 @@ def main():
                 )) + '\n',
             },
         )
+        expect_fail(run_checker(root), 'CLI input open failure must release already-opened inputs before returning')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_targets(root, {'source/x265cli.cpp': PASS_SOURCE.replace(
+            ' || AbrEncoder::isInterrupted()', '')})
+        expect_fail(run_checker(root), 'missing CLI input open cleanup guardrail')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_targets(root, {'source/x265cli.cpp': PASS_SOURCE.replace(
+            '{\n', '{\n    return true;\n', 1)})
         expect_fail(run_checker(root), 'CLI input open failure must release already-opened inputs before returning')
 
     print('CLI input open cleanup tests passed')

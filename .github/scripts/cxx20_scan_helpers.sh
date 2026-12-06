@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cxx20_common_check_args=(
+  --require-exception-cleanup
   --forbidden-flag-substring=-Wno-deprecated
   --forbidden-flag-substring=-Wno-error=deprecated
   --forbidden-flag-substring=-Wno-deprecated-declarations

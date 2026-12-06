@@ -19,7 +19,7 @@ REQUIRED_SNIPPETS = (
     'if (!ret)',
     'abrEnc = new AbrEncoder(cliopt, numEncodes, ret);',
     'if (abrEnc)',
-    'abrEnc->destroy();',
+    'abrEnc->destroy(ret);',
     'delete abrEnc;',
 )
 REGION_START = 'AbrEncoder* abrEnc = nullptr;'
@@ -72,7 +72,7 @@ def check_repo(repo_root):
                 'abrEnc = new AbrEncoder(cliopt, numEncodes, ret);',
                 'cleanup:',
                 'if (abrEnc)',
-                'abrEnc->destroy();',
+                'abrEnc->destroy(ret);',
                 'delete abrEnc;',
             ),
         ):

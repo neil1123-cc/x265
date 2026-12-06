@@ -26,6 +26,7 @@
 #endif
 
 #include "x265cli.h"
+#include "abrEncApp.h"
 #include "svt.h"
 
 #include <algorithm>
@@ -767,6 +768,8 @@ namespace X265_NS {
             std::free(argString);
         if (stringPool)
             std::free(stringPool);
+        argString = nullptr;
+        stringPool = nullptr;
 
         for (int i = 0; i < MAX_VIEWS; i++)
         {
@@ -1511,6 +1514,7 @@ namespace X265_NS {
         for (int i = 0; i < viewCount; i++)
         {
             info[i].filename = inputfn[i];
+            info[i].isCancelled = AbrEncoder::isInterrupted;
             info[i].depth = inputBitDepth;
             info[i].csp = param->internalCsp;
             info[i].width = param->sourceWidth;
@@ -1525,7 +1529,7 @@ namespace X265_NS {
             getParamAspectRatio(param, info[i].sarWidth, info[i].sarHeight);
 
             this->input[i] = InputFile::open(info[i], this->bForceY4m, param->numScalableLayers > 1, param->format);
-            if (!this->input[i] || this->input[i]->isFail())
+            if (!this->input[i] || this->input[i]->isFail() || AbrEncoder::isInterrupted())
             {
                 x265_log_file(param, X265_LOG_ERROR, "unable to open input file <%s>\n", inputfn[i]);
                 for (int releaseIdx = 0; releaseIdx <= i; releaseIdx++)

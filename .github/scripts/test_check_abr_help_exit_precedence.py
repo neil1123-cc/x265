@@ -66,7 +66,7 @@ def main():
                 'source/x265.cpp': '\n'.join((
                     'int main(int argc, char **argv)',
                     '{',
-                    'bool isCliExitRequest = hasCliExitRequest(argc, argv);',
+                    'bool isCliExitRequest = ret >= 0 || hasCliExitRequest(argc, argv);',
                     'bool isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);',
                     'else if (cliopt[0].parseExitCode >= 0)',
                     '    ret = cliopt[0].parseExitCode;',
@@ -129,7 +129,7 @@ def main():
                 'source/x265.cpp': '\n'.join((
                     'int main(int argc, char **argv)',
                     '{',
-                    'bool isCliExitRequest = hasCliExitRequest(argc, argv);',
+                    'bool isCliExitRequest = ret >= 0 || hasCliExitRequest(argc, argv);',
                     'bool isAbrLadder = checkAbrLadder(argc, argv, &abrConfig);',
                     'else if (cliopt[0].parseExitCode >= 0)',
                     '    ret = cliopt[0].parseExitCode;',

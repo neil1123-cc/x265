@@ -392,6 +392,30 @@ def entry_missing_required_flag(entry, flag):
     return any(flag not in tokens for tokens in entry_effective_token_groups(entry))
 
 
+def needs_exception_cleanup(entry):
+    path = normalized_entry_file_path(entry)
+    return any(path_suffix_matches(path, 'source/' + name) for name in (
+        'x265.cpp', 'x265cli.cpp', 'abrEncApp.cpp', 'encoder/api.cpp',
+        'encoder/encoder.cpp', 'encoder/frameencoder.cpp', 'encoder/threadedme.cpp',
+        'encoder/ratecontrol.cpp', 'common/threadpool.cpp', 'test/outputstagingharness.cpp',
+        'output/staging.cpp', 'output/reader.cpp', 'output/gop.cpp',
+        'output/output.cpp', 'filters/filters.cpp', 'input/input.cpp',
+    ))
+
+
+def entry_has_exception_cleanup(entry):
+    for tokens in entry_effective_token_groups(entry):
+        enabled = False
+        for token in tokens:
+            if token in ('-fexceptions', '-fno-exceptions'):
+                enabled = token == '-fexceptions'
+            elif token.lower().startswith('/eh'):
+                enabled = token.lower() in ('/ehsc', '/ehs', '/eha')
+        if not enabled:
+            return False
+    return True
+
+
 def entry_missing_required_flag_prefix(entry, flag_prefix):
     return any(not any(token.startswith(flag_prefix) for token in tokens) for tokens in entry_effective_token_groups(entry))
 
@@ -454,6 +478,7 @@ def main():
     parser.add_argument('--required-file-flag', action='append', default=[], metavar='FILE_SUBSTRING=FLAG')
     parser.add_argument('--forbidden-file-flag', action='append', default=[], metavar='FILE_SUBSTRING=FLAG')
     parser.add_argument('--min-cpp-commands', type=int)
+    parser.add_argument('--require-exception-cleanup', action='store_true')
     args = parser.parse_args()
 
     commands_path = args.build_dir / 'compile_commands.json'
@@ -486,6 +511,10 @@ def main():
     cpp = [entry for entry in commands if is_cpp_entry(entry)]
     if not cpp:
         fail(f'no C++ compile commands: {commands_path}')
+    if args.require_exception_cleanup:
+        for entry in cpp:
+            if needs_exception_cleanup(entry) and not entry_has_exception_cleanup(entry):
+                fail('exception cleanup requires enabled C++ unwinding', entry['file'], entry_command_text(entry))
 
     source_mismatches = []
     for entry in cpp:

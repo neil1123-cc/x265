@@ -32,18 +32,10 @@
 
 #define ENABLE_THREADING 1
 
-#if _WIN32
-#define strncasecmp _strnicmp
-#include <io.h>
-#include <fcntl.h>
-#if defined(_MSC_VER)
-#pragma warning(disable: 4996) // POSIX setmode and fileno deprecated
-#endif
-#endif
-
 using namespace X265_NS;
 static const char header[] = {'F','R','A','M','E'};
 Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
+    : frameLimit(info.encodeToFrame)
 {
     for (int i = 0; i < QUEUE_SIZE; i++)
         buf[i] = nullptr;
@@ -61,16 +53,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
     depth = info.depth;
     framesize = 0;
 
-    ifs = nullptr;
-    if (!std::strcmp(info.filename, "-"))
-    {
-        ifs = stdin;
-#if _WIN32
-        setmode(fileno(stdin), O_BINARY);
-#endif
-    }
-    else
-        ifs = x265_fopen(info.filename, "rb");
+    ifs = stream.open(info);
     if (ifs && !std::ferror(ifs) && parseHeader())
     {
         if (format == 1) width /= 2;
@@ -135,11 +118,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
     info.frameCount = -1;
     size_t estFrameSize = framesize + sizeof(header) + 1; /* assume basic FRAME\n headers */
     /* try to estimate frame count, if this is not stdin */
-#if _WIN32
-    if (ifs != stdin && strncasecmp(info.filename, "\\\\.\\pipe\\", 9))
-#else
-    if (ifs != stdin)
-#endif
+    if (ifs != stdin && !stream.isPipe())
     {
         int64_t cur = ftello(ifs);
         if (cur >= 0)
@@ -167,11 +146,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
     }
     if (info.skipFrames)
     {
-#if _WIN32
-        if (ifs != stdin && strncasecmp(info.filename, "\\\\.\\pipe\\", 9))
-#else
-        if (ifs != stdin)
-#endif
+        if (ifs != stdin && !stream.isPipe())
         {
             if ((uint64_t)estFrameSize > (uint64_t)INT64_MAX / (uint64_t)info.skipFrames)
             {
@@ -189,19 +164,29 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
         else
             for (int i = 0; i < info.skipFrames; i++)
             {
-                size_t skipHeaderBytes = std::fread(buf[0], 1, estFrameSize - framesize, ifs);
+                size_t skipHeaderBytes = stream.read(buf[0], estFrameSize - framesize);
+                if (stream.cancelled())
+                {
+                    threadActive.store(false);
+                    break;
+                }
                 if (skipHeaderBytes != estFrameSize - framesize)
                 {
-                    x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "y4m: skip frame header truncated\n" : "y4m: skip frame header read failed\n");
+                    x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "y4m: skip frame header truncated\n" : "y4m: skip frame header read failed\n");
                     failed.store(true);
                     threadActive.store(false);
                     break;
                 }
 
-                size_t skipFrameBytes = std::fread(buf[0], 1, framesize, ifs);
+                size_t skipFrameBytes = stream.read(buf[0], framesize);
+                if (stream.cancelled())
+                {
+                    threadActive.store(false);
+                    break;
+                }
                 if (skipFrameBytes != framesize)
                 {
-                    x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "y4m: skip frame payload truncated\n" : "y4m: skip frame payload read failed\n");
+                    x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "y4m: skip frame payload truncated\n" : "y4m: skip frame payload read failed\n");
                     failed.store(true);
                     threadActive.store(false);
                     break;
@@ -227,10 +212,17 @@ Y4MInput::~Y4MInput()
 
 void Y4MInput::release()
 {
-    threadActive.store(false);
-    readCount.poke();
+    stopReader();
     stop();
     delete this;
+}
+
+void Y4MInput::stopReader()
+{
+    stream.stop();
+    threadActive.store(false);
+    readCount.poke();
+    writeCount.poke();
 }
 
 bool Y4MInput::parseHeader()
@@ -260,19 +252,19 @@ bool Y4MInput::parseHeader()
     int d = 0;
     int c;
     bool headerValid = true;
-    while ((c = std::fgetc(ifs)) != EOF)
+    while ((c = stream.get()) != EOF)
     {
         // Skip Y4MPEG string
         while ((c != EOF) && (c != ' ') && (c != '\n'))
-            c = std::fgetc(ifs);
+            c = stream.get();
         while (c == ' ')
         {
             // read parameter identifier
-            switch (std::fgetc(ifs))
+            switch (stream.get())
             {
             case 'W':
                 width = 0;
-                while ((c = std::fgetc(ifs)) != EOF)
+                while ((c = stream.get()) != EOF)
                 {
                     if (c == ' ' || c == '\n')
                         break;
@@ -282,7 +274,7 @@ bool Y4MInput::parseHeader()
                 break;
             case 'H':
                 height = 0;
-                while ((c = std::fgetc(ifs)) != EOF)
+                while ((c = stream.get()) != EOF)
                 {
                     if (c == ' ' || c == '\n')
                         break;
@@ -294,12 +286,12 @@ bool Y4MInput::parseHeader()
             case 'F':
                 rateNum = 0;
                 rateDenom = 0;
-                while ((c = std::fgetc(ifs)) != EOF)
+                while ((c = stream.get()) != EOF)
                 {
                     if (c == '.')
                     {
                         rateDenom = 1;
-                        while ((c = std::fgetc(ifs)) != EOF)
+                        while ((c = stream.get()) != EOF)
                         {
                             if (c == ' ' || c == '\n')
                                 break;
@@ -314,7 +306,7 @@ bool Y4MInput::parseHeader()
                     }
                     else if (c == ':')
                     {
-                        while ((c = std::fgetc(ifs)) != EOF)
+                        while ((c = stream.get()) != EOF)
                         {
                             if (c == ' ' || c == '\n')
                                 break;
@@ -331,11 +323,11 @@ bool Y4MInput::parseHeader()
             case 'A':
                 sarWidth = 0;
                 sarHeight = 0;
-                while ((c = std::fgetc(ifs)) != EOF)
+                while ((c = stream.get()) != EOF)
                 {
                     if (c == ':')
                     {
-                        while ((c = std::fgetc(ifs)) != EOF)
+                        while ((c = stream.get()) != EOF)
                         {
                             if (c == ' ' || c == '\n')
                                 break;
@@ -352,7 +344,7 @@ bool Y4MInput::parseHeader()
             case 'C':
                 csp = 0;
                 d = 0;
-                while ((c = std::fgetc(ifs)) != EOF)
+                while ((c = stream.get()) != EOF)
                 {
                     if ((c >= '0' && c <= '9') || c == 'm' || c == 'o' || c == 'n')
                     {
@@ -362,7 +354,7 @@ bool Y4MInput::parseHeader()
                     else if (c == 'p')
                     {
                         // example: C420p16
-                        while ((c = std::fgetc(ifs)) != EOF)
+                        while ((c = stream.get()) != EOF)
                         {
                             if (c <= '9' && c >= '0')
                             {
@@ -400,7 +392,7 @@ bool Y4MInput::parseHeader()
                     depth = d;
                 break;
             default:
-                while ((c = std::fgetc(ifs)) != EOF)
+                while ((c = stream.get()) != EOF)
                 {
                     // consume this unsupported configuration word
                     if (c == ' ' || c == '\n')
@@ -414,6 +406,13 @@ bool Y4MInput::parseHeader()
             break;
     }
 
+    if (stream.cancelled())
+        return false;
+    if (c != '\n')
+    {
+        x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "y4m: stream header truncated\n" : "y4m: stream header read failed\n");
+        return false;
+    }
     if (!headerValid)
     {
         x265_log(nullptr, X265_LOG_ERROR, "y4m: header value exceeds supported range\n");
@@ -457,10 +456,12 @@ void Y4MInput::threadMain()
 }
 bool Y4MInput::populateFrameQueue()
 {
-    if (!ifs || std::ferror(ifs))
+    if (!ifs)
         return false;
     /* wait for room in the ring buffer before starting the next read */
     int written = writeCount.get();
+    if (frameLimit && written >= frameLimit)
+        return false;
     int read = readCount.get();
     while (threadActive.load() && written - read > QUEUE_SIZE - 2)
         read = readCount.waitForChange(read, [this] { return !threadActive.load(); });
@@ -469,12 +470,14 @@ bool Y4MInput::populateFrameQueue()
 
     /* strip off the FRAME\n header */
     char hbuf[sizeof(header) + 1];
-    size_t headerBytes = std::fread(hbuf, 1, sizeof(hbuf), ifs);
-    if (!headerBytes && std::feof(ifs))
+    size_t headerBytes = stream.read(hbuf, sizeof(hbuf));
+    if (stream.cancelled() || (!headerBytes && stream.isEof()))
         return false;
     if (headerBytes != sizeof(hbuf) || std::memcmp(hbuf, header, sizeof(header)))
     {
-        x265_log(nullptr, X265_LOG_ERROR, "y4m: frame header missing\n");
+        const char* message = headerBytes == sizeof(hbuf) ? "y4m: frame header missing\n" :
+                              stream.isEof() ? "y4m: frame header truncated\n" : "y4m: frame header read failed\n";
+        x265_log(nullptr, X265_LOG_ERROR, "%s", message);
         failed.store(true);
         return false;
     }
@@ -482,22 +485,27 @@ bool Y4MInput::populateFrameQueue()
     int c = hbuf[sizeof(header)];
     while (c != '\n')
     {
-        if ((c = std::fgetc(ifs)) == EOF)
+        if ((c = stream.get()) == EOF)
         {
-            x265_log(nullptr, X265_LOG_ERROR, "y4m: frame header truncated\n");
+            if (stream.cancelled())
+                return false;
+            x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "y4m: frame header truncated\n" : "y4m: frame header read failed\n");
             failed.store(true);
             return false;
         }
     }
     ProfileScopeEvent(frameRead);
-    if (std::fread(buf[written % QUEUE_SIZE], framesize, 1, ifs) == 1)
+    size_t frameBytes = stream.read(buf[written % QUEUE_SIZE], framesize);
+    if (stream.cancelled())
+        return false;
+    if (frameBytes == framesize)
     {
         writeCount.incr();
         return true;
     }
     else
     {
-        x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "y4m: frame payload truncated\n" : "y4m: frame payload read failed\n");
+        x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "y4m: frame payload truncated\n" : "y4m: frame payload read failed\n");
         failed.store(true);
         return false;
     }
@@ -519,7 +527,7 @@ bool Y4MInput::readPicture(x265_picture& pic)
 
 #endif // if ENABLE_THREADING
 
-    if (read < written)
+    if (read < written && !stream.cancelled())
     {
         int pixelbytes = depth > 8 ? 2 : 1;
         pic.bitDepth = depth;

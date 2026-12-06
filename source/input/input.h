@@ -32,6 +32,8 @@
 #define MAX_FRAME_RATE 300
 
 #include "common.h"
+#include <atomic>
+#include <cstdio>
 
 namespace X265_NS {
 // private x265 namespace
@@ -55,6 +57,30 @@ struct InputFileInfo
     int skipFrames;
     int encodeToFrame;
     const char *filename;
+    bool (*isCancelled)() = nullptr;
+};
+
+class RawInputStream
+{
+    FILE* file = nullptr;
+    int pipeFd = -1;
+    bool (*isCancelled)() = nullptr;
+    std::atomic<bool> stopped{false};
+    std::atomic<bool> eof{false};
+    unsigned char buffer[4096];
+    size_t bufferPos = 0;
+    size_t bufferEnd = 0;
+
+    size_t readPipe(void* data, size_t size);
+
+public:
+    FILE* open(const InputFileInfo& info);
+    bool isPipe() const { return pipeFd >= 0; }
+    bool cancelled() const { return stopped.load() || (isCancelled && isCancelled()); }
+    bool isEof() const { return eof.load(); }
+    void stop() { stopped.store(true); }
+    size_t read(void* data, size_t size);
+    int get();
 };
 
 class InputFile
@@ -70,6 +96,8 @@ public:
     static InputFile* open(InputFileInfo& info, bool bForceY4m, bool alpha, int format);
 
     virtual void startReader() = 0;
+
+    virtual void stopReader() {}
 
     virtual void release() = 0;
 

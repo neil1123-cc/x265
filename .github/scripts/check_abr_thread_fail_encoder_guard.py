@@ -8,7 +8,7 @@ REQUIRED_SNIPPETS = (
     'if (m_encoder)',
     'api->encoder_get_stats(m_encoder, &stats, sizeof(stats));',
     'if (std::strlen(m_param->csvfn) && !b_ctrl_c)',
-    'api->encoder_close(m_encoder);',
+    'm_cliopt.api->encoder_close(m_encoder);',
 )
 
 
@@ -27,9 +27,14 @@ def check_repo(repo_root):
     fail_pos = text.find('fail:')
     guard_pos = text.find('if (m_encoder)', fail_pos)
     stats_pos = text.find('api->encoder_get_stats(m_encoder, &stats, sizeof(stats));', guard_pos)
-    close_pos = text.find('api->encoder_close(m_encoder);', stats_pos)
-    if -1 in (fail_pos, guard_pos, stats_pos, close_pos) or not (fail_pos < guard_pos < stats_pos < close_pos):
-        failures.append((TARGET.as_posix(), 0, 'PassEncoder::threadMain fail cleanup must guard m_encoder before stats/log/close'))
+    destroy_pos = text.find('void PassEncoder::destroy()', stats_pos)
+    close_guard = text.find('if (m_encoder)', destroy_pos)
+    close_pos = text.find('m_cliopt.api->encoder_close(m_encoder);', close_guard)
+    if -1 in (fail_pos, guard_pos, stats_pos, destroy_pos, close_guard, close_pos) or not (
+            fail_pos < guard_pos < stats_pos < destroy_pos < close_guard < close_pos):
+        failures.append((TARGET.as_posix(), 0, 'PassEncoder cleanup must guard stats/log and defer guarded encoder close until destroy'))
+    elif 'encoder_close(m_encoder)' in text[stats_pos:destroy_pos]:
+        failures.append((TARGET.as_posix(), 0, 'PassEncoder must keep the encoder alive until output finalization'))
 
     return failures
 

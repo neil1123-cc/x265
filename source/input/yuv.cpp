@@ -31,18 +31,10 @@
 
 #define ENABLE_THREADING 1
 
-#if _WIN32
-#define strncasecmp _strnicmp
-#include <io.h>
-#include <fcntl.h>
-#if defined(_MSC_VER)
-#pragma warning(disable: 4996) // POSIX setmode and fileno deprecated
-#endif
-#endif
-
 using namespace X265_NS;
 
 YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
+    : frameLimit(info.encodeToFrame)
 {
     for (int i = 0; i < QUEUE_SIZE; i++)
         buf[i] = nullptr;
@@ -84,15 +76,7 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
         }
         framesize += planeBytes;
     }
-    if (!std::strcmp(info.filename, "-"))
-    {
-        ifs = stdin;
-#if _WIN32
-        setmode(fileno(stdin), O_BINARY);
-#endif
-    }
-    else
-        ifs = x265_fopen(info.filename, "rb");
+    ifs = stream.open(info);
     if (ifs && !std::ferror(ifs))
         threadActive.store(true);
     else
@@ -122,11 +106,7 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
 
     info.frameCount = -1;
     /* try to estimate frame count, if this is not stdin */
-#if _WIN32
-    if (ifs != stdin && strncasecmp(info.filename, "\\\\.\\pipe\\", 9))
-#else
-    if (ifs != stdin)
-#endif
+    if (ifs != stdin && !stream.isPipe())
     {
         int64_t cur = ftello(ifs);
         if (cur >= 0)
@@ -154,11 +134,7 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
     }
     if (info.skipFrames)
     {
-#if _WIN32
-        if (ifs != stdin && strncasecmp(info.filename, "\\\\.\\pipe\\", 9))
-#else
-        if (ifs != stdin)
-#endif
+        if (ifs != stdin && !stream.isPipe())
         {
             if ((uint64_t)framesize > (uint64_t)INT64_MAX / (uint64_t)info.skipFrames)
             {
@@ -176,10 +152,15 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
         else
             for (int i = 0; i < info.skipFrames; i++)
             {
-                size_t skipFrameBytes = std::fread(buf[0], 1, framesize, ifs);
+                size_t skipFrameBytes = stream.read(buf[0], framesize);
+                if (stream.cancelled())
+                {
+                    threadActive.store(false);
+                    break;
+                }
                 if (skipFrameBytes != framesize)
                 {
-                    x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "yuv: skip frame payload truncated\n" : "yuv: skip frame payload read failed\n");
+                    x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "yuv: skip frame payload truncated\n" : "yuv: skip frame payload read failed\n");
                     failed.store(true);
                     threadActive.store(false);
                     break;
@@ -205,10 +186,17 @@ YUVInput::~YUVInput()
 
 void YUVInput::release()
 {
-    threadActive.store(false);
-    readCount.poke();
+    stopReader();
     stop();
     delete this;
+}
+
+void YUVInput::stopReader()
+{
+    stream.stop();
+    threadActive.store(false);
+    readCount.poke();
+    writeCount.poke();
 }
 
 void YUVInput::startReader()
@@ -238,18 +226,20 @@ void YUVInput::threadMain()
 }
 bool YUVInput::populateFrameQueue()
 {
-    if (!ifs || std::ferror(ifs))
+    if (!ifs)
         return false;
     /* wait for room in the ring buffer */
     int written = writeCount.get();
+    if (frameLimit && written >= frameLimit)
+        return false;
     int read = readCount.get();
     while (threadActive.load() && written - read > QUEUE_SIZE - 2)
         read = readCount.waitForChange(read, [this] { return !threadActive.load(); });
     if (!threadActive.load())
         return false;
     ProfileScopeEvent(frameRead);
-    size_t frameBytes = std::fread(buf[written % QUEUE_SIZE], 1, framesize, ifs);
-    if (!frameBytes && std::feof(ifs))
+    size_t frameBytes = stream.read(buf[written % QUEUE_SIZE], framesize);
+    if (stream.cancelled() || (!frameBytes && stream.isEof()))
         return false;
     if (frameBytes == framesize)
     {
@@ -258,7 +248,7 @@ bool YUVInput::populateFrameQueue()
     }
     else
     {
-        x265_log(nullptr, X265_LOG_ERROR, std::feof(ifs) ? "yuv: frame payload truncated\n" : "yuv: frame payload read failed\n");
+        x265_log(nullptr, X265_LOG_ERROR, stream.isEof() ? "yuv: frame payload truncated\n" : "yuv: frame payload read failed\n");
         failed.store(true);
         return false;
     }
@@ -280,7 +270,7 @@ bool YUVInput::readPicture(x265_picture& pic)
 
 #endif // if ENABLE_THREADING
 
-    if (read < written)
+    if (read < written && !stream.cancelled())
     {
         uint32_t pixelbytes = depth > 8 ? 2 : 1;
         pic.colorSpace = colorSpace;

@@ -5,7 +5,7 @@ from pathlib import Path
 
 TARGET = Path('source/x265cli.cpp')
 REQUIRED_SNIPPETS = (
-    'if (!this->input[i] || this->input[i]->isFail())',
+    'if (!this->input[i] || this->input[i]->isFail() || AbrEncoder::isInterrupted())',
     'for (int releaseIdx = 0; releaseIdx <= i; releaseIdx++)',
     'if (this->input[releaseIdx])',
     'this->input[releaseIdx]->release();',
@@ -26,10 +26,10 @@ def check_repo(repo_root):
         if snippet not in text:
             failures.append((TARGET.as_posix(), 0, f'missing CLI input open cleanup guardrail: {snippet}'))
 
-    fail_pos = text.find('if (!this->input[i] || this->input[i]->isFail())')
+    fail_pos = text.find(REQUIRED_SNIPPETS[0])
     loop_pos = text.find('for (int releaseIdx = 0; releaseIdx <= i; releaseIdx++)', fail_pos)
     release_pos = text.find('this->input[releaseIdx]->release();', loop_pos)
-    return_pos = text.find('return true;', release_pos)
+    return_pos = text.find('return true;', fail_pos)
     if -1 in (fail_pos, loop_pos, release_pos, return_pos) or not (fail_pos < loop_pos < release_pos < return_pos):
         failures.append((TARGET.as_posix(), 0, 'CLI input open failure must release already-opened inputs before returning'))
 

@@ -49,6 +49,8 @@ protected:
 
     size_t framesize;
 
+    const int frameLimit;
+
     bool alphaAvailable;
 
     std::atomic<bool> threadActive;
@@ -59,6 +61,7 @@ protected:
     ThreadSafeInteger writeCount;
     char* buf[QUEUE_SIZE];
     FILE *ifs;
+    RawInputStream stream;
     int guessFrameCount();
     void threadMain();
 
@@ -70,9 +73,10 @@ public:
 
     virtual ~YUVInput();
     void release();
-    bool isEof() const                            { return ifs && std::feof(ifs); }
-    bool isFail()                                 { return failed.load() || (ifs && std::ferror(ifs)); }
+    bool isEof() const                            { return stream.isEof(); }
+    bool isFail()                                 { return failed.load(); }
     void startReader();
+    void stopReader() override;
 
     bool readPicture(x265_picture&);
 

@@ -45,7 +45,7 @@ def ci_shape_records(build_dir, root, overrides=None):
         ('source/encoder/ratecontrol.cpp', ['-DX265_DEPTH=8', '-Werror=deprecated-volatile']),
         ('source/output/output.cpp', ['-DX265_DEPTH=10']),
         ('source/output/reconplay.cpp', ['-DX265_DEPTH=8', '-Werror=deprecated-volatile']),
-        ('source/common/winxp.cpp', ['-D_WIN32_WINNT=_WIN32_WINNT_WIN7', '-DX265_DEPTH=8']),
+        ('source/common/winxp.cpp', ['-D_WIN32_WINNT=0x0A00', '-DX265_DEPTH=8']),
         ('source/common/cpu.cpp', ['-march=znver5', '-DX265_DEPTH=8']),
         ('source/filters/zimgfilter.cpp', ['-DENABLE_ZIMG', '-DX265_DEPTH=8']),
         ('source/input/lavf.cpp', ['-DENABLE_LAVF', '-DX265_DEPTH=8']),
@@ -90,7 +90,7 @@ CI_SHAPE_ARGS = (
     '--required-file-flag=source/output/output.cpp=-DX265_DEPTH=10',
     '--required-file-flag=source/output/reconplay.cpp=-Werror=deprecated-volatile',
     '--required-file-flag=source/output/reconplay.cpp=-DX265_DEPTH=8',
-    '--required-file-flag=source/common/winxp.cpp=-D_WIN32_WINNT=_WIN32_WINNT_WIN7',
+    '--required-file-flag=source/common/winxp.cpp=-D_WIN32_WINNT=0x0A00',
     '--required-file-flag=source/common/winxp.cpp=-DX265_DEPTH=8',
     '--required-file-flag=source/common/cpu.cpp=-march=znver5',
     '--required-file-flag=source/common/cpu.cpp=-DX265_DEPTH=8',
@@ -391,7 +391,7 @@ def main():
         winxp_forbidden_dir = root / 'ci-shape-winxp-arguments-forbidden-target'
         write_compile_commands_records(winxp_forbidden_dir, ci_shape_records(winxp_forbidden_dir, root, {
             'source/common/winxp.cpp': {
-                'argument_flags': ['-D_WIN32_WINNT=_WIN32_WINNT_WIN7', '-D_WIN32_WINNT=_WIN32_WINNT_WINXP', '-DX265_DEPTH=8'],
+                'argument_flags': ['-D_WIN32_WINNT=0x0A00', '-D_WIN32_WINNT=_WIN32_WINNT_WINXP', '-DX265_DEPTH=8'],
             },
         }))
         expect_fail(run_ci_shape_checker(winxp_forbidden_dir), 'forbidden flag -D_WIN32_WINNT=_WIN32_WINNT_WINXP for file substring source/common/winxp.cpp')
@@ -3138,6 +3138,20 @@ def main():
         expect_pass(run_checker(response_cycle_required_source_and_prefix_dir, '--required-file-substring=source/common/common.cpp', '--required-flag-prefix=-fprofile-instr-use='))
 
         expect_fail(run_checker(root / 'pass', '--min-cpp-commands=2'), 'expected at least 2 unique C++ compile commands')
+
+        for name, flags, ok in (
+            ('enabled', '-fno-exceptions -fexceptions', True),
+            ('disabled-last', '-fexceptions -fno-exceptions', False),
+            ('missing', '', False),
+            ('msvc', '/EHsc', True),
+        ):
+            directory = root / ('exception-' + name)
+            write_compile_commands(directory, f'c++ -std=gnu++20 {flags} -c source/encoder/api.cpp', 'source/encoder/api.cpp')
+            result = run_checker(directory, '--require-exception-cleanup')
+            if ok:
+                expect_pass(result)
+            else:
+                expect_fail(result, 'exception cleanup requires enabled C++ unwinding')
 
     print('compile command guardrails validated')
 

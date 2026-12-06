@@ -9,7 +9,7 @@ CHECKER = Path(__file__).with_name('check_abr_thread_fail_encoder_guard.py')
 
 # Coverage probe used by the scan for the reviewed ABR encoder cleanup guard.
 NORMALIZED_PROBES = (
-    'PassEncoder::threadMain fail cleanup must guard m_encoder before stats/log/close',
+    'PassEncoder cleanup must guard stats/log and defer guarded encoder close until destroy',
 )
 
 
@@ -53,7 +53,12 @@ def main():
                     '{',
                     '    api->encoder_get_stats(m_encoder, &stats, sizeof(stats));',
                     '    if (std::strlen(m_param->csvfn) && !b_ctrl_c)',
-                    '        api->encoder_close(m_encoder);',
+                    '        api->encoder_log(m_encoder);',
+                    '}',
+                    'void PassEncoder::destroy()',
+                    '{',
+                    '    if (m_encoder)',
+                    '        m_cliopt.api->encoder_close(m_encoder);',
                     '}',
                 )) + '\n',
             },
