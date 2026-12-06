@@ -27,6 +27,8 @@
 #include "common.h"
 #include "threading.h"
 
+#include <atomic>
+
 namespace X265_NS {
 // x265 private namespace
 
@@ -87,7 +89,7 @@ public:
 #if defined(_WIN32_WINNT) && _WIN32_WINNT >= _WIN32_WINNT_WIN7 
     GROUP_AFFINITY m_groupAffinity;
 #endif
-    bool          m_isActive;
+    std::atomic<bool> m_isActive;
 
     JobProvider** m_jpTable;
     WorkerThread* m_workers;

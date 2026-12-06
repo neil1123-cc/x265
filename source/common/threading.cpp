@@ -102,11 +102,8 @@ static DWORD WINAPI ThreadShim(Thread *instance)
 
 bool Thread::start()
 {
-    DWORD threadId;
-
-    thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ThreadShim, this, 0, &threadId);
-
-    return threadId > 0;
+    thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ThreadShim, this, 0, NULL);
+    return thread != NULL;
 }
 
 void Thread::stop()

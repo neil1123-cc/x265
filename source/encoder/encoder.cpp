@@ -41,6 +41,14 @@
 #include "nal.h"
 
 #include "x265.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <new>
 
 #if _MSC_VER
 #pragma warning(disable: 4996) // POSIX functions are just fine, thanks
@@ -205,11 +213,26 @@ void Encoder::create()
         for (uint32_t i = 0; i < DUP_BUFFER; i++)
         {
             m_dupBuffer[i] = (AdaptiveFrameDuplication*)x265_malloc(sizeof(AdaptiveFrameDuplication));
-            m_dupBuffer[i]->dupPic = NULL;
+            if (!m_dupBuffer[i])
+            {
+                x265_log(m_param, X265_LOG_ERROR, "Unable to allocate frame duplication buffer state\n");
+                m_aborted = true;
+                return;
+            }
+            m_dupBuffer[i]->dupPlane = nullptr;
             m_dupBuffer[i]->dupPic = x265_picture_alloc();
+            if (!m_dupBuffer[i]->dupPic)
+            {
+                m_aborted = true;
+                return;
+            }
             x265_picture_init(p, m_dupBuffer[i]->dupPic);
-            m_dupBuffer[i]->dupPlane = NULL;
             m_dupBuffer[i]->dupPlane = X265_MALLOC(char, framesize);
+            if (!m_dupBuffer[i]->dupPlane)
+            {
+                m_aborted = true;
+                return;
+            }
             m_dupBuffer[i]->dupPic->planes[0] = m_dupBuffer[i]->dupPlane;
             m_dupBuffer[i]->bOccupied = false;
             m_dupBuffer[i]->bDup = false;
@@ -223,14 +246,15 @@ void Encoder::create()
             int widthC = p->sourceWidth >> hshift;
             int heightC = p->sourceHeight >> vshift;
 
-            m_dupPicOne[0] = X265_MALLOC(pixel, size);
-            m_dupPicTwo[0] = X265_MALLOC(pixel, size);
-            if (p->internalCsp != X265_CSP_I400)
+            for (int k = 0; k < x265_cli_csps[p->internalCsp].planes; k++)
             {
-                for (int k = 1; k < 3; k++)
+                const int planeSize = k ? widthC * heightC : size;
+                m_dupPicOne[k] = X265_MALLOC(pixel, planeSize);
+                m_dupPicTwo[k] = X265_MALLOC(pixel, planeSize);
+                if (!m_dupPicOne[k] || !m_dupPicTwo[k])
                 {
-                    m_dupPicOne[k] = X265_MALLOC(pixel, widthC * heightC);
-                    m_dupPicTwo[k] = X265_MALLOC(pixel, widthC * heightC);
+                    m_aborted = true;
+                    return;
                 }
             }
         }
@@ -309,7 +333,12 @@ void Encoder::create()
             m_threadPool[pool].m_jpTable[m_frameEncoder[i]->m_jpId] = m_frameEncoder[i];
         }
         for (int i = 0; i < m_numPools; i++)
-            m_threadPool[i].start();
+            if (!m_threadPool[i].start())
+            {
+                x265_log(m_param, X265_LOG_ERROR, "Unable to start frame thread pool %d\n", i);
+                m_aborted = true;
+                return;
+            }
     }
     else
     {
@@ -329,16 +358,29 @@ void Encoder::create()
     else if (!strcmp(m_param->scalingLists, "default"))
         m_scalingList.setDefaultScalingList();
     else if (m_scalingList.parseScalingList(m_param->scalingLists))
+    {
         m_aborted = true;
+        return;
+    }
     int pools = m_numPools;
     ThreadPool* lookAheadThreadPool = 0;
+    std::unique_ptr<ThreadPool[]> reservedLookaheadPools;
     if (m_param->lookaheadThreads > 0)
     {
-        lookAheadThreadPool = ThreadPool::allocThreadPools(p, pools, 1);
+        reservedLookaheadPools.reset(ThreadPool::allocThreadPools(p, pools, true));
+        lookAheadThreadPool = reservedLookaheadPools.get();
     }
     else
         lookAheadThreadPool = m_threadPool;
-    m_lookahead = new Lookahead(m_param, lookAheadThreadPool);
+    m_lookahead = new (std::nothrow) Lookahead(m_param, lookAheadThreadPool);
+    if (!m_lookahead)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Unable to allocate lookahead instance, aborting\n");
+        m_aborted = true;
+        return;
+    }
+    reservedLookaheadPools.release(); // Lookahead owns its dedicated pool, if any.
+    m_lookahead->m_numPools = pools;
     if (pools)
     {
         m_lookahead->m_jpId = lookAheadThreadPool[0].m_numProviders++;
@@ -346,10 +388,20 @@ void Encoder::create()
     }
     if (m_param->lookaheadThreads > 0)
         for (int i = 0; i < pools; i++)
-            lookAheadThreadPool[i].start();
-    m_lookahead->m_numPools = pools;
-    m_dpb = new DPB(m_param);
+            if (!lookAheadThreadPool[i].start())
+            {
+                x265_log(m_param, X265_LOG_ERROR, "Unable to start lookahead thread pool %d, aborting\n", i);
+                m_aborted = true;
+                return;
+            }
 
+    m_dpb = new (std::nothrow) DPB(m_param);
+    if (!m_dpb)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "Unable to allocate DPB instance, aborting\n");
+        m_aborted = true;
+        return;
+    }
     m_rateControl = new RateControl(*m_param, this);
     if (!m_param->bResetZoneConfig)
     {
@@ -445,12 +497,18 @@ void Encoder::create()
         {
             x265_log(m_param, X265_LOG_ERROR, "Unable to initialize frame encoder, aborting\n");
             m_aborted = true;
+            return;
         }
     }
 
     for (int i = 0; i < m_param->frameNumThreads; i++)
     {
-        m_frameEncoder[i]->start();
+        if (!m_frameEncoder[i]->start())
+        {
+            x265_log(m_param, X265_LOG_ERROR, "Unable to start frame encoder %d\n", i);
+            m_aborted = true;
+            return;
+        }
         m_frameEncoder[i]->m_done.wait(); /* wait for thread to initialize */
     }
 
@@ -471,7 +529,10 @@ void Encoder::create()
         else
         {
             m_analysisFileOut = x265_fopen(temp, "wb");
-            X265_FREE(temp);
+            if (m_analysisFileOut)
+                m_analysisTempPath = temp;
+            else
+                X265_FREE(temp);
         }
         if (!m_analysisFileOut)
         {
@@ -493,7 +554,10 @@ void Encoder::create()
             else
             {
                 m_analysisFileOut = x265_fopen(temp, "wb");
-                X265_FREE(temp);
+                if (m_analysisFileOut)
+                    m_analysisTempPath = temp;
+                else
+                    X265_FREE(temp);
             }
             if (!m_analysisFileOut)
             {
@@ -573,7 +637,6 @@ void Encoder::stopJobs()
 
     if (m_lookahead)
         m_lookahead->stopJobs();
-    
     for (int i = 0; i < m_param->frameNumThreads; i++)
     {
         if (m_frameEncoder[i])
@@ -848,6 +911,187 @@ int Encoder::setAnalysisData(x265_analysis_data *analysis_data, int poc, uint32_
     return -1;
 }
 
+static void clearDupPictureUserSEI(x265_picture* pic)
+{
+    if (!pic || !pic->userSEI.payloads)
+        return;
+
+    for (int i = 0; i < pic->userSEI.numPayloads; i++)
+        delete[] pic->userSEI.payloads[i].payload;
+
+    delete[] pic->userSEI.payloads;
+    pic->userSEI.payloads = nullptr;
+    pic->userSEI.numPayloads = 0;
+}
+
+static void clearDupPictureRpu(x265_picture* pic)
+{
+    if (!pic)
+        return;
+
+    if (pic->rpu.payload)
+        delete[] pic->rpu.payload;
+
+    pic->rpu.payload = nullptr;
+    pic->rpu.payloadSize = 0;
+}
+
+static void clearDupPictureSideData(x265_picture* pic)
+{
+    clearDupPictureUserSEI(pic);
+    clearDupPictureRpu(pic);
+}
+
+static bool copyDupPictureSideData(x265_picture* dest, const x265_picture* src, x265_param* param)
+{
+    x265_picture stagedSideData = {};
+
+    if (src->userSEI.numPayloads < 0)
+    {
+        x265_log(param, X265_LOG_ERROR, "Frame duplication received an invalid user SEI payload count\n");
+        return false;
+    }
+
+    if (src->userSEI.numPayloads && !src->userSEI.payloads)
+    {
+        x265_log(param, X265_LOG_ERROR, "Frame duplication received a null user SEI payload array\n");
+        return false;
+    }
+
+    if (src->userSEI.numPayloads)
+    {
+        stagedSideData.userSEI.payloads = new (std::nothrow) x265_sei_payload[src->userSEI.numPayloads]();
+        if (!stagedSideData.userSEI.payloads)
+        {
+            x265_log(param, X265_LOG_ERROR, "Unable to allocate frame duplication user SEI payload array\n");
+            return false;
+        }
+
+        stagedSideData.userSEI.numPayloads = src->userSEI.numPayloads;
+        for (int i = 0; i < stagedSideData.userSEI.numPayloads; i++)
+        {
+            stagedSideData.userSEI.payloads[i].payload = nullptr;
+            stagedSideData.userSEI.payloads[i].payloadSize = 0;
+            stagedSideData.userSEI.payloads[i].payloadType = src->userSEI.payloads[i].payloadType;
+
+            if (src->userSEI.payloads[i].payloadSize < 0)
+            {
+                x265_log(param, X265_LOG_ERROR, "Frame duplication received an invalid user SEI payload size\n");
+                clearDupPictureSideData(&stagedSideData);
+                return false;
+            }
+
+            if (src->userSEI.payloads[i].payloadSize && !src->userSEI.payloads[i].payload)
+            {
+                x265_log(param, X265_LOG_ERROR, "Frame duplication received a null user SEI payload\n");
+                clearDupPictureSideData(&stagedSideData);
+                return false;
+            }
+
+            if (src->userSEI.payloads[i].payloadSize)
+            {
+                stagedSideData.userSEI.payloads[i].payload = new (std::nothrow) uint8_t[src->userSEI.payloads[i].payloadSize];
+                if (!stagedSideData.userSEI.payloads[i].payload)
+                {
+                    x265_log(param, X265_LOG_ERROR, "Unable to allocate frame duplication user SEI payload data\n");
+                    clearDupPictureSideData(&stagedSideData);
+                    return false;
+                }
+                std::memcpy(stagedSideData.userSEI.payloads[i].payload, src->userSEI.payloads[i].payload,
+                            src->userSEI.payloads[i].payloadSize);
+                stagedSideData.userSEI.payloads[i].payloadSize = src->userSEI.payloads[i].payloadSize;
+            }
+        }
+    }
+
+    if (src->rpu.payloadSize < 0)
+    {
+        x265_log(param, X265_LOG_ERROR, "Frame duplication received an invalid Dolby Vision RPU payload size\n");
+        clearDupPictureSideData(&stagedSideData);
+        return false;
+    }
+
+    if (src->rpu.payloadSize)
+    {
+        if (!src->rpu.payload)
+        {
+            x265_log(param, X265_LOG_ERROR, "Frame duplication received a null Dolby Vision RPU payload\n");
+            clearDupPictureSideData(&stagedSideData);
+            return false;
+        }
+
+        stagedSideData.rpu.payload = new (std::nothrow) uint8_t[src->rpu.payloadSize];
+        if (!stagedSideData.rpu.payload)
+        {
+            x265_log(param, X265_LOG_ERROR, "Unable to allocate frame duplication Dolby Vision RPU payload buffer\n");
+            clearDupPictureSideData(&stagedSideData);
+            return false;
+        }
+
+        std::memcpy(stagedSideData.rpu.payload, src->rpu.payload, src->rpu.payloadSize);
+        stagedSideData.rpu.payloadSize = src->rpu.payloadSize;
+    }
+
+    clearDupPictureSideData(dest);
+    dest->userSEI = stagedSideData.userSEI;
+    dest->rpu = stagedSideData.rpu;
+    stagedSideData.userSEI.payloads = nullptr;
+    stagedSideData.userSEI.numPayloads = 0;
+    stagedSideData.rpu.payload = nullptr;
+    stagedSideData.rpu.payloadSize = 0;
+    return true;
+}
+
+bool Encoder::finishAnalysis()
+{
+    if (m_analysisFileIn)
+    {
+        const char* name = std::strlen(m_param->analysisLoad) ? m_param->analysisLoad : m_param->analysisReuseFileName;
+        if (!std::strlen(name))
+            name = defaultAnalysisFileName;
+        bool closeFailed = std::ferror(m_analysisFileIn) != 0;
+        if (std::fclose(m_analysisFileIn))
+            closeFailed = true;
+        m_analysisFileIn = nullptr;
+        if (closeFailed)
+            x265_log_file(m_param, X265_LOG_WARNING, "failed to close analysis input file \"%s\"\n", name);
+    }
+
+    bool analysisFailed = false;
+    if (m_analysisTempPath)
+    {
+        const char* name = std::strlen(m_param->analysisSave) ? m_param->analysisSave : m_param->analysisReuseFileName;
+        if (!std::strlen(name))
+            name = defaultAnalysisFileName;
+        bool published = false;
+        if (m_analysisFileOut)
+        {
+            bool closeFailed = std::ferror(m_analysisFileOut) != 0;
+            if (std::fclose(m_analysisFileOut))
+                closeFailed = true;
+            m_analysisFileOut = nullptr;
+            if (closeFailed)
+            {
+                analysisFailed = true;
+                x265_log_file(m_param, X265_LOG_ERROR, "failed to finalize analysis stats file \"%s\"\n", name);
+            }
+            else if (!m_aborted && !m_cliDiscardAnalysis && !m_numDelayedPic &&
+                     m_analysisRecordsWritten > 0 && m_analysisRecordsWritten == m_outputCount)
+            {
+                published = x265_replace_file(m_analysisTempPath, name) == 0;
+                if (!published)
+                {
+                    analysisFailed = true;
+                    x265_log_file(m_param, X265_LOG_ERROR, "failed to replace analysis stats file \"%s\"\n", name);
+                }
+            }
+        }
+        if (!published && x265_unlink(m_analysisTempPath))
+            x265_log_file(m_param, X265_LOG_WARNING, "failed to remove temporary analysis file \"%s\"\n", m_analysisTempPath);
+        X265_FREE_ZERO(m_analysisTempPath);
+    }
+    return !analysisFailed;
+}
 void Encoder::destroy()
 {
 #if ENABLE_HDR10_PLUS
@@ -874,6 +1118,9 @@ void Encoder::destroy()
     {
         for (uint32_t i = 0; i < DUP_BUFFER; i++)
         {
+            if (!m_dupBuffer[i])
+                continue;
+            clearDupPictureSideData(m_dupBuffer[i]->dupPic);
             X265_FREE(m_dupBuffer[i]->dupPlane);
             x265_picture_free(m_dupBuffer[i]->dupPic);
             X265_FREE(m_dupBuffer[i]);
@@ -931,28 +1178,7 @@ void Encoder::destroy()
 
     X265_FREE(m_offsetEmergency);
 
-    if (m_analysisFileIn)
-        fclose(m_analysisFileIn);
-
-    if (m_analysisFileOut)
-    {
-        int bError = 1;
-        fclose(m_analysisFileOut);
-        const char* name = strlen(m_param->analysisSave) ? m_param->analysisSave : m_param->analysisReuseFileName;
-        if (!strlen(name))
-            name = defaultAnalysisFileName;
-        char* temp = x265_strcatFilename(name, ".temp");
-        if (temp)
-        {
-            x265_unlink(name);
-            bError = x265_rename(temp, name);
-        }
-        if (bError)
-        {
-            x265_log_file(m_param, X265_LOG_ERROR, "failed to rename analysis stats file to \"%s\"\n", name);
-        }
-        X265_FREE(temp);
-     }
+    finishAnalysis();
     if (m_naluFile)
         fclose(m_naluFile);
     if (m_filmGrainIn)
@@ -1373,8 +1599,12 @@ bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
         }
     }
 
-    char* dst = (char*)dest->planes[0];
-    char* base = dst;
+    if (!copyDupPictureSideData(dest, src, m_param))
+        return false;
+
+    // Pack the visible rows into the buffer allocated for the coded frame.
+    char* const base = (char*)dest->planes[0];
+    char* dst = base;
     for (int plane = 0; plane < csp.planes; plane++)
     {
         const int rowBytes = (width >> csp.width[plane]) * bytesPerSample;
@@ -1388,13 +1618,11 @@ bool Encoder::copyPicture(x265_picture *dest, const x265_picture *src)
 
     dest->poc = src->poc;
     dest->pts = src->pts;
-    dest->userSEI = src->userSEI;
     dest->bitDepth = src->bitDepth;
     dest->framesize = dst - base;
     dest->height = height;
     dest->width = width;
     dest->colorSpace = src->colorSpace;
-    dest->rpu.payload = src->rpu.payload;
     dest->picStruct = src->picStruct;
     return true;
 }
@@ -1980,8 +2208,11 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 Slice* slice = outFrame->m_encData->m_slice;
                 x265_frame_stats* frameData = NULL;
 
-                /* Free up inputPic->analysisData since it has already been used */
-                if ((strlen(m_param->analysisLoad) && !strlen(m_param->analysisSave)) || ((m_param->bAnalysisType == AVC_INFO) && slice->m_sliceType != I_SLICE))
+                /* Release analysis data when it is no longer needed or will not be exported. */
+                const bool saveAnalysis = m_param->analysisSave[0] != '\0';
+                if ((m_param->analysisLoad[0] && !saveAnalysis) ||
+                    (m_param->bAnalysisType == AVC_INFO && slice->m_sliceType != I_SLICE) ||
+                    (saveAnalysis && !pic_out))
                     x265_free_analysis_data(m_param, &outFrame->m_analysisData);
                 if (pic_out)
                 {
@@ -2009,7 +2240,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                     }
 
                     /* Dump analysis data from pic_out to file in save mode and free */
-                    if (strlen(m_param->analysisSave))
+                    if (saveAnalysis)
                     {
                         pic_out[sLayer].analysisData.poc = pic_out[sLayer].poc;
                         pic_out[sLayer].analysisData.sliceType = pic_out[sLayer].sliceType;
@@ -2129,7 +2360,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
                 if ((m_outputCount + 1) >= m_param->chunkStart)
                     finishFrameStats(outFrame, curEncoder, frameData, m_pocLast, sLayer);
-                if (strlen(m_param->analysisSave))
+                if (pic_out && saveAnalysis)
                 {
                     pic_out[sLayer].analysisData.frameBits = frameData->bits;
                     if (!slice->isIntra())
@@ -6063,7 +6294,10 @@ void Encoder::writeAnalysisFile(x265_analysis_data* analysis, FrameData &curEncD
         X265_FWRITE((WeightParam*)analysis->wt, sizeof(WeightParam), numPlanes * numDir, m_analysisFileOut);
 
     if (m_param->analysisSaveReuseLevel < 2)
+    {
+        m_analysisRecordsWritten++;
         return;
+    }
 
     if (analysis->sliceType == X265_TYPE_IDR || analysis->sliceType == X265_TYPE_I)
     {
@@ -6103,6 +6337,7 @@ void Encoder::writeAnalysisFile(x265_analysis_data* analysis, FrameData &curEncD
 
     }
 #undef X265_FWRITE
+    m_analysisRecordsWritten++;
 }
 
 void Encoder::writeAnalysisFileRefine(x265_analysis_data* analysis, FrameData &curEncData)
@@ -6210,6 +6445,7 @@ void Encoder::writeAnalysisFileRefine(x265_analysis_data* analysis, FrameData &c
         X265_FWRITE((analysis->interData)->modes, sizeof(uint8_t), depthBytes, m_analysisFileOut);
     }
 #undef X265_FWRITE
+    m_analysisRecordsWritten++;
 }
 
 void Encoder::printReconfigureParams()

@@ -57,7 +57,6 @@ FrameEncoder::FrameEncoder()
     m_cuGeoms = NULL;
     m_ctuGeomMap = NULL;
     m_localTldIdx = 0;
-    memset(&m_rce, 0, sizeof(RateControlEntry));
     for (int layer = 0; layer < MAX_LAYERS; layer++)
     {
         m_prevOutputTime[layer] = x265_mdate();
@@ -70,7 +69,7 @@ void FrameEncoder::destroy()
 {
     if (m_pool)
     {
-        if (!m_jpId)
+        if (!m_jpId && m_tld)
         {
             int numTLD = m_pool->m_numWorkers;
             if (!m_param->bEnableWavefront)
@@ -80,7 +79,7 @@ void FrameEncoder::destroy()
             delete [] m_tld;
         }
     }
-    else
+    else if (m_tld)
     {
         m_tld->destroy();
         delete m_tld;
@@ -101,7 +100,7 @@ void FrameEncoder::destroy()
 
     m_frameFilter.destroy();
 
-    if (m_param->bEmitHRDSEI || !!m_param->interlaceMode)
+    if (m_param && (m_param->bEmitHRDSEI || m_param->interlaceMode))
     {
         delete m_rce.picTimingSEI;
         delete m_rce.hrdTiming;
@@ -125,7 +124,8 @@ bool FrameEncoder::init(Encoder *top, int numRows, int numCols)
     m_sliceBaseRow = X265_MALLOC(uint32_t, m_param->maxSlices + 1);
     m_bAllRowsStop = X265_MALLOC(bool, m_param->maxSlices);
     m_vbvResetTriggerRow = X265_MALLOC(int, m_param->maxSlices);
-    ok &= !!m_sliceBaseRow;
+    if (!m_sliceBaseRow || !m_bAllRowsStop || !m_vbvResetTriggerRow)
+        return false;
     m_sliceGroupSize = (uint16_t)(m_numRows + m_param->maxSlices - 1) / m_param->maxSlices;
     uint32_t sliceGroupSizeAccu = (m_numRows << 8) / m_param->maxSlices;    
     uint32_t rowSum = sliceGroupSizeAccu;
@@ -144,7 +144,8 @@ bool FrameEncoder::init(Encoder *top, int numRows, int numCols)
     m_sliceBaseRow[m_param->maxSlices] = m_numRows;
 
     m_sliceMaxBlockRow = X265_MALLOC(uint32_t, m_param->maxSlices + 1);
-    ok &= !!m_sliceMaxBlockRow;
+    if (!m_sliceMaxBlockRow)
+        return false;
     uint32_t maxBlockRows = (m_param->sourceHeight + (16 - 1)) / 16;
     sliceGroupSizeAccu = (maxBlockRows << 8) / m_param->maxSlices;
     rowSum = sliceGroupSizeAccu;
@@ -201,6 +202,8 @@ bool FrameEncoder::init(Encoder *top, int numRows, int numCols)
     }
 
     m_retFrameBuffer = X265_MALLOC(Frame*, m_param->numLayers);
+    if (!m_retFrameBuffer)
+        return false;
     for (int layer = 0; layer < m_param->numLayers; layer++)
         m_retFrameBuffer[layer] = NULL;
     return ok;

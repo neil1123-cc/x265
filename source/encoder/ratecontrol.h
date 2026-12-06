@@ -30,7 +30,9 @@
 #include "sei.h"
 #include "threading.h"
 #include <atomic>
+#include <filesystem>
 #include <memory>
+#include <string>
 
 namespace X265_NS {
 // encoder namespace
@@ -285,6 +287,10 @@ public:
 
     void setFinalFrameCount(int count);
     void terminate();          /* un-block all waiting functions so encoder may close */
+    bool closeStats(bool encodeComplete) noexcept;
+    bool finishStats(bool encodeComplete) noexcept;
+    bool statsFinished() const { return m_statsFinished; }
+    bool moveStats(const char* statsDestination, const char* cutreeDestination) noexcept;
     void destroy();
 
     // to be called for each curFrame to process RateControl and set QP
@@ -316,6 +322,17 @@ protected:
     const int m_frameNumThreads;
     const bool m_staticZonefile;
     int    m_zoneResetOrder = 0;
+    std::filesystem::path m_statsPath;
+    std::filesystem::path m_statsTempDirectory;
+    std::filesystem::path m_statsTempPath;
+    std::filesystem::path m_cutreeTempPath;
+    int    m_statsFramesWritten = 0;
+    bool   m_statTempOwned = false;
+    bool   m_cutreeTempOwned = false;
+    bool   m_statsWriteFailed = false;
+    bool   m_statsClosed = false;
+    bool   m_statsFinished = false;
+    bool   m_statsFinishedOk = true;
     int    m_sbrcKeyint;
     int    m_sbrcZoneCount;
     std::unique_ptr<int[]> m_sbrcZoneStarts;

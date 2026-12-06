@@ -467,8 +467,17 @@ ThreadPool* ThreadPool::allocThreadPools(x265_param* p, int& numPools, bool isTh
 }
 
 ThreadPool::ThreadPool()
+    : m_sleepBitmap(0)
+    , m_numProviders(0)
+    , m_numWorkers(0)
+    , m_numaMask(nullptr)
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= _WIN32_WINNT_WIN7
+    , m_groupAffinity{}
+#endif
+    , m_isActive(false)
+    , m_jpTable(nullptr)
+    , m_workers(nullptr)
 {
-    memset((void*)this, 0, sizeof(*this));
 }
 
 bool ThreadPool::create(int numThreads, int maxProviders, uint64_t nodeMask)
@@ -523,6 +532,11 @@ bool ThreadPool::start()
         if (!m_workers[i].start())
         {
             m_isActive = false;
+            for (int j = 0; j < i; j++)
+            {
+                m_workers[j].awaken();
+                m_workers[j].stop();
+            }
             return false;
         }
     }
@@ -531,9 +545,8 @@ bool ThreadPool::start()
 
 void ThreadPool::stopWorkers()
 {
-    if (m_workers)
+    if (m_isActive.exchange(false))
     {
-        m_isActive = false;
         for (int i = 0; i < m_numWorkers; i++)
         {
             while (!(m_sleepBitmap & ((sleepbitmap_t)1 << i)))

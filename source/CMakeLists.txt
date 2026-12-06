@@ -533,7 +533,7 @@ int main() { return 0; }")
             x265_add_definitions(-mstackrealign)
         endif()
     endif()
-    # Disable exceptions. Reduce executable size, increase compability.
+    # Keep compute-only units small; resource-owning boundaries override this below.
     check_cxx_compiler_flag(-fno-exceptions CC_HAS_FNO_EXCEPTIONS_FLAG)
     if(CC_HAS_FNO_EXCEPTIONS_FLAG)
         x265_add_definitions(-fno-exceptions)
@@ -842,6 +842,17 @@ endif()
 
 add_subdirectory(encoder)
 add_subdirectory(common)
+# Exceptions must unwind every resource-owning frame on the path to an API catch.
+if(MSVC)
+    set(X265_EXCEPTION_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
+else()
+    set(X265_EXCEPTION_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-fexceptions>")
+endif()
+set_property(SOURCE encoder/api.cpp encoder/encoder.cpp encoder/frameencoder.cpp
+    encoder/ratecontrol.cpp DIRECTORY encoder
+    APPEND PROPERTY COMPILE_OPTIONS ${X265_EXCEPTION_OPTIONS})
+set_property(SOURCE common/threadpool.cpp DIRECTORY common
+    APPEND PROPERTY COMPILE_OPTIONS ${X265_EXCEPTION_OPTIONS})
 
 if((MSVC_IDE OR XCODE OR GCC) AND ENABLE_ASSEMBLY)
     # this is required because of this cmake bug

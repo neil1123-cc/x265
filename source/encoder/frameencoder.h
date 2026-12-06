@@ -199,9 +199,9 @@ public:
     int                      m_localTldIdx;
     bool                     m_reconfigure; /* reconfigure in progress */
     volatile bool            m_threadActive;
-    volatile bool            *m_bAllRowsStop;
+    volatile bool            *m_bAllRowsStop = nullptr;
     volatile int             m_completionCount;
-    volatile int             *m_vbvResetTriggerRow;
+    volatile int             *m_vbvResetTriggerRow = nullptr;
     volatile int             m_sliceCnt;
 
     uint32_t                 m_numRows;
@@ -214,10 +214,10 @@ public:
     CTURow*                  m_rows;
     uint16_t                 m_sliceAddrBits;
     uint32_t                 m_sliceGroupSize;
-    uint32_t*                m_sliceBaseRow;    
-    uint32_t*                m_sliceMaxBlockRow;
+    uint32_t*                m_sliceBaseRow = nullptr;
+    uint32_t*                m_sliceMaxBlockRow = nullptr;
     int64_t                  m_rowSliceTotalBits[2];
-    RateControlEntry         m_rce;
+    RateControlEntry         m_rce{};
     SEIDecodedPictureHash    m_seiReconPictureDigest;
 
     uint64_t                 m_SSDY[MAX_LAYERS];
@@ -248,7 +248,7 @@ public:
     Encoder*                 m_top;
     x265_param*              m_param;
     Frame*                   m_frame[MAX_LAYERS];
-    Frame**                  m_retFrameBuffer;
+    Frame**                  m_retFrameBuffer = nullptr;
     NoiseReduction*          m_nr;
     ThreadLocalData*         m_tld; /* for --no-wpp */
     Bitstream*               m_outStreams;
