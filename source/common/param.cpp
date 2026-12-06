@@ -348,7 +348,7 @@ void x265_param_default(x265_param* param)
     param->reconfigWindowSize = 0;
     param->decoderVbvMaxRate = 0;
     param->bliveVBV2pass = 0;
-    param->rc.cuTreeStrength = (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress);
+    param->rc.cuTreeStrength = -1.0;
     param->rc.cuTreeMinQpOffset = -QP_MAX_MAX;
     param->rc.cuTreeMaxQpOffset = QP_MAX_MAX;
 
@@ -1247,11 +1247,7 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     OPT2("ipratio", "ip-factor") p->rc.ipFactor = atof(value);
     OPT2("pbratio", "pb-factor") p->rc.pbFactor = atof(value);
     OPT("hevc-aq") p->rc.hevcAq = atobool(value);
-    OPT("qcomp") {
-        double qCompress = atof(value);
-        p->rc.qCompress = qCompress;
-        p->rc.cuTreeStrength = (p->rc.hevcAq ? 6.0 : 5.0) * (1.0 - qCompress);
-    }
+    OPT("qcomp") p->rc.qCompress = atof(value);
     OPT("cutree-strength") p->rc.cuTreeStrength = atof(value);
     OPT("cutree-minqpoffs") p->rc.cuTreeMinQpOffset = atof(value);
     OPT("cutree-maxqpoffs") p->rc.cuTreeMaxQpOffset = atof(value);
@@ -1778,16 +1774,28 @@ static inline int _confirm(x265_param* param, bool bflag, const char* message)
     return 1;
 }
 
+static uint64_t doubleBits(const double& value)
+{
+    uint64_t bits;
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 static bool isInRangeFromZero(const double& value, double endpoint)
 {
     // Compare IEEE 754 encodings because fast-math assumes finite operands.
     constexpr uint64_t signBit = uint64_t{1} << 63;
-    uint64_t valueBits, endpointBits;
-    static_assert(sizeof(valueBits) == sizeof(value));
-    std::memcpy(&valueBits, &value, sizeof(value));
-    std::memcpy(&endpointBits, &endpoint, sizeof(endpoint));
+    const uint64_t valueBits = doubleBits(value);
+    const uint64_t endpointBits = doubleBits(endpoint);
     return (valueBits & ~signBit) == 0 ||
            (valueBits ^ (endpointBits & signBit)) <= (endpointBits & ~signBit);
+}
+
+double x265_cuTreeStrength(const x265_param* param)
+{
+    return doubleBits(param->rc.cuTreeStrength) == doubleBits(-1.0)
+        ? (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress) : param->rc.cuTreeStrength;
 }
 
 int x265_check_params(x265_param* param)
@@ -1998,10 +2006,12 @@ int x265_check_params(x265_param* param)
         "max-vbv-fullness must be a fraction 0 - 100");
     CHECK(param->rc.bitrate < 0,
           "Target bitrate can not be less than zero");
-    CHECK(param->rc.qCompress < 0.5 || param->rc.qCompress > 1.0,
+    CHECK(!isInRangeFromZero(param->rc.qCompress, 1.0) || param->rc.qCompress < 0.5,
           "qCompress must be between 0.5 and 1.0");
-    CHECK(param->rc.cuTree && (param->rc.cuTreeStrength < 0.0 || param->rc.cuTreeStrength > 3.0),
-          "cuTreeStrength must be between 0.0 and 3.0");
+    CHECK(param->rc.cuTree &&
+          doubleBits(param->rc.cuTreeStrength) != doubleBits(-1.0) &&
+          !isInRangeFromZero(param->rc.cuTreeStrength, 3),
+          "cuTreeStrength must be -1 (automatic) or between 0.0 and 3.0");
     CHECK(!isInRangeFromZero(param->rc.cuTreeMinQpOffset, -QP_MAX_MAX),
           "cuTreeMinQpOffset exceeds supported range (-69 to 0)");
     CHECK(!isInRangeFromZero(param->rc.cuTreeMaxQpOffset, QP_MAX_MAX),
@@ -2208,7 +2218,8 @@ int x265_check_params(x265_param* param)
 
     /* Info: cuTreeStrength relationship with qCompress */
     double expectedCuTreeStrength = (param->rc.hevcAq ? 6.0 : 5.0) * (1.0 - param->rc.qCompress);
-    if (fabs(param->rc.cuTreeStrength - expectedCuTreeStrength) > 0.01 && param->rc.cuTree)
+    if (param->rc.cuTree && param->rc.cuTreeStrength != -1.0 &&
+        fabs(param->rc.cuTreeStrength - expectedCuTreeStrength) > 0.01)
     {
         x265_log(param, X265_LOG_INFO,
             "cuTreeStrength=%.2f (qcomp=%.2f suggests %.2f). "
@@ -2517,7 +2528,7 @@ char *x265_param2string(x265_param* p, int padx, int pady)
     // Less important parameters here
 
     BOOL(p->rc.cuTree, "cutree");
-    s += snprintf(s, bufSize - (s - buf), " cutree-strength=%.2f", p->rc.cuTreeStrength);
+    s += snprintf(s, bufSize - (s - buf), " cutree-strength=%.2f", x265_cuTreeStrength(p));
     s += snprintf(s, bufSize - (s - buf), " cutree-minqpoffs=%.2f", p->rc.cuTreeMinQpOffset);
     s += snprintf(s, bufSize - (s - buf), " cutree-maxqpoffs=%.2f", p->rc.cuTreeMaxQpOffset);
     BOOL(p->bEnableSAO, "sao");
