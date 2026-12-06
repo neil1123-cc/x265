@@ -295,7 +295,7 @@ namespace X265_NS {
         H1("   --[no-]sbrc                   Enables the segment based rate control. Default %s\n", OPT(param->bEnableSBRC));
         H0("   --qg-size <int>               Specifies the size of the quantization group (64, 32, 16, 8). Default %d\n", param->rc.qgSize);
         H0("   --[no-]cutree                 Enable cutree for Adaptive Quantization. Default %s\n", OPT(param->rc.cuTree));
-        H1("   --cutree-strength <float>     Overrides the strength of cutree Adaptive Quantization. Default %.2f\n", param->rc.cuTreeStrength);
+        H1("   --cutree-strength <float>     CU-tree strength [0,3]; -1 derives it from qcomp and hevc-aq. Default -1\n");
         H1("   --cutree-minqpoffs <float>    Sets a hard lower limit on cutree QP offset. Default %.2f\n", param->rc.cuTreeMinQpOffset);
         H1("   --cutree-maxqpoffs <float>    Sets a hard upper limit on cutree QP offset. Default %.2f\n", param->rc.cuTreeMaxQpOffset);
         H0("   --[no-]rc-grain               Enable rate-control mode to handle grains specifically. Turned on with tune grain. Default %s\n", OPT(param->rc.bEnableGrain));

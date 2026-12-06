@@ -921,6 +921,12 @@ void RateControl::initHRD(SPS& sps)
 
 bool RateControl::analyseABR2Pass(uint64_t allAvailableBits)
 {
+    if (m_rce2Pass[0].sliceType == B_SLICE)
+    {
+        x265_log(m_param, X265_LOG_ERROR, "first frame in encode order cannot be a B frame in 2pass stats\n");
+        return false;
+    }
+
     double rateFactor, stepMult;
     double qBlur = m_param->rc.qblur;
     double cplxBlur = m_param->rc.complexityBlur;
@@ -1668,8 +1674,7 @@ int RateControl::getPredictorType(int lowresSliceType, int sliceType)
 double RateControl::getDiffLimitedQScale(RateControlEntry *rce, double q)
 {
     // force I/B quants as a function of P quants
-    const double lastPqScale    = m_lastQScaleFor[P_SLICE];
-    const double lastNonBqScale = m_lastQScaleFor[m_lastNonBPictType];
+    const double lastPqScale = m_lastQScaleFor[P_SLICE];
     if (rce->sliceType == I_SLICE)
     {
         double iq = q;
@@ -1688,7 +1693,7 @@ double RateControl::getDiffLimitedQScale(RateControlEntry *rce, double q)
     else if (rce->sliceType == B_SLICE)
     {
         if (m_param->rc.pbFactor > 0)
-            q = lastNonBqScale;
+            q = m_lastQScaleFor[m_lastNonBPictType];
         if (!rce->keptAsRef)
             q *= fabs(m_param->rc.pbFactor);
     }

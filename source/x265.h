@@ -1792,8 +1792,11 @@ typedef struct x265_param
          * Default: enabled */
         int       cuTree;
 
-        /* Override the strength and QP offset bounds of cuTree. */
+        /* Override cuTree strength in [0, 3]. Default -1 derives strength from
+         * the final qCompress and hevcAq settings when opening the encoder. */
         double    cuTreeStrength;
+
+        /* Override the QP offset bounds of cuTree. */
         double    cuTreeMinQpOffset;
         double    cuTreeMaxQpOffset;
 

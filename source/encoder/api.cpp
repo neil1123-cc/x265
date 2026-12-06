@@ -192,6 +192,9 @@ x265_encoder *x265_encoder_open(x265_param *p)
         goto fail;
     }
 
+    // Resolve automatic strength after configuration has finalized HEVC AQ.
+    param->rc.cuTreeStrength = x265_cuTreeStrength(param);
+
     encoder->create();
     p->frameNumThreads = encoder->m_param->frameNumThreads;
 
