@@ -1,0 +1,4 @@
+#Attribute: 	     Values
+repositorychangeset: $Format:%h$
+releasetagdistance: 0
+releasetag: 4.1
