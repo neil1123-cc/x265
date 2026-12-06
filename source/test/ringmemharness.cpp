@@ -21,7 +21,7 @@ using namespace X265_NS;
 
 namespace {
 
-bool check(bool value, const char* message)
+bool checkRingMem(bool value, const char* message)
 {
     if (!value)
         std::fprintf(stderr, "RingMem: %s\n", message);
@@ -68,44 +68,45 @@ bool testRingMemory()
     constexpr int32_t itemSize = sizeof(uint32_t);
     constexpr int32_t capacity = 3;
     RingMem writer, reader;
-    if (!check(writer.init(itemSize, capacity, name.c_str()) && reader.init(itemSize, capacity, name.c_str()),
-               "both peers must open the named ring"))
+    if (!checkRingMem(writer.init(itemSize, capacity, name.c_str()) && reader.init(itemSize, capacity, name.c_str()),
+                      "both peers must open the named ring"))
         return false;
 
     RingMem mismatch;
-    if (!check(!mismatch.init(itemSize / 2, capacity * 2, name.c_str()) &&
-               !mismatch.init(itemSize, capacity + 1, name.c_str()), "mismatching item dimensions must fail"))
+    if (!checkRingMem(!mismatch.init(itemSize / 2, capacity * 2, name.c_str()) &&
+                      !mismatch.init(itemSize, capacity + 1, name.c_str()), "mismatching item dimensions must fail"))
         return false;
 
     uint32_t item = 0;
     InFlight writing{ reader, 11, false };
-    if (!check(!reader.readNext(&item, copyItem) && !item, "empty reads must fail without modifying the destination") ||
-        !check(writer.writeData(&writing, inspectDuringWrite) && writing.stayedUnavailable,
-               "a write must stay invisible until its callback finishes"))
+    if (!checkRingMem(!reader.readNext(&item, copyItem) && !item,
+                      "empty reads must fail without modifying the destination") ||
+        !checkRingMem(writer.writeData(&writing, inspectDuringWrite) && writing.stayedUnavailable,
+                      "a write must stay invisible until its callback finishes"))
         return false;
     for (uint32_t value = 12; value < 14; ++value)
-        if (!check(writer.writeData(&value, copyItem), "writing to a free slot must succeed"))
+        if (!checkRingMem(writer.writeData(&value, copyItem), "writing to a free slot must succeed"))
             return false;
     InFlight reading{ writer, 99, false };
-    if (!check(!writer.writeData(&item, copyItem), "full writes must fail") ||
-        !check(reader.readNext(&reading, inspectDuringRead) && reading.stayedUnavailable && reading.item == 11,
-               "a read must retain its slot until its callback finishes"))
+    if (!checkRingMem(!writer.writeData(&item, copyItem), "full writes must fail") ||
+        !checkRingMem(reader.readNext(&reading, inspectDuringRead) && reading.stayedUnavailable && reading.item == 11,
+                      "a read must retain its slot until its callback finishes"))
         return false;
     for (uint32_t expected = 12; expected < 14; ++expected)
-        if (!check(reader.readNext(&item, copyItem) && item == expected, "items must be read in write order"))
+        if (!checkRingMem(reader.readNext(&item, copyItem) && item == expected, "items must be read in write order"))
             return false;
 
-    if (!check(writer.writeData(&item, copyItem), "recycled slot must accept a new write"))
+    if (!checkRingMem(writer.writeData(&item, copyItem), "recycled slot must accept a new write"))
         return false;
     reader.release();
-    if (!check(reader.init(itemSize, capacity, name.c_str()) && reader.readNext(&item, copyItem) && item == 13,
-               "releasing an attachment must leave the named ring and pending item available"))
+    if (!checkRingMem(reader.init(itemSize, capacity, name.c_str()) && reader.readNext(&item, copyItem) && item == 13,
+                      "releasing an attachment must leave the named ring and pending item available"))
         return false;
 
-    if (!check(writer.writeData(&item, copyItem), "a pending item must exist before releasing the ring"))
+    if (!checkRingMem(writer.writeData(&item, copyItem), "a pending item must exist before releasing the ring"))
         return false;
     reader.release();
     writer.release();
-    return check(writer.init(itemSize, capacity, name.c_str()) && !writer.readNext(&item, copyItem),
-                 "releasing the creator and all attachments must allow a new empty ring");
+    return checkRingMem(writer.init(itemSize, capacity, name.c_str()) && !writer.readNext(&item, copyItem),
+                        "releasing the creator and all attachments must allow a new empty ring");
 }
