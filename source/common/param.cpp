@@ -812,6 +812,22 @@ static int parseName(const char* arg, const char* const* names, bool& bError)
 #undef atof
 #define atoi(str) x265_atoi(str, bError)
 #define atof(str) x265_atof(str, bError)
+static const char* invertBooleanAliasValue(const char* value, bool& bError)
+{
+    if (!value)
+        return "false";
+
+    bool bLocalError = false;
+    int boolValue = x265_atobool(value, bLocalError);
+    if (bLocalError)
+    {
+        bError = true;
+        return value;
+    }
+
+    return boolValue ? "false" : "true";
+}
+
 #define atobool(str) (x265_atobool(str, bError))
 
 int x265_scenecut_aware_qp_param_parse(x265_param* p, const char* name, const char* value)
@@ -880,17 +896,20 @@ int x265_zone_param_parse(x265_param* p, const char* name, const char* value)
     if (!strncmp(name, "no-", 3))
     {
         name += 3;
-        value = !value || x265_atobool(value, bError) ? "false" : "true";
+        value = invertBooleanAliasValue(value, bError);
     }
     else if (!strncmp(name, "no", 2))
     {
         name += 2;
-        value = !value || x265_atobool(value, bError) ? "false" : "true";
+        value = invertBooleanAliasValue(value, bError);
     }
     else if (!value)
         value = "true";
     else if (value[0] == '=')
         value++;
+
+    if (bError)
+        return X265_PARAM_BAD_VALUE;
 
 #define OPT(STR) else if (!strcmp(name, STR))
 #define OPT2(STR1, STR2) else if (!strcmp(name, STR1) || !strcmp(name, STR2))
@@ -1010,17 +1029,22 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     if (!strncmp(name, "no-", 3))
     {
         name += 3;
-        value = !value || x265_atobool(value, bError) ? "false" : "true";
+        value = invertBooleanAliasValue(value, bError);
+        bValueWasNull = false;
     }
     else if (!strncmp(name, "no", 2))
     {
         name += 2;
-        value = !value || x265_atobool(value, bError) ? "false" : "true";
+        value = invertBooleanAliasValue(value, bError);
+        bValueWasNull = false;
     }
     else if (!value)
         value = "true";
     else if (value[0] == '=')
         value++;
+
+    if (bError)
+        return X265_PARAM_BAD_VALUE;
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4127) // conditional expression is constant
@@ -2796,149 +2820,89 @@ bool parseLambdaFile(x265_param* param)
     return false;
 }
 
+static void applyCompactMaskingStrength(int parsedWindow, double parsedRefQpDelta, double parsedNonRefQpDelta,
+                                        int& maxScenecutWindow, int scenecutWindow[],
+                                        double refQpDelta[], double nonRefQpDelta[])
+{
+    if (parsedWindow > 0)
+        maxScenecutWindow = parsedWindow;
+    if (parsedRefQpDelta > 0)
+        refQpDelta[0] = parsedRefQpDelta;
+    if (parsedNonRefQpDelta > 0)
+        nonRefQpDelta[0] = parsedNonRefQpDelta;
+
+    scenecutWindow[0] = maxScenecutWindow / 6;
+    for (int i = 1; i < 6; i++)
+    {
+        scenecutWindow[i] = maxScenecutWindow / 6;
+        refQpDelta[i] = refQpDelta[i - 1] - (0.15 * refQpDelta[i - 1]);
+        nonRefQpDelta[i] = nonRefQpDelta[i - 1] - (0.15 * nonRefQpDelta[i - 1]);
+    }
+}
+
 bool parseMaskingStrength(x265_param* p, const char* value)
 {
-    bool bError = false;
-    int window1[6];
-    double refQpDelta1[6], nonRefQpDelta1[6];
-    if (p->bEnableSceneCutAwareQp == FORWARD)
-    {
-        if (3 == sscanf(value, "%d,%lf,%lf", &window1[0], &refQpDelta1[0], &nonRefQpDelta1[0]))
-        {
-            if (window1[0] > 0)
-                p->fwdMaxScenecutWindow = window1[0];
-            if (refQpDelta1[0] > 0)
-                p->fwdRefQpDelta[0] = refQpDelta1[0];
-            if (nonRefQpDelta1[0] > 0)
-                p->fwdNonRefQpDelta[0] = nonRefQpDelta1[0];
+    const int mode = p->bEnableSceneCutAwareQp;
+    if (mode != FORWARD && mode != BACKWARD && mode != BI_DIRECTIONAL)
+        return false;
 
-            p->fwdScenecutWindow[0] = p->fwdMaxScenecutWindow / 6;
-            for (int i = 1; i < 6; i++)
-            {
-                p->fwdScenecutWindow[i] = p->fwdMaxScenecutWindow / 6;
-                p->fwdRefQpDelta[i] = p->fwdRefQpDelta[i - 1] - (0.15 * p->fwdRefQpDelta[i - 1]);
-                p->fwdNonRefQpDelta[i] = p->fwdNonRefQpDelta[i - 1] - (0.15 * p->fwdNonRefQpDelta[i - 1]);
-            }
-        }
-        else if (18 == sscanf(value, "%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf"
-            , &window1[0], &refQpDelta1[0], &nonRefQpDelta1[0], &window1[1], &refQpDelta1[1], &nonRefQpDelta1[1]
-            , &window1[2], &refQpDelta1[2], &nonRefQpDelta1[2], &window1[3], &refQpDelta1[3], &nonRefQpDelta1[3]
-            , &window1[4], &refQpDelta1[4], &nonRefQpDelta1[4], &window1[5], &refQpDelta1[5], &nonRefQpDelta1[5]))
-        {
-            p->fwdMaxScenecutWindow = 0;
-            for (int i = 0; i < 6; i++)
-            {
-                p->fwdScenecutWindow[i] = window1[i];
-                p->fwdRefQpDelta[i] = refQpDelta1[i];
-                p->fwdNonRefQpDelta[i] = nonRefQpDelta1[i];
-                p->fwdMaxScenecutWindow += p->fwdScenecutWindow[i];
-            }
-        }
-        else
-        {
-            x265_log(NULL, X265_LOG_ERROR, "Specify all the necessary offsets for masking-strength \n");
-            bError = true;
-        }
-    }
-    else if (p->bEnableSceneCutAwareQp == BACKWARD)
+    const int directions = mode == BI_DIRECTIONAL ? 2 : 1;
+    int window[12];
+    double refQpDelta[12], nonRefQpDelta[12];
+    int count = 0;
+    while (count < directions * 6)
     {
-        if (3 == sscanf(value, "%d,%lf,%lf", &window1[0], &refQpDelta1[0], &nonRefQpDelta1[0]))
-        {
-            if (window1[0] > 0)
-                p->bwdMaxScenecutWindow = window1[0];
-            if (refQpDelta1[0] > 0)
-                p->bwdRefQpDelta[0] = refQpDelta1[0];
-            if (nonRefQpDelta1[0] > 0)
-                p->bwdNonRefQpDelta[0] = nonRefQpDelta1[0];
+        char* end;
+        const long duration = strtol(value, &end, 10);
+        if (end == value || *end != ',' || duration < INT_MIN / 6 || duration > INT_MAX / 6)
+            break;
+        window[count] = static_cast<int>(duration);
 
-            p->bwdScenecutWindow[0] = p->bwdMaxScenecutWindow / 6;
-            for (int i = 1; i < 6; i++)
-            {
-                p->bwdScenecutWindow[i] = p->bwdMaxScenecutWindow / 6;
-                p->bwdRefQpDelta[i] = p->bwdRefQpDelta[i - 1] - (0.15 * p->bwdRefQpDelta[i - 1]);
-                p->bwdNonRefQpDelta[i] = p->bwdNonRefQpDelta[i - 1] - (0.15 * p->bwdNonRefQpDelta[i - 1]);
-            }
-        }
-        else if (18 == sscanf(value, "%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf"
-            , &window1[0], &refQpDelta1[0], &nonRefQpDelta1[0], &window1[1], &refQpDelta1[1], &nonRefQpDelta1[1]
-            , &window1[2], &refQpDelta1[2], &nonRefQpDelta1[2], &window1[3], &refQpDelta1[3], &nonRefQpDelta1[3]
-            , &window1[4], &refQpDelta1[4], &nonRefQpDelta1[4], &window1[5], &refQpDelta1[5], &nonRefQpDelta1[5]))
-        {
-            p->bwdMaxScenecutWindow = 0;
-            for (int i = 0; i < 6; i++)
-            {
-                p->bwdScenecutWindow[i] = window1[i];
-                p->bwdRefQpDelta[i] = refQpDelta1[i];
-                p->bwdNonRefQpDelta[i] = nonRefQpDelta1[i];
-                p->bwdMaxScenecutWindow += p->bwdScenecutWindow[i];
-            }
-        }
-        else
-        {
-            x265_log(NULL, X265_LOG_ERROR, "Specify all the necessary offsets for masking-strength \n");
-            bError = true;
-        }
-    }
-    else if (p->bEnableSceneCutAwareQp == BI_DIRECTIONAL)
-    {
-        int window2[6];
-        double refQpDelta2[6], nonRefQpDelta2[6];
-        if (6 == sscanf(value, "%d,%lf,%lf,%d,%lf,%lf", &window1[0], &refQpDelta1[0], &nonRefQpDelta1[0], &window2[0], &refQpDelta2[0], &nonRefQpDelta2[0]))
-        {
-            if (window1[0] > 0)
-                p->fwdMaxScenecutWindow = window1[0];
-            if (refQpDelta1[0] > 0)
-                p->fwdRefQpDelta[0] = refQpDelta1[0];
-            if (nonRefQpDelta1[0] > 0)
-                p->fwdNonRefQpDelta[0] = nonRefQpDelta1[0];
-            if (window2[0] > 0)
-                p->bwdMaxScenecutWindow = window2[0];
-            if (refQpDelta2[0] > 0)
-                p->bwdRefQpDelta[0] = refQpDelta2[0];
-            if (nonRefQpDelta2[0] > 0)
-                p->bwdNonRefQpDelta[0] = nonRefQpDelta2[0];
+        value = end + 1;
+        refQpDelta[count] = strtod(value, &end);
+        if (end == value || *end != ',' || !std::isfinite(refQpDelta[count]))
+            break;
 
-            p->fwdScenecutWindow[0] = p->fwdMaxScenecutWindow / 6;
-            p->bwdScenecutWindow[0] = p->bwdMaxScenecutWindow / 6;
-            for (int i = 1; i < 6; i++)
-            {
-                p->fwdScenecutWindow[i] = p->fwdMaxScenecutWindow / 6;
-                p->bwdScenecutWindow[i] = p->bwdMaxScenecutWindow / 6;
-                p->fwdRefQpDelta[i] = p->fwdRefQpDelta[i - 1] - (0.15 * p->fwdRefQpDelta[i - 1]);
-                p->fwdNonRefQpDelta[i] = p->fwdNonRefQpDelta[i - 1] - (0.15 * p->fwdNonRefQpDelta[i - 1]);
-                p->bwdRefQpDelta[i] = p->bwdRefQpDelta[i - 1] - (0.15 * p->bwdRefQpDelta[i - 1]);
-                p->bwdNonRefQpDelta[i] = p->bwdNonRefQpDelta[i - 1] - (0.15 * p->bwdNonRefQpDelta[i - 1]);
-            }
-        }
-        else if (36 == sscanf(value, "%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf,%d,%lf,%lf"
-            , &window1[0], &refQpDelta1[0], &nonRefQpDelta1[0], &window1[1], &refQpDelta1[1], &nonRefQpDelta1[1]
-            , &window1[2], &refQpDelta1[2], &nonRefQpDelta1[2], &window1[3], &refQpDelta1[3], &nonRefQpDelta1[3]
-            , &window1[4], &refQpDelta1[4], &nonRefQpDelta1[4], &window1[5], &refQpDelta1[5], &nonRefQpDelta1[5]
-            , &window2[0], &refQpDelta2[0], &nonRefQpDelta2[0], &window2[1], &refQpDelta2[1], &nonRefQpDelta2[1]
-            , &window2[2], &refQpDelta2[2], &nonRefQpDelta2[2], &window2[3], &refQpDelta2[3], &nonRefQpDelta2[3]
-            , &window2[4], &refQpDelta2[4], &nonRefQpDelta2[4], &window2[5], &refQpDelta2[5], &nonRefQpDelta2[5]))
+        value = end + 1;
+        nonRefQpDelta[count] = strtod(value, &end);
+        if (end == value || (*end != ',' && *end != '\0') || !std::isfinite(nonRefQpDelta[count]))
+            break;
+
+        count++;
+        if (*end == '\0')
         {
-            p->fwdMaxScenecutWindow = 0;
-            p->bwdMaxScenecutWindow = 0;
-            for (int i = 0; i < 6; i++)
+            if (count != directions && count != directions * 6)
+                break;
+            const bool compact = count == directions;
+            for (int i = 0; i < directions; i++)
             {
-                p->fwdScenecutWindow[i] = window1[i];
-                p->fwdRefQpDelta[i] = refQpDelta1[i];
-                p->fwdNonRefQpDelta[i] = nonRefQpDelta1[i];
-                p->bwdScenecutWindow[i] = window2[i];
-                p->bwdRefQpDelta[i] = refQpDelta2[i];
-                p->bwdNonRefQpDelta[i] = nonRefQpDelta2[i];
-                p->fwdMaxScenecutWindow += p->fwdScenecutWindow[i];
-                p->bwdMaxScenecutWindow += p->bwdScenecutWindow[i];
+                const bool forward = (mode & FORWARD) && i == 0;
+                int& maxWindow = forward ? p->fwdMaxScenecutWindow : p->bwdMaxScenecutWindow;
+                int* windows = forward ? p->fwdScenecutWindow : p->bwdScenecutWindow;
+                double* refDeltas = forward ? p->fwdRefQpDelta : p->bwdRefQpDelta;
+                double* nonRefDeltas = forward ? p->fwdNonRefQpDelta : p->bwdNonRefQpDelta;
+                if (compact)
+                    applyCompactMaskingStrength(window[i], refQpDelta[i], nonRefQpDelta[i],
+                                                maxWindow, windows, refDeltas, nonRefDeltas);
+                else
+                {
+                    maxWindow = 0;
+                    for (int j = 0; j < 6; j++)
+                    {
+                        const int index = i * 6 + j;
+                        windows[j] = window[index];
+                        refDeltas[j] = refQpDelta[index];
+                        nonRefDeltas[j] = nonRefQpDelta[index];
+                        maxWindow += windows[j];
+                    }
+                }
             }
+            return false;
         }
-        else
-        {
-            x265_log(NULL, X265_LOG_ERROR, "Specify all the necessary offsets for masking-strength \n");
-            bError = true;
-        }
+        value = end + 1;
     }
-    return bError;
+    x265_log(nullptr, X265_LOG_ERROR, "Specify all the necessary offsets for masking-strength\n");
+    return true;
 }
 
 void x265_copy_params(x265_param* dst, x265_param* src)

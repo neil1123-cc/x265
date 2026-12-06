@@ -40,39 +40,41 @@ namespace X265_NS {
     public:
         RingMem();
         ~RingMem();
+        RingMem(const RingMem&) = delete;
+        RingMem& operator=(const RingMem&) = delete;
 
         bool skipRead(int32_t cnt);
 
         bool skipWrite(int32_t cnt);
 
-        ///< initialize
-        ///< protectRW: if use the semaphore the protect the write and read operation.
+        // One producer and one consumer may share the ring. Without semaphores,
+        // reads on an empty ring and writes on a full ring fail immediately.
         bool init(int32_t itemSize, int32_t itemCnt, const char *name, bool protectRW = false);
         ///< finalize
         void release();
 
-        typedef void(*fnRWSharedData)(void *dst, void *src, int32_t size);
+        using fnRWSharedData = void (*)(void *dst, void *src, int32_t size);
 
         ///< data read
         bool readNext(void* dst, fnRWSharedData callback);
         ///< data write
         bool writeData(void *data, fnRWSharedData callback);
 
-    private:        
+    private:
+        bool transfer(uint32_t count, bool reading, void* data, fnRWSharedData callback);
+
         bool    m_initialized;
-        bool    m_protectRW;
 
         int32_t m_itemSize;
         int32_t m_itemCnt;
-        ///< data pool
-        void   *m_dataPool;
-        typedef struct {
-            ///< index to write
-            int32_t m_write;
-            ///< index to read
-            int32_t m_read;
-            
-        }ShrMemCtrl;
+        size_t  m_mappingSize;
+        struct ShrMemCtrl
+        {
+            uint32_t write;
+            uint32_t read;
+            uint32_t itemSize;
+            uint32_t capacityAndMode;
+        };
 
         ShrMemCtrl *m_shrMem;
 #ifdef _WIN32

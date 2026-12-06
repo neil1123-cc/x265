@@ -981,9 +981,11 @@ void Encoder::updateVbvPlan(RateControl* rc)
     for (int i = 0; i < m_param->frameNumThreads; i++)
     {
         FrameEncoder *encoder = m_frameEncoder[i];
-        if (encoder->m_rce.isActive && encoder->m_rce.poc != rc->m_curSlice->m_poc)
+        if (encoder->m_rce.isActive.load() && encoder->m_rce.poc != rc->m_curSlice->m_poc)
         {
-            int64_t bits = m_param->rc.bEnableConstVbv ? (int64_t)encoder->m_rce.frameSizePlanned : (int64_t)X265_MAX(encoder->m_rce.frameSizeEstimated, encoder->m_rce.frameSizePlanned);
+            const double estimated = encoder->m_rce.frameSizeEstimated.load();
+            const double planned = encoder->m_rce.frameSizePlanned;
+            const int64_t bits = (int64_t)(m_param->rc.bEnableConstVbv ? planned : X265_MAX(estimated, planned));
             rc->m_bufferFill -= bits;
             rc->m_bufferFill = X265_MAX(rc->m_bufferFill, 0);
             rc->m_bufferFill += encoder->m_rce.bufferRate;
@@ -1554,6 +1556,15 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 inputPic[view] = pic_in + view;
         }
 
+        // Static zones keep the first-pass frame structure for the full encode.
+        if (m_zoneParam->bResetZoneConfig && m_zoneParam->rc.zonefileCount && m_rateControl->m_rce2Pass &&
+            m_pocLast >= m_rateControl->m_numEntries - 1)
+        {
+            x265_log(m_param, X265_LOG_ERROR, "2nd pass has more frames than 1st pass (%d)\n", m_rateControl->m_numEntries);
+            m_aborted = true;
+            return -1;
+        }
+
         x265_param* p = (m_reconfigure || m_reconfigureRc || m_param->bConfigRCFrame) ? m_latestParam : m_param;
         Frame* inFrame[MAX_LAYERS];
         for (int layer = 0; layer < m_param->numLayers; layer++)
@@ -1631,6 +1642,8 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 inFrame[layer]->m_gaussianPicValid = false;
                 inFrame[layer]->m_edgeBitPicValid = false;
                 inFrame[layer]->m_isInsideWindow = 0;
+                inFrame[layer]->m_forwardScenecut = -1;
+                inFrame[layer]->m_backwardScenecut = -1;
                 inFrame[layer]->m_tempLayer = 0;
                 inFrame[layer]->m_sameLayerRefPic = 0;
 #if ENABLE_MULTIVIEW
@@ -1680,19 +1693,36 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             inFrame[layer]->m_pts = inputPic[0]->pts;
             inFrame[layer]-> vbvEndFlag = inputPic[0]->vbvEndFlag;
 
-            if ((m_param->bEnableSceneCutAwareQp & BACKWARD) && m_param->rc.bStatRead)
+            if (m_param->bEnableSceneCutAwareQp && m_param->rc.bStatRead &&
+                inFrame[layer]->m_poc < m_rateControl->m_numEntries)
             {
-                RateControlEntry* rcEntry = NULL;
-                rcEntry = &(m_rateControl->m_rce2Pass[inFrame[layer]->m_poc]);
-                if (rcEntry->scenecut)
+                const int poc = inFrame[layer]->m_poc;
+                const bool scenecut = m_rateControl->m_rce2Pass[poc].scenecut;
+                if (m_param->bEnableSceneCutAwareQp & FORWARD)
                 {
-                    int backwardWindow = X265_MIN(int((m_param->bwdMaxScenecutWindow / 1000.0) * (m_param->fpsNum / m_param->fpsDenom)), p->lookaheadDepth);
+                    int maxWindowSize = int((m_param->fwdMaxScenecutWindow / 1000.0) *
+                        ((double)m_param->fpsNum / m_param->fpsDenom) + 0.5);
+                    if (scenecut && (m_rateControl->m_lastScenecut < 0 ||
+                        poc > m_rateControl->m_lastScenecut + maxWindowSize))
+                        m_rateControl->m_lastScenecut = poc;
+                    // Associate cuts in display order before frame threads can reorder the work.
+                    inFrame[layer]->m_forwardScenecut = m_rateControl->m_lastScenecut;
+                }
+                if (m_param->bEnableSceneCutAwareQp & BACKWARD)
+                {
+                    int backwardWindow = X265_MIN(int((m_param->bwdMaxScenecutWindow / 1000.0) *
+                        ((double)m_param->fpsNum / m_param->fpsDenom)), p->lookaheadDepth);
+                    int frameCount = m_param->totalFrames > 0 ?
+                        X265_MIN(m_param->totalFrames, m_rateControl->m_numEntries) : m_rateControl->m_numEntries;
+                    backwardWindow = X265_MIN(backwardWindow, frameCount - poc - 1);
+                    // Record the nearest first-pass cut. Its picture may not arrive in this input.
                     for (int i = 1; i <= backwardWindow; i++)
                     {
-                        int frameNum = inFrame[layer]->m_poc - i;
-                        Frame* frame = m_lookahead->m_inputQueue.getPOC(frameNum, 0);
-                        if (frame)
-                            frame->m_isInsideWindow = BACKWARD_WINDOW;
+                        if (m_rateControl->m_rce2Pass[poc + i].scenecut)
+                        {
+                            inFrame[layer]->m_backwardScenecut = poc + i;
+                            break;
+                        }
                     }
                 }
             }
@@ -2127,7 +2157,7 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
                 }
 
                 /* Write RateControl Frame level stats in multipass encodes */
-                if (m_param->rc.bStatWrite)
+                if (m_param->rc.bStatWrite && !sLayer)
                     if (m_rateControl->writeRateControlFrameStats(outFrame, &curEncoder->m_rce))
                         m_aborted = true;
                 if (pic_out)
@@ -2195,7 +2225,6 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
         }
         if (frameEnc[0] && !pass && (!m_param->chunkEnd || (m_encodedFrameNum < m_param->chunkEnd)))
         {
-
 #if ENABLE_ALPHA || ENABLE_MULTIVIEW
             //Pop non base view pictures from DPB piclist
             for (int layer = 1; layer < m_param->numLayers; layer++)
@@ -2212,21 +2241,13 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             }
 #endif
 
-            if ((m_param->bEnableSceneCutAwareQp & FORWARD) && m_param->rc.bStatRead)
+            if (m_param->bEnableSceneCutAwareQp & BACKWARD)
             {
-                RateControlEntry * rcEntry;
-                rcEntry = &(m_rateControl->m_rce2Pass[frameEnc[0]->m_poc]);
-
-                if (rcEntry->scenecut)
+                for (int layer = 0; layer < m_param->numLayers; layer++)
                 {
-                    if (m_rateControl->m_lastScenecut == -1)
-                        m_rateControl->m_lastScenecut = frameEnc[0]->m_poc;
-                    else
-                    {
-                        int maxWindowSize = int((m_param->fwdMaxScenecutWindow / 1000.0) * (m_param->fpsNum / m_param->fpsDenom) + 0.5);
-                        if (frameEnc[0]->m_poc > (m_rateControl->m_lastScenecut + maxWindowSize))
-                            m_rateControl->m_lastScenecut = frameEnc[0]->m_poc;
-                    }
+                    const int backwardScenecut = frameEnc[layer]->m_backwardScenecut;
+                    if (backwardScenecut >= 0 && (m_param->totalFrames > 0 || backwardScenecut <= m_pocLast))
+                        frameEnc[layer]->m_isInsideWindow = BACKWARD_WINDOW;
                 }
             }
 

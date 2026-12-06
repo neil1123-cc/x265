@@ -781,27 +781,23 @@ static bool testPass2QScaleHistory()
             ok = false;
         }
     }
+    RateControlEntry firstEntry{};
+    firstEntry.sliceType = B_SLICE;
+    firstEntry.qScale = 1.0;
+    firstEntry.coeffBits = 1;
     rc.m_numEntries = 1;
-    rc.m_rce2Pass = X265_MALLOC(RateControlEntry, 1);
-    if (!rc.m_rce2Pass)
-    {
-        rc.destroy();
-        return false;
-    }
-    rc.m_rce2Pass[0] = {};
-    rc.m_rce2Pass[0].sliceType = B_SLICE;
-    rc.m_rce2Pass[0].qScale = 1.0;
-    rc.m_rce2Pass[0].coeffBits = 1;
+    rc.m_rce2Pass = &firstEntry;
     param.logLevel = X265_LOG_NONE;
     for (bool reference : { true, false })
     {
-        rc.m_rce2Pass[0].keptAsRef = reference;
+        firstEntry.keptAsRef = reference;
         if (rc.analyseABR2Pass(1000))
         {
             std::fprintf(stderr, "Pass 2 accepted an initial B frame (reference=%d)\n", reference);
             ok = false;
         }
     }
+    rc.m_rce2Pass = nullptr;
     rc.destroy();
     return ok;
 }
@@ -1327,6 +1323,7 @@ static bool testQG8Grid(int width, int height, bool hevcAq)
         int order = 0;
         rc.m_encOrder = &order;
         rc.m_rce2Pass = &entry;
+        rc.m_numEntries = 1;
         rc.m_cuTreeStats.qpBuffer[0] = packed.data();
         rc.m_cuTreeStats.qpBufPos = 0;
         frame.m_poc = 0;

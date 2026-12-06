@@ -965,9 +965,13 @@ jobs:
       if: matrix.target_cpu == 'x86-64'
       run: build/all/test/Mp4Test.exe
 
-    - name: Motion Regressions
+    - name: Rate Control and Motion Regressions
       if: matrix.target_cpu == 'x86-64'
-      run: build/all/test/TestBench.exe --testbench motion --nobench
+      run: |
+        build/all/test/TestBench.exe --testbench ratecontrol --nobench
+        build/all/test/TestBench.exe --testbench ringmem --nobench
+        build/all/test/TestBench.exe --testbench motion --nobench
+        python x265/.github/scripts/check_ratecontrol_regressions.py --encoder build/all/x265.exe
 
     - name: Package
       run: |
