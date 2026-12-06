@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-x86-64-${{ inputs.profile_target || 'all' }}
+  cancel-in-progress: false
+  queue: max
+
 env:
   PROFILE_TARGET: ${{ inputs.profile_target || 'all' }}
 

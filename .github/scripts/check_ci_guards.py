@@ -5488,6 +5488,12 @@ def validate_required_snippets(repo_root, bash):
         fail('Build PGO must grant contents write permission only to the publish job', build_pgo_path)
     if any('permissions' in job for name, job in pgo_jobs.items() if name != 'publish'):
         fail('Build PGO must grant contents write permission only to the publish job', build_pgo_path)
+    if build_pgo.get('concurrency') != {
+        'group': "${{ github.workflow }}-${{ github.ref }}-x86-64-${{ inputs.profile_target || 'all' }}",
+        'cancel-in-progress': False,
+        'queue': 'max',
+    }:
+        fail('Build PGO must queue whole runs by source ref and profile target to preserve training order', build_pgo_path)
     pgo_concurrency = pgo_publish.get('concurrency')
     if not isinstance(pgo_concurrency, dict):
         fail('Build PGO publish job must declare concurrency', build_pgo_path)

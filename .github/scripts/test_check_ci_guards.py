@@ -537,6 +537,8 @@ def preferred_bash():
 
 
 def run_checker(repo, checks=None):
+    # Equal-sized fixture mutations can share a filesystem timestamp.
+    helper_module.clear_runtime_caches()
     command = ['check_ci_guards.py', '--repo-root', str(repo)]
     bash = preferred_bash()
     if bash:
@@ -1293,6 +1295,14 @@ def main():
         repo = tmp_root / 'pass-repo'
         write_repo(repo, __file__)
         expect_pass(run_checker(repo, checks=BASELINE_CHECKS))
+        smoke_path = runtime_suite(repo)
+        smoke_text = smoke_path.read_text()
+        smoke_stat = smoke_path.stat()
+        nalu_check = 'test "$(wc -c < smoke_nalu_future.hevc)" -gt "$(wc -c < smoke_nalu_base.hevc)"'
+        fixture_replace_text(smoke_path, nalu_check, nalu_check.replace(' -gt ', ' -ge '))
+        os.utime(smoke_path, ns=(smoke_stat.st_atime_ns, smoke_stat.st_mtime_ns))
+        expect_fail(run_checker(repo, checks=('nalu-file-smoke',)), 'Nalu-file smoke must require the future-POC SEI payload')
+        smoke_path.write_text(smoke_text)
         seed_abr_guard_sources(repo)
         for check in (
             'abr-analysis-slot-wait',
@@ -3747,6 +3757,8 @@ def main():
             case(lambda repo: replace_text(build_pgo_workflow(repo), '      profile_target:', "      target_cpu:\n        description: Target CPU branch to publish profdata for\n        required: false\n        default: x86-64\n        type: choice\n        options:\n          - x86-64\n          - haswell\n      profile_target:", count=1), 'Build PGO workflow_dispatch must not expose target_cpu input; generated PGO profdata is x86-64 baseline only', 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), '        default: all', '        default: 8b-lib'), 'Build PGO profile_target input must default to all', 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), '          - all', '          - all\n          - 10b-lib'), 'Build PGO profile_target input must offer 8b-lib, 12b-lib, and all in order', 'required-snippets'),
+            case(lambda repo: replace_text(build_pgo_workflow(repo), "  group: ${{ github.workflow }}-${{ github.ref }}-x86-64-${{ inputs.profile_target || 'all' }}", '  group: ${{ github.run_id }}', count=1), 'Build PGO must queue whole runs by source ref and profile target to preserve training order', 'required-snippets'),
+            case(lambda repo: replace_text(build_pgo_workflow(repo), '  cancel-in-progress: false\n  queue: max', '  cancel-in-progress: true\n  queue: max', count=1), 'Build PGO must queue whole runs by source ref and profile target to preserve training order', 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), "      group: profdata-x86-64-${{ inputs.profile_target || 'all' }}", '      group: ${{ github.workflow }}-${{ github.ref }}'), 'Build PGO concurrency group must serialize by destination profdata branch', 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), '      queue: max', '      queue: single', count=1), 'Build PGO concurrency must queue completed training results for publication', 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), '    if: inputs.publish', '    if: always()', count=1), 'Build PGO may publish only when inputs.publish is true', 'required-snippets'),
