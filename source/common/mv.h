@@ -38,6 +38,9 @@ struct MV
 {
 public:
 
+    static constexpr int32_t QPEL_MIN = -32768;
+    static constexpr int32_t QPEL_MAX = 32767;
+
     union {
         struct { int32_t x, y; };
 
@@ -98,6 +101,12 @@ public:
     bool checkRange(const MV& _min, const MV& _max) const
     {
         return x >= _min.x && x <= _max.x && y >= _min.y && y <= _max.y;
+    }
+
+    MV scaledClippedQPel(int32_t scale) const
+    {
+        return MV((int32_t)x265_clip3<int64_t>(QPEL_MIN, QPEL_MAX, (int64_t)x * scale),
+                  (int32_t)x265_clip3<int64_t>(QPEL_MIN, QPEL_MAX, (int64_t)y * scale));
     }
 
     void set(int32_t _x, int32_t _y) { x = _x; y = _y; }

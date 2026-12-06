@@ -373,8 +373,8 @@ void Lowres::init(PicYuv* origPic, int poc, bool bEnableTemporalFilter)
 
     for (int i = 0; i < bframes + 2; i++)
     {
-        lowresMvs[0][i][0].x = 0x7FFF;
-        lowresMvs[1][i][0].x = 0x7FFF;
+        lowresMvs[0][i][0].x = MV_NOT_SEARCHED;
+        lowresMvs[1][i][0].x = MV_NOT_SEARCHED;
     }
 
     for (int i = 0; i < bframes + 2; i++)

@@ -186,6 +186,10 @@ struct PicQPAdaptationLayer
 /* lowres buffers, sizes and strides */
 struct Lowres : public ReferencePlanes
 {
+    // The first lowres MV shares its x component with the search state.
+    static constexpr int32_t MV_NOT_SEARCHED = INT32_MAX;
+    static constexpr int32_t MV_SEARCH_IN_PROGRESS = INT32_MAX - 1;
+
     pixel *buffer[4] = {};
     pixel *lowerResBuffer[4] = {}; // Level-0 buffer
 

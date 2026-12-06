@@ -325,7 +325,7 @@ void weightAnalyse(Slice& slice, Frame& frame, x265_param& param)
                 mvs = fenc.lowresMvs[list][diffPoc];
 
                 /* test whether this motion search was performed by lookahead */
-                if (mvs[0].x == 0x7FFF)
+                if (mvs[0].x == Lowres::MV_NOT_SEARCHED)
                     mvs = 0;
                 /* chroma borders are extended unconditionally at frame-input
                  * time in Encoder::encode(); no lazy extension needed here */
