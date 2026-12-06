@@ -30,7 +30,7 @@
 using namespace X265_NS;
 
 namespace {
-bool addPlanePixelsToFrameSize(uint64_t& frameSize, int width, int height, int csp)
+bool addYuvPlanePixelsToFrameSize(uint64_t& frameSize, int width, int height, int csp)
 {
     for (int i = 0; i < x265_cli_csps[csp].planes; i++)
     {
@@ -74,7 +74,7 @@ YUVOutput::YUVOutput(const char *filename, int w, int h, uint32_t d, int csp, in
         return;
     }
 
-    if (!addPlanePixelsToFrameSize(frameSize, width, height, colorSpace))
+    if (!addYuvPlanePixelsToFrameSize(frameSize, width, height, colorSpace))
     {
         delete [] buf;
         buf = nullptr;
