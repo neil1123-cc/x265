@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 
 
 def main():
@@ -32,12 +33,12 @@ def main():
                 subprocess.run(encode, stdout=log, **options)
                 subprocess.run(decode, stdout=log, **options)
                 result = subprocess.run(probe, stdout=subprocess.PIPE, **options)
-            except subprocess.TimeoutExpired as error:
-                name = Path(error.cmd[0]).name
-                raise SystemExit(f'Lookahead flush attempt {attempt}: {name} timed out after '
-                                 f'{args.timeout}s. See {log_path.resolve()}.') from None
-            except (subprocess.CalledProcessError, OSError) as error:
-                raise SystemExit(f'Lookahead flush attempt {attempt}: {error}. '
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as error:
+                log.flush()
+                print(log_path.read_text(encoding='utf-8', errors='replace')[-8000:], file=sys.stderr)
+                detail = (f'{Path(error.cmd[0]).name} timed out after {args.timeout}s'
+                          if isinstance(error, subprocess.TimeoutExpired) else str(error))
+                raise SystemExit(f'Lookahead flush attempt {attempt}: {detail}. '
                                  f'See {log_path.resolve()}.') from None
             if result.stdout.strip() != str(frames).encode('ascii'):
                 raise SystemExit(f'Lookahead flush attempt {attempt}: expected {frames} decoded frames, '

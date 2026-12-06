@@ -6180,8 +6180,8 @@ def validate_windows_dependency_smoke_scope(repo_root):
         fail('Build workflow Setup Shared Dependencies (Runtime Smokes) step is missing with inputs', build_path)
     if runtime_with_values.get('ffmpeg-cache-suffix') == warning_scan_with_values.get('ffmpeg-cache-suffix'):
         fail('Build workflow runtime-smoke FFmpeg cache suffix must differ from warning-scan library-only cache suffix', build_path)
-    if runtime_with_values.get('ffmpeg-cache-suffix') != 'lavf-cli-v5-clang':
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must pin ffmpeg-cache-suffix=lavf-cli-v5-clang', build_path)
+    if runtime_with_values.get('ffmpeg-cache-suffix') != 'lavf-cli-v6-clang':
+        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must pin ffmpeg-cache-suffix=lavf-cli-v6-clang', build_path)
     ffmpeg_configure = runtime_with_values.get('ffmpeg-configure')
     if not isinstance(ffmpeg_configure, str):
         fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must provide ffmpeg-configure', build_path)
@@ -6195,9 +6195,9 @@ def validate_windows_dependency_smoke_scope(repo_root):
         '--enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc',
         '--enable-parser=h264,hevc',
         '--enable-encoder=wrapped_avframe,ffv1,rawvideo',
-        '--enable-muxer=matroska,rawvideo,yuv4mpegpipe',
+        '--enable-muxer=matroska,rawvideo,yuv4mpegpipe,null',
     ):
-        if required not in ffmpeg_configure:
+        if not any(required in line.split() for line in shell_active_logical_lines(ffmpeg_configure)):
             fail(f'Build workflow runtime-smoke FFmpeg config must enable dependency: {required}', build_path)
     if runtime_with_values.get('use-gop-muxer') != 'true':
         fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must enable GOP muxer', build_path)

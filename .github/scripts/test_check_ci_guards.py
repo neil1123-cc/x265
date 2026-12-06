@@ -3887,13 +3887,13 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    "      - name: Setup Shared Dependencies (Runtime Smokes)\n        if: matrix.target_cpu == 'x86-64'\n        uses: ./x265/.github/actions/setup-windows-deps\n        with:\n          ffmpeg-cache-suffix: lavf-cli-v5-clang",
-                    "      - name: Setup Shared Dependencies (Runtime Smokes)\n        if: matrix.target_cpu == 'x86-64'\n        uses: ./x265/.github/actions/setup-windows-deps\n        with:\n          ffmpeg-cache-suffix: lavf-cli-v4-clang",
+                    '          ffmpeg-cache-suffix: lavf-cli-v6-clang',
+                    '          ffmpeg-cache-suffix: lavf-cli-v5-clang',
                 ),
-                'Build workflow Setup Shared Dependencies (Runtime Smokes) must pin ffmpeg-cache-suffix=lavf-cli-v5-clang',
+                'Build workflow Setup Shared Dependencies (Runtime Smokes) must pin ffmpeg-cache-suffix=lavf-cli-v6-clang',
                 'windows-dependency-smoke-scope',
             ),
-            case(lambda repo: replace_text(build_workflow(repo), '          ffmpeg-cache-suffix: lavf-cli-v5-clang', '          ffmpeg-cache-suffix: lavf-v4-clang', count=1), 'Build workflow runtime-smoke FFmpeg cache suffix must differ from warning-scan library-only cache suffix', 'windows-dependency-smoke-scope'),
+            case(lambda repo: replace_text(build_workflow(repo), '          ffmpeg-cache-suffix: lavf-cli-v6-clang', '          ffmpeg-cache-suffix: lavf-v4-clang', count=1), 'Build workflow runtime-smoke FFmpeg cache suffix must differ from warning-scan library-only cache suffix', 'windows-dependency-smoke-scope'),
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
@@ -3908,7 +3908,16 @@ def main():
             case(lambda repo: replace_text(build_workflow(repo), '              --enable-indev=lavfi --enable-filter=testsrc2,scale', '              --enable-indev=lavfi --enable-filter=testsrc2', count=1), 'Build workflow runtime-smoke FFmpeg config must enable dependency: --enable-filter=testsrc2,scale', 'windows-dependency-smoke-scope'),
             case(lambda repo: replace_text(build_workflow(repo), '              --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc', '              --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe', count=1), 'Build workflow runtime-smoke FFmpeg config must enable dependency: --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc', 'windows-dependency-smoke-scope'),
             case(lambda repo: replace_text(build_workflow(repo), '              --enable-parser=h264,hevc', '              --enable-parser=h264', count=1), 'Build workflow runtime-smoke FFmpeg config must enable dependency: --enable-parser=h264,hevc', 'windows-dependency-smoke-scope'),
-            case(lambda repo: replace_text(build_workflow(repo), '              --enable-encoder=wrapped_avframe,ffv1,rawvideo --enable-muxer=matroska,rawvideo,yuv4mpegpipe', '              --enable-encoder=rawvideo --enable-muxer=yuv4mpegpipe', count=1), 'Build workflow runtime-smoke FFmpeg config must enable dependency: --enable-encoder=wrapped_avframe,ffv1,rawvideo', 'windows-dependency-smoke-scope'),
+            case(lambda repo: replace_text(build_workflow(repo), '              --enable-encoder=wrapped_avframe,ffv1,rawvideo --enable-muxer=matroska,rawvideo,yuv4mpegpipe,null', '              --enable-encoder=rawvideo --enable-muxer=matroska,rawvideo,yuv4mpegpipe,null', count=1), 'Build workflow runtime-smoke FFmpeg config must enable dependency: --enable-encoder=wrapped_avframe,ffv1,rawvideo', 'windows-dependency-smoke-scope'),
+            case(
+                lambda repo: replace_text(
+                    build_workflow(repo),
+                    '--enable-muxer=matroska,rawvideo,yuv4mpegpipe,null',
+                    '--enable-muxer=matroska,rawvideo,yuv4mpegpipe',
+                ),
+                'Build workflow runtime-smoke FFmpeg config must enable dependency: --enable-muxer=matroska,rawvideo,yuv4mpegpipe,null',
+                'windows-dependency-smoke-scope',
+            ),
             case(lambda repo: replace_text(build_workflow(repo), "          use-gop-muxer: 'true'", "          use-gop-muxer: 'false'", count=1), 'Build workflow Setup Shared Dependencies (Runtime Smokes) must enable GOP muxer', 'windows-dependency-smoke-scope'),
             case(lambda repo: replace_text(build_workflow(repo), "          use-mimalloc: 'true'", "          use-mimalloc: 'false'", count=1), 'Build workflow Setup Shared Dependencies (Runtime Smokes) must keep mimalloc enabled', 'windows-dependency-smoke-scope'),
             case(lambda repo: replace_text(build_workflow(repo), "          use-obuparse: 'true'", "          use-obuparse: 'false'", count=1), 'Build workflow Setup Shared Dependencies (Runtime Smokes) must keep obuparse enabled', 'windows-dependency-smoke-scope'),
