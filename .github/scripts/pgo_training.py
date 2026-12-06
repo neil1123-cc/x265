@@ -166,6 +166,7 @@ def train(tools, depth, output):
             raise ValueError(f"PGO workload failed validation: {name} (exit {result.returncode})\n{result.stdout}")
         if name == "720p_color_dispatch" and "AVX2" not in asm[0].split():
             raise ValueError(f"PGO dispatch workload did not use AVX2: {asm[0]}")
+        print(result.stdout, end="", flush=True)
         print(f"[{depth}bit-{name}] {frames[0]} frames, CPU capabilities: {asm[0]}", flush=True)
         profiles[profile.name] = {"sha256": file_digest(profile), "frames": int(frames[0]), "asm": asm[0]}
     write_manifest(output / "shard.json", build_identity() | {
