@@ -215,6 +215,19 @@ def validate_profiling_smoke_helper(repo_root, bash):
     )
 
 
+def validate_ci_compile_cmake_args(active_lines, path, description):
+    start = require_single_line_index(
+        active_lines, 'cmake_common_args=(', path, f'{description} must define common CMake arguments',
+    )
+    end = next((index for index in range(start + 1, len(active_lines)) if active_lines[index] == ')'), None)
+    if end is None:
+        fail(f'{description} must close the common CMake arguments array', path)
+    for option in ('-DENABLE_UNITY_BUILD', '-DCMAKE_CXX_SCAN_FOR_MODULES'):
+        matches = [line for line in active_lines[start + 1:end] if line.startswith(f'{option}=')]
+        if matches != [f'{option}=OFF']:
+            fail(f'{description} common CMake arguments must set {option}=OFF exactly once', path)
+
+
 def validate_build_profiling_helper(repo_root, bash):
     validate_bash_file(
         repo_root,
@@ -224,6 +237,8 @@ def validate_build_profiling_helper(repo_root, bash):
         required_text=REQUIRED_BUILD_PROFILING_HELPER_SNIPPETS,
         required_message='build profiling helper missing detail',
     )
+    lines = smoke_suite_function_lines(repo_root, BUILD_PROFILING_HELPER, 'init_cmake_common_args', 'missing build profiling helper')
+    validate_ci_compile_cmake_args(lines, repo_root / BUILD_PROFILING_HELPER, 'Build Profiling helper')
 
 
 def validate_verify_ci_archive_helper(repo_root, bash):
@@ -4715,6 +4730,8 @@ def validate_warning_scan_runtime_smokes(repo_root):
 
 
 FULL_EVENT_ENV_VALUE = "${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'true' || 'false' }}"
+BUILD_SKIP_PUSH_EVENT = "github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))"
+PROFILING_SKIP_PUSH_EVENT = "github.event_name == 'push' && (github.event.deleted || !github.event.created)"
 FULL_WARNING_SCAN_SHELL_CONDITION = '[ "${CI_FULL_EVENT}" = \'true\' ]'
 FULL_WARNING_SCAN_STEP_IF = "env.CI_FULL_EVENT == 'true'"
 
@@ -5190,8 +5207,20 @@ def validate_required_snippets(repo_root, bash):
 
     build_profiling_path = repo_root / BUILD_PROFILING_WORKFLOW
     jobs = workflow_jobs(build_profiling, build_profiling_path)
-    if jobs.get('build', {}).get('needs') != 'validate-guardrails':
-        fail('Build Profiling build job must need validate-guardrails', build_profiling_path)
+    profiling_guard = jobs.get('validate-guardrails', {})
+    if profiling_guard.get('if') != '${{ !(' + PROFILING_SKIP_PUSH_EVENT + ') }}' or profiling_guard.get('needs') is not None:
+        fail('Build Profiling validate-guardrails must be a root job that skips tag updates and deletions', build_profiling_path)
+    if workflow_on(build_profiling, build_profiling_path).get('push') != {'tags': ['**']}:
+        fail('Build Profiling push trigger must cover tags only', build_profiling_path)
+    profiling_concurrency = build_profiling.get('concurrency')
+    expected_group = '${{ github.workflow }}-${{ (' + PROFILING_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}'
+    if not isinstance(profiling_concurrency, dict) or profiling_concurrency.get('group') != expected_group:
+        fail('Build Profiling concurrency must isolate skipped pushes and serialize other events by workflow/ref', build_profiling_path)
+    if profiling_concurrency.get('cancel-in-progress') is not True:
+        fail('Build Profiling concurrency must cancel in-progress runs in the same group', build_profiling_path)
+    profiling_build = jobs.get('build', {})
+    if profiling_build.get('needs') != 'validate-guardrails' or profiling_build.get('if') is not None:
+        fail('Build Profiling build job must need validate-guardrails and inherit its gate', build_profiling_path)
     profiling_publish = jobs.get('publish-release', {})
     if profiling_publish.get('needs') != ['build', 'validate-guardrails']:
         fail('Build Profiling publish-release job must need build and validate-guardrails', build_profiling_path)
@@ -5716,9 +5745,12 @@ def validate_build_pr_fast_gate(repo_root):
         fail(f'Build workflow pull_request paths missing: {", ".join(missing_paths)}', build_path)
 
     jobs = workflow_jobs(parsed, build_path)
-    build_metadata = jobs.get('build-metadata')
-    if not isinstance(build_metadata, dict):
-        fail('Build workflow must include build-metadata job', build_path)
+    preparation = jobs.get('validate-deps-cache-suffix')
+    if not isinstance(preparation, dict):
+        fail('Build workflow must include validate-deps-cache-suffix job', build_path)
+    root_gate = '${{ !(' + BUILD_SKIP_PUSH_EVENT + ') }}'
+    if preparation.get('if') != root_gate or preparation.get('needs') is not None:
+        fail('validate-deps-cache-suffix must be a root job that skips tag updates and deletions', build_path)
 
     for job_name in PR_SKIPPED_BUILD_JOBS:
         job = jobs.get(job_name)
@@ -5726,44 +5758,45 @@ def validate_build_pr_fast_gate(repo_root):
             fail(f'missing workflow job: {job_name}', build_path)
         if job.get('if') != "github.event_name != 'pull_request'":
             fail(f'Build workflow job {job_name} must be skipped for pull_request fast gate', build_path)
+        if job.get('needs') != 'validate-deps-cache-suffix':
+            fail(f'Build workflow job {job_name} must need validate-deps-cache-suffix', build_path)
 
     linux_gcc = jobs.get('cxx20-linux-gcc-compile-commands')
     if not isinstance(linux_gcc, dict):
         fail('missing workflow job: cxx20-linux-gcc-compile-commands', build_path)
     if linux_gcc.get('if') is not None:
         fail('Build workflow job cxx20-linux-gcc-compile-commands must run for pull_request fast gate', build_path)
+    if linux_gcc.get('needs') != 'validate-deps-cache-suffix':
+        fail('cxx20-linux-gcc-compile-commands must need validate-deps-cache-suffix', build_path)
 
     windows_gcc = jobs.get('cxx20-gcc-compile-commands')
     if not isinstance(windows_gcc, dict):
         fail('missing workflow job: cxx20-gcc-compile-commands', build_path)
     if windows_gcc.get('if') is not None:
         fail('Build workflow job cxx20-gcc-compile-commands must run for pull_request fast gate', build_path)
+    if windows_gcc.get('needs') != 'validate-deps-cache-suffix':
+        fail('cxx20-gcc-compile-commands must need validate-deps-cache-suffix', build_path)
 
-    if build_metadata.get('runs-on') != 'ubuntu-latest':
-        fail('build-metadata must run on ubuntu-latest', build_path)
+    if preparation.get('runs-on') != 'ubuntu-latest':
+        fail('validate-deps-cache-suffix must run on ubuntu-latest', build_path)
 
-    metadata_outputs = build_metadata.get('outputs')
+    metadata_outputs = preparation.get('outputs')
     if not isinstance(metadata_outputs, dict):
-        fail('build-metadata must expose outputs', build_path)
+        fail('validate-deps-cache-suffix must expose metadata outputs', build_path)
     if metadata_outputs.get('latest_tag') != '${{ steps.tag.outputs.version }}':
-        fail('build-metadata must expose latest_tag from Get Latest Tag output', build_path)
+        fail('validate-deps-cache-suffix must expose latest_tag from Get Latest Tag output', build_path)
     if metadata_outputs.get('ci_version') != '${{ steps.ci_version.outputs.version }}':
-        fail('build-metadata must expose ci_version from Get CI Version output', build_path)
+        fail('validate-deps-cache-suffix must expose ci_version from Get CI Version output', build_path)
 
     ci_guardrails = jobs.get('validate-ci-guardrails')
     if not isinstance(ci_guardrails, dict):
         fail('missing workflow job: validate-ci-guardrails', build_path)
     if ci_guardrails.get('needs') is not None:
         fail('validate-ci-guardrails must run independently of build gates', build_path)
+    if ci_guardrails.get('if') != root_gate:
+        fail('validate-ci-guardrails must skip tag updates and deletions', build_path)
     if ci_guardrails.get('runs-on') != 'ubuntu-latest':
         fail('validate-ci-guardrails must run on ubuntu-latest', build_path)
-
-    build_job = jobs.get('build')
-    if not isinstance(build_job, dict):
-        fail('missing workflow job: build', build_path)
-    build_needs = build_job.get('needs')
-    if build_needs != ['validate-deps-cache-suffix', 'build-metadata']:
-        fail('Build workflow job build must need validate-deps-cache-suffix and build-metadata', build_path)
 
     sanitizer = jobs.get('linux-clang-sanitizers')
     if not isinstance(sanitizer, dict):
@@ -5812,7 +5845,7 @@ def validate_build_pr_fast_gate(repo_root):
         require_active_line_contains(validate_release_tag_lines, required, build_path, f'publish-release Validate Release Tag must include: {required}')
     if 'linux-clang-sanitizers' in needs:
         fail('publish-release must not depend on PR fast-gate sanitizer job', build_path)
-    for required in ('validate-ci-guardrails', 'cxx20-warning-scan', 'cxx20-gcc-compile-commands', 'cxx20-linux-gcc-compile-commands', 'build-metadata', 'build'):
+    for required in ('validate-ci-guardrails', 'cxx20-warning-scan', 'cxx20-gcc-compile-commands', 'cxx20-linux-gcc-compile-commands', 'validate-deps-cache-suffix', 'build'):
         if required not in needs:
             fail(f'publish-release must depend on full-gate job: {required}', build_path)
     print('Build PR fast-gate structure validated')
@@ -5946,8 +5979,9 @@ def validate_build_workflow_concurrency(repo_root):
     concurrency = parsed.get('concurrency')
     if not isinstance(concurrency, dict):
         fail('Build workflow must declare concurrency', path)
-    if concurrency.get('group') != '${{ github.workflow }}-${{ github.ref }}':
-        fail('Build workflow concurrency group must serialize by workflow/ref', path)
+    expected_group = '${{ github.workflow }}-${{ (' + BUILD_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}'
+    if concurrency.get('group') != expected_group:
+        fail('Build workflow concurrency must isolate skipped pushes and serialize other events by workflow/ref', path)
     expected_cancel = "${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}"
     if concurrency.get('cancel-in-progress') != expected_cancel:
         fail('Build workflow concurrency must cancel in-progress runs only for non-tag push events', path)
@@ -6000,13 +6034,12 @@ def validate_checkout_scope(repo_root):
 
     common_sparse = '.\n.github\nsource\n'
     expect_sparse('validate-ci-guardrails', common_sparse)
-    expect_sparse('validate-deps-cache-suffix', '.github\n')
+    expect_sparse('validate-deps-cache-suffix', '.\n.github\n')
     expect_sparse('cxx20-warning-scan', common_sparse)
     expect_sparse('cxx20-gcc-compile-commands', common_sparse)
     expect_sparse('cxx20-linux-gcc-compile-commands', common_sparse)
     expect_sparse('linux-clang-sanitizers', common_sparse)
     expect_sparse('build', common_sparse)
-    expect_sparse('build-metadata', '.\n.github\n')
     expect_sparse('publish-release', '.github/scripts/validate_release_assets.sh\n')
 
     release_checkout = workflow_step(parsed, path, 'publish-release', 'Checkout X265')
@@ -6024,10 +6057,12 @@ def validate_checkout_scope(repo_root):
     if release_steps.index(release_checkout) >= release_steps.index(release_validation):
         fail('publish-release Checkout X265 must run before Validate Release Assets', path)
 
-    metadata_step = workflow_step(parsed, path, 'build-metadata', 'Checkout X265')
+    metadata_step = workflow_step(parsed, path, 'validate-deps-cache-suffix', 'Checkout X265')
     metadata_with = metadata_step.get('with')
-    if metadata_with.get('fetch-tags') is not True:
-        fail('build-metadata Checkout X265 must enable fetch-tags', path)
+    if metadata_with.get('fetch-tags') != "${{ github.event_name != 'pull_request' }}":
+        fail('validate-deps-cache-suffix Checkout X265 must fetch tags for non-PR events', path)
+    if metadata_with.get('path') or metadata_step.get('if') is not None:
+        fail('validate-deps-cache-suffix Checkout X265 must check out the workspace root for every allowed event', path)
     print('Checkout scope validated')
 
 
@@ -6056,21 +6091,26 @@ def validate_metadata_history_scope(repo_root, bash):
         'validate-deps-cache-suffix diff fallback must run the exact before/after dependency suffix command without permissive extra flags',
     )
 
-    latest_tag_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'build-metadata', 'Get Latest Tag'))
+    for step_name, step_id in (('Get Latest Tag', 'tag'), ('Get CI Version', 'ci_version')):
+        step = workflow_step(parsed, path, 'validate-deps-cache-suffix', step_name)
+        if step.get('id') != step_id or step.get('if') != "github.event_name != 'pull_request'":
+            fail(f'validate-deps-cache-suffix {step_name} must use id {step_id} and run for non-PR events', path)
+
+    latest_tag_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'validate-deps-cache-suffix', 'Get Latest Tag'))
     for required in (
         'source .github/scripts/ci_version_helpers.sh',
         'version=$(x265_latest_numeric_tag)',
         'echo "version=$version" >> "$GITHUB_OUTPUT"',
     ):
-        require_active_line_contains(latest_tag_lines, required, path, f'build-metadata Get Latest Tag must include: {required}')
+        require_active_line_contains(latest_tag_lines, required, path, f'validate-deps-cache-suffix Get Latest Tag must include: {required}')
 
-    ci_version_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'build-metadata', 'Get CI Version'))
+    ci_version_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'validate-deps-cache-suffix', 'Get CI Version'))
     for required in (
         'source .github/scripts/ci_version_helpers.sh',
         'version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")',
         'echo "version=$version" >> "$GITHUB_OUTPUT"',
     ):
-        require_active_line_contains(ci_version_lines, required, path, f'build-metadata Get CI Version must include: {required}')
+        require_active_line_contains(ci_version_lines, required, path, f'validate-deps-cache-suffix Get CI Version must include: {required}')
     print('Metadata history scope validated')
 
 
@@ -6304,6 +6344,7 @@ def validate_build_compile_scope(repo_root):
     build_path = repo_root / BUILD_WORKFLOW
     parsed = load_yaml(repo_root, BUILD_WORKFLOW)
     active_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Compile X265'))
+    validate_ci_compile_cmake_args(active_lines, build_path, 'Build workflow Compile X265')
     for required in (
         'FULL_COMPILE=false',
         'FULL_COMPILE=true',
@@ -6448,9 +6489,9 @@ def validate_package_scope(repo_root, bash):
     )
     require_active_line_contains(
         active_lines,
-        'version=$(x265_package_version_for_event "${{ needs.build-metadata.outputs.latest_tag }}" "${{ needs.build-metadata.outputs.ci_version }}")',
+        'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}")',
         build_path,
-        'Build workflow Set Package Version must use x265_package_version_for_event with the build-metadata outputs',
+        'Build workflow Set Package Version must use x265_package_version_for_event with the validate-deps-cache-suffix outputs',
     )
 
     profiling_path = repo_root / BUILD_PROFILING_WORKFLOW

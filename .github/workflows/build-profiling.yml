@@ -18,11 +18,12 @@ env:
   X265_RELEASE_VERSION: ${{ inputs.release_version }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'push' && (github.event.deleted || !github.event.created)) && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   validate-guardrails:
+    if: ${{ !(github.event_name == 'push' && (github.event.deleted || !github.event.created)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -270,6 +271,13 @@ jobs:
           .ccache
           .thinlto-cache
         key: ${{ steps.compiler-cache.outputs.key }}
+
+    - name: Save shared NASM cache
+      if: success() && matrix.target_cpu == 'x86-64' && steps.compiler-cache.outputs.nasm-key != '' && steps.compiler-cache.outputs.nasm-cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: .nasm-cache
+        key: ${{ steps.compiler-cache.outputs.nasm-key }}
 
     - name: Set Package Version
       id: package_version

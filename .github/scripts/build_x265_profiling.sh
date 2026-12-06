@@ -59,12 +59,16 @@ init_cmake_common_args() {
     -DENABLE_AVISYNTH=OFF
     -DENABLE_VPYSYNTH=OFF
     -DUSE_MIMALLOC="$use_mimalloc"
-    -DENABLE_UNITY_BUILD=ON
+    -DENABLE_UNITY_BUILD=OFF
+    -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
     -DENABLE_CXX20_WARNING_SCAN=ON
     -DWARNINGS_AS_ERRORS=ON
     -DCMAKE_ASM_NASM_FLAGS=-w-macro-params-legacy
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
   )
+  if [ -n "${X265_NASM_RULES:-}" ]; then
+    cmake_common_args+=("-DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM=$X265_NASM_RULES")
+  fi
   if [ "$#" -gt 0 ]; then
     cmake_common_args+=("$@")
   fi

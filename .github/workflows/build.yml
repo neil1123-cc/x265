@@ -32,11 +32,13 @@ env:
   X265_RELEASE_VERSION: ${{ inputs.release_version }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Keep skipped push events out of the concurrency group for the ref.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))) && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   validate-ci-guardrails:
+    if: ${{ !(github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -56,14 +58,20 @@ jobs:
           python .github/scripts/run_python_ci_guard_bundle.py
 
   validate-deps-cache-suffix:
+    if: ${{ !(github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      latest_tag: ${{ steps.tag.outputs.version }}
+      ci_version: ${{ steps.ci_version.outputs.version }}
     steps:
       - name: Checkout X265
         uses: actions/checkout@v6
         with:
           fetch-depth: 1
+          fetch-tags: ${{ github.event_name != 'pull_request' }}
           sparse-checkout: |
+            .
             .github
 
       - name: Check dependency patch cache suffixes
@@ -94,6 +102,24 @@ jobs:
           fi
 
           python .github/scripts/check_dependency_patch_suffixes.py --before "$before" --after "$after"
+
+      - name: Get Latest Tag
+        id: tag
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          source .github/scripts/ci_version_helpers.sh
+          version=$(x265_latest_numeric_tag)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Get CI Version
+        id: ci_version
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          source .github/scripts/ci_version_helpers.sh
+          version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   cxx20-warning-scan:
     needs: validate-deps-cache-suffix
@@ -888,46 +914,8 @@ jobs:
             exit 1
           fi
 
-  build-metadata:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      latest_tag: ${{ steps.tag.outputs.version }}
-      ci_version: ${{ steps.ci_version.outputs.version }}
-    steps:
-      - name: Checkout X265
-        uses: actions/checkout@v6
-        with:
-          path: x265
-          fetch-depth: 1
-          fetch-tags: true
-          sparse-checkout: |
-            .
-            .github
-
-      - name: Get Latest Tag
-        id: tag
-        shell: bash
-        working-directory: x265
-        run: |
-          source .github/scripts/ci_version_helpers.sh
-          version=$(x265_latest_numeric_tag)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Get CI Version
-        id: ci_version
-        shell: bash
-        working-directory: x265
-        run: |
-          source .github/scripts/ci_version_helpers.sh
-          version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
   build:
-    needs:
-      - validate-deps-cache-suffix
-      - build-metadata
+    needs: validate-deps-cache-suffix
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 240
@@ -1489,10 +1477,14 @@ jobs:
             -DENABLE_AVISYNTH=OFF
             -DENABLE_VPYSYNTH=OFF
             -DUSE_MIMALLOC="${USE_MIMALLOC}"
-            -DENABLE_UNITY_BUILD=ON
+            -DENABLE_UNITY_BUILD=OFF
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             -DCMAKE_ASM_NASM_FLAGS=-w-macro-params-legacy
           )
+          if [ -n "${X265_NASM_RULES:-}" ]; then
+            cmake_common_args+=("-DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM=$X265_NASM_RULES")
+          fi
 
           configure_x265() {
             local build_dir="$1"
@@ -1641,6 +1633,13 @@ jobs:
             .thinlto-cache
           key: ${{ steps.compiler-cache.outputs.key }}
 
+      - name: Save shared NASM cache
+        if: success() && matrix.target_cpu == 'x86-64' && steps.compiler-cache.outputs.nasm-key != '' && steps.compiler-cache.outputs.nasm-cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .nasm-cache
+          key: ${{ steps.compiler-cache.outputs.nasm-key }}
+
       - name: Runtime Smoke Boundary Summary
         run: |
           {
@@ -1722,7 +1721,7 @@ jobs:
         shell: bash
         run: |
           source x265/.github/scripts/ci_version_helpers.sh
-          version=$(x265_package_version_for_event "${{ needs.build-metadata.outputs.latest_tag }}" "${{ needs.build-metadata.outputs.ci_version }}")
+          version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Compress Package
@@ -1754,7 +1753,7 @@ jobs:
       - cxx20-warning-scan
       - cxx20-gcc-compile-commands
       - cxx20-linux-gcc-compile-commands
-      - build-metadata
+      - validate-deps-cache-suffix
       - build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: windows-latest

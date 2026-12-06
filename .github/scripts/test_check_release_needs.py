@@ -13,7 +13,7 @@ BUILD_NEEDS = '''
       - cxx20-warning-scan
       - cxx20-gcc-compile-commands
       - cxx20-linux-gcc-compile-commands
-      - build-metadata
+      - validate-deps-cache-suffix
       - build
     if: startsWith(github.ref, 'refs/tags/')
 '''

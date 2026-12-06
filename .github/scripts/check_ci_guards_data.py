@@ -506,7 +506,6 @@ PR_TRIGGER_PATHS = (
 )
 PR_SKIPPED_BUILD_JOBS = (
     'cxx20-warning-scan',
-    'build-metadata',
     'build',
 )
 
@@ -1381,17 +1380,18 @@ def build_step_requirements():
             'python .github/scripts/check_release_needs.py',
             'python .github/scripts/test_check_release_needs.py',
             'python .github/scripts/test_check_release_version.py',
+            'python .github/scripts/test_check_nasm_cache.py',
             'python .github/scripts/test_check_pgo_consume_chain.py',
         )),
         ('validate-deps-cache-suffix', 'Check dependency patch cache suffixes', (
             'python .github/scripts/check_dependency_patch_suffixes.py',
             'python .github/scripts/check_dependency_patch_suffixes.py --before "$before" --after "$after"',
         )),
-        ('build-metadata', 'Get Latest Tag', (
+        ('validate-deps-cache-suffix', 'Get Latest Tag', (
             'source .github/scripts/ci_version_helpers.sh',
             'version=$(x265_latest_numeric_tag)',
         )),
-        ('build-metadata', 'Get CI Version', (
+        ('validate-deps-cache-suffix', 'Get CI Version', (
             'source .github/scripts/ci_version_helpers.sh',
             'version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")',
         )),
@@ -1413,7 +1413,7 @@ def build_step_requirements():
         )),
         ('build', 'Set Package Version', (
             'source x265/.github/scripts/ci_version_helpers.sh',
-            'version=$(x265_package_version_for_event "${{ needs.build-metadata.outputs.latest_tag }}" "${{ needs.build-metadata.outputs.ci_version }}")',
+            'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}")',
         )),
         ('cxx20-linux-gcc-compile-commands', 'Run Linux GCC C++20 compile command diagnostics', (
             'check_cxx20_commands_gcc build/cxx20-linux-gcc-compile-commands',
