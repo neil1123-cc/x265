@@ -5357,6 +5357,8 @@ def validate_required_snippets(repo_root, bash):
     )
 
     release_step = workflow_step(build_profiling, build_profiling_path, 'publish-release', 'Release Profiling Artifacts')
+    if release_step.get('if') != "github.event_name == 'push' && github.event.created":
+        fail('Build Profiling must not overwrite assets when an existing tag moves', build_profiling_path)
     profiling_release_asset_lines = shell_active_logical_lines(
         workflow_step_run(build_profiling, build_profiling_path, 'publish-release', 'Validate Profiling Release Assets')
     )
@@ -5374,7 +5376,8 @@ def validate_required_snippets(repo_root, bash):
         'files': 'release-assets/**/*.7z',
         'fail_on_unmatched_files': True,
         'generate_release_notes': False,
-        'prerelease': True,
+        'prerelease': False,
+        'make_latest': False,
     }.items():
         if release_with.get(key) != value:
             fail(f'Build Profiling Release Profiling Artifacts step must set {key}={value}', build_profiling_path)
@@ -6490,6 +6493,8 @@ def validate_package_scope(repo_root, bash):
         fail('Build workflow Download Release Artifacts step must set path=release-assets', build_path)
 
     release_step = workflow_step(parsed, build_path, 'publish-release', 'Release Artifacts')
+    if release_step.get('if') != "github.event_name == 'push' && github.event.created":
+        fail('Build must not overwrite assets when an existing tag moves', build_path)
     if release_step.get('uses') != 'softprops/action-gh-release@v3':
         fail('Build workflow Release Artifacts step must use softprops/action-gh-release@v3', build_path)
     release_with = release_step.get('with')
@@ -6500,7 +6505,8 @@ def validate_package_scope(repo_root, bash):
         'files': 'release-assets/**/*.7z',
         'fail_on_unmatched_files': True,
         'generate_release_notes': False,
-        'prerelease': True,
+        'prerelease': False,
+        'make_latest': False,
     }.items():
         if release_with.get(key) != value:
             fail(f'Build workflow Release Artifacts step must set {key}={value}', build_path)

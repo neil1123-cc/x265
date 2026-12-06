@@ -1380,6 +1380,7 @@ def build_step_requirements():
             'python .github/scripts/test_check_dependency_patch_suffixes.py',
             'python .github/scripts/check_release_needs.py',
             'python .github/scripts/test_check_release_needs.py',
+            'python .github/scripts/test_check_release_version.py',
             'python .github/scripts/test_check_pgo_consume_chain.py',
         )),
         ('validate-deps-cache-suffix', 'Check dependency patch cache suffixes', (

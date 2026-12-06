@@ -1,1 +1,2 @@
 .github/patches/*.patch text eol=lf
+x265Version.txt export-subst

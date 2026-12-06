@@ -5,10 +5,17 @@ on:
     tags:
       - '**'
   workflow_dispatch:
-
+    inputs:
+      release_version:
+        description: 'Version to rebuild on its Release_<version> branch'
+        type: string
+        required: false
 
 permissions:
   contents: write
+
+env:
+  X265_RELEASE_VERSION: ${{ inputs.release_version }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -314,9 +321,11 @@ jobs:
 
     - name: Release Profiling Artifacts
       uses: softprops/action-gh-release@v3
+      if: github.event_name == 'push' && github.event.created
       with:
         tag_name: ${{ github.ref_name }}
         files: release-assets/**/*.7z
         fail_on_unmatched_files: true
         generate_release_notes: false
-        prerelease: true
+        prerelease: false
+        make_latest: false

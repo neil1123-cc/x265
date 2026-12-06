@@ -3447,7 +3447,7 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    "env:\n  CI_FULL_EVENT: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'true' || 'false' }}\n\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}\n\n",
+                    "concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}\n\n",
                     '',
                     count=1,
                 ),
@@ -3665,6 +3665,7 @@ def main():
             case(lambda repo: replace_text(release_asset_validator(repo), 'if [ "$mode" = \'profiling\' ] && [ "$profdata_count" -ne 1 ]; then', 'if false; then', count=1), 'release asset validator missing detail: if [ "$mode" = \'profiling\' ] && [ "$profdata_count" -ne 1 ]; then', 'required-snippets'),
             case(lambda repo: replace_text(release_asset_validator(repo), '  echo "Expected exactly one llvm-profdata archive, found $profdata_count" >&2', '  echo "llvm-profdata count mismatch" >&2', count=1), 'release asset validator missing detail: echo "Expected exactly one llvm-profdata archive, found $profdata_count" >&2', 'package-scope'),
             case(lambda repo: replace_text(profiling_workflow(repo), '        fail_on_unmatched_files: true', '        fail_on_unmatched_files: false'), 'Build Profiling Release Profiling Artifacts step must set fail_on_unmatched_files=True', 'required-snippets'),
+            case(lambda repo: replace_text(profiling_workflow(repo), "      if: github.event_name == 'push' && github.event.created", "      if: github.event_name == 'push'"), 'Build Profiling must not overwrite assets when an existing tag moves', 'required-snippets'),
             case(lambda repo: replace_text(repo / '.github' / 'scripts' / 'build_x265_profiling.sh', '    -DENABLE_CXX20_WARNING_SCAN=ON\n', '', count=1), 'build profiling helper missing detail: -DENABLE_CXX20_WARNING_SCAN=ON', 'required-snippets'),
             case(lambda repo: replace_text(repo / '.github' / 'scripts' / 'build_x265_profiling.sh', '    -DWARNINGS_AS_ERRORS=ON\n', '', count=1), 'build profiling helper missing detail: -DWARNINGS_AS_ERRORS=ON', 'required-snippets'),
             case(lambda repo: replace_text(repo / '.github' / 'scripts' / 'build_x265_profiling.sh', 'resolve_cpu_march_flag()', 'resolve_cpu_march_flag_disabled()', count=1), 'build profiling helper missing detail: resolve_cpu_march_flag()', 'required-snippets'),
@@ -3980,6 +3981,7 @@ def main():
             case(lambda repo: replace_text(build_workflow(repo), '    - name: Download Release Artifacts\n      uses: actions/download-artifact@v7', '    - name: Download Release Artifacts\n      uses: actions/download-artifact@v6', count=1), 'Build workflow Download Release Artifacts step must use actions/download-artifact@v7', 'package-scope'),
             case(lambda repo: replace_text(build_workflow(repo), '    - name: Release Artifacts\n      uses: softprops/action-gh-release@v3', '    - name: Release Artifacts\n      uses: softprops/action-gh-release@v2', count=1), 'Build workflow Release Artifacts step must use softprops/action-gh-release@v3', 'package-scope'),
             case(lambda repo: replace_text(build_workflow(repo), '        fail_on_unmatched_files: true', '        fail_on_unmatched_files: false', count=1), 'Build workflow Release Artifacts step must set fail_on_unmatched_files=True', 'package-scope'),
+            case(lambda repo: replace_text(build_workflow(repo), "      if: github.event_name == 'push' && github.event.created", "      if: github.event_name == 'push'"), 'Build must not overwrite assets when an existing tag moves', 'package-scope'),
             case(lambda repo: replace_text(profiling_workflow(repo), '        llvm_profdata=$(command -v llvm-profdata.exe || command -v llvm-profdata)', '        llvm_profdata=/tmp/llvm-profdata.exe', count=1), 'Build Profiling workflow Package LLVM Profdata Tool must resolve llvm-profdata from PATH', 'package-scope'),
             case(lambda repo: replace_text(profiling_workflow(repo), '        [ -f "$llvm_profdata" ] || llvm_profdata="${llvm_profdata}.exe"', '        : # skip llvm-profdata .exe normalization', count=1), 'Build Profiling workflow Package LLVM Profdata Tool must normalize bare llvm-profdata paths to the .exe sibling when needed', 'package-scope'),
             case(lambda repo: replace_text(profiling_workflow(repo), '          /clang64/bin/*) ;;', '          /usr/bin/*) ;;', count=1), 'Build Profiling workflow Package LLVM Profdata Tool must allow only the clang64 llvm-profdata path prefix', 'package-scope'),

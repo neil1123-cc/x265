@@ -6,9 +6,21 @@ x265_latest_numeric_tag() {
 
   if [[ "${GITHUB_REF:-}" == refs/tags/[0-9].[0-9]* ]]; then
     version="${GITHUB_REF_NAME:-}"
+    if [ -n "${X265_RELEASE_VERSION:-}" ] && [ "$X265_RELEASE_VERSION" != "$version" ]; then
+      echo "Release version does not match the selected tag" >&2
+      return 1
+    fi
   elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
     echo "Release artifacts require a numeric version tag, got ${GITHUB_REF_NAME:-}" >&2
     return 1
+  elif [ -n "${X265_RELEASE_VERSION:-}" ]; then
+    version="$X265_RELEASE_VERSION"
+    if [ "${GITHUB_REF:-}" != "refs/heads/Release_${version}" ]; then
+      echo "Release rebuild must use the matching Release_${version} branch" >&2
+      return 1
+    fi
+  elif [[ "${GITHUB_REF:-}" == refs/heads/Release_* ]]; then
+    version="${GITHUB_REF#refs/heads/Release_}"
   else
     version=$(git tag --list '[0-9].[0-9]*' --sort=-v:refname | head -n1)
     if [ -z "$version" ] && [ -f .git/shallow ]; then
@@ -23,7 +35,10 @@ x265_latest_numeric_tag() {
     echo "::warning::No numeric version tag found; using $version as CI fallback"
   fi
 
-  test -n "$version"
+  if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Invalid release version: $version" >&2
+    return 1
+  fi
   printf '%s\n' "$version"
 }
 
