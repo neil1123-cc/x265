@@ -389,6 +389,49 @@ jobs:
           test -s libx265.so
           ./x265 --version
 
+      - name: Merge and verify static Multi-lib archive
+        working-directory: build/multilib/8bit
+        run: |
+          ar -M <<'MRI'
+          CREATE libx265-merged.a
+          ADDLIB libx265.a
+          ADDLIB libx265_main10.a
+          ADDLIB libx265_main12.a
+          SAVE
+          END
+          MRI
+          test -s libx265-merged.a
+
+          cat > verify-static.c <<'C'
+          #include <stdio.h>
+          #include "x265.h"
+
+          int main(void)
+          {
+              const int depths[] = {8, 10, 12};
+              for (size_t i = 0; i < sizeof(depths) / sizeof(depths[0]); ++i)
+              {
+                  const x265_api *api = x265_api_get(depths[i]);
+                  if (!api || api->bit_depth != depths[i])
+                  {
+                      fprintf(stderr, "Static x265 API lookup failed for %d-bit\n", depths[i]);
+                      return 1;
+                  }
+              }
+              puts("Static x265 API resolved 8-, 10-, and 12-bit encoders");
+              return 0;
+          }
+          C
+          cc -I../../../source -I. -c verify-static.c -o verify-static.o
+          c++ verify-static.o ./libx265-merged.a -pthread -lrt -ldl -lnuma -o verify-static
+          dynamic_section=$(readelf -d verify-static)
+          if [[ "$dynamic_section" == *libx265.so* ]]; then
+            echo 'Static x265 API probe unexpectedly links libx265.so' >&2
+            exit 1
+          fi
+          ./verify-static
+          mv libx265-merged.a libx265.a
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:

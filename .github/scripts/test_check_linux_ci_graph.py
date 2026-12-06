@@ -44,6 +44,15 @@ def main():
     }
     assert downloads == expected_downloads, 'Multi-lib must consume its own two component libraries'
     final_upload = next(step for step in multilib['steps'] if step.get('with', {}).get('name') == 'x265-multilib')
+    build_step = next(step for step in multilib['steps'] if step.get('name') == 'Build 8-bit multilib (links all three)')
+    static_check = next(step for step in multilib['steps'] if step.get('name') == 'Merge and verify static Multi-lib archive')
+    steps = multilib['steps']
+    assert steps.index(build_step) < steps.index(static_check) < steps.index(final_upload), (
+        'The standalone archive must be merged and verified between the Multi-lib build and upload'
+    )
+    assert 'if' not in static_check and not static_check.get('continue-on-error'), 'Static verification must gate upload'
+    for archive in ('libx265.a', 'libx265_main10.a', 'libx265_main12.a'):
+        assert f'ADDLIB {archive}' in static_check['run'].splitlines(), f'The standalone archive is missing {archive}'
     assert 'if' not in final_upload, 'The final artifact must only upload after a successful link and smoke check'
     assert 'build-multilib' in jobs['summary-report']['needs']
     print('Linux Multi-lib component and TestBench dependencies verified')
