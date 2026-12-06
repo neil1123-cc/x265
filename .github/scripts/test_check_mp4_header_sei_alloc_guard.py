@@ -47,14 +47,14 @@ def expect_fail(result, expected):
 def valid_text():
     return '\n'.join((
         '#include <new>',
-        'bool MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)',
+        'int MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)',
         '{',
         '    uint8_t* newSeiBuffer = nullptr;',
         '    uint32_t newSeiSize = 0;',
         '    newSeiBuffer = new (std::nothrow) uint8_t[newSeiSize];',
         '    if (!newSeiBuffer)',
         '        return failSeiAssembly("failed to allocate sei transition buffer.\\n");',
-        '    return true;',
+        '    return 3;',
         '}',
     )) + '\n'
 
@@ -72,7 +72,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        write_targets(root, {'source/output/mp4.cpp': valid_text().replace('return failSeiAssembly("failed to allocate sei transition buffer.\\n");', 'return false;', 1)})
+        write_targets(root, {'source/output/mp4.cpp': valid_text().replace('return failSeiAssembly("failed to allocate sei transition buffer.\\n");', 'return -1;', 1)})
         expect_fail(run_checker(root), 'missing MP4 header SEI allocation guardrail: return failSeiAssembly("failed to allocate sei transition buffer.\\n");')
 
     print('MP4 header SEI allocation guard tests passed')

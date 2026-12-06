@@ -1416,6 +1416,7 @@ jobs:
             if [ -n "$jobs" ]; then
               ninja_args+=(-j "$jobs")
             fi
+            ninja_args+=("${@:4}")
 
             set +e
             ninja "${ninja_args[@]}"
@@ -1543,15 +1544,22 @@ jobs:
           }
 
           build_representative_compile_smoke() {
+            local enable_tests=OFF
+            local -a targets=()
+            if [ "$CPU" = "x86-64" ]; then
+              enable_tests=ON
+              targets=(cli Mp4Test)
+            fi
+
             # === Configure and build 10bit CLI ===
             echo "=== Building representative 10bit CLI smoke ==="
             configure_x265 build/10b \
-              -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF \
+              -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF -DENABLE_TESTS="$enable_tests" \
               -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
               -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
             print_thinlto_cache build/10b
             check_pgo_consume_commands build/10b "$PGO_ALL_FLAG" 60
-            run_ninja_retry_verbose 10b build/10b "$NPROC"
+            run_ninja_retry_verbose 10b build/10b "$NPROC" "${targets[@]}"
             cp build/10b/x265.exe build/all/x265.exe
             echo "=== Representative 10bit CLI smoke complete ==="
           }
@@ -1569,8 +1577,9 @@ jobs:
 
             # === Configure and build 10bit CLI ===
             echo "=== Building 10bit CLI ==="
+            # The x86-64 representative build already produced Mp4Test.exe.
             configure_x265 build/10b \
-              -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF \
+              -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF -DENABLE_TESTS=OFF \
               -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
               -DCMAKE_EXE_LINKER_FLAGS="-flto=thin"
             print_thinlto_cache build/10b
@@ -1686,6 +1695,10 @@ jobs:
       - name: MP4 Smokes (All CLI)
         if: matrix.target_cpu == 'x86-64'
         run: bash x265/.github/scripts/mp4_smoke_suite.sh all
+
+      - name: MP4 Regression Test (10-bit)
+        if: matrix.target_cpu == 'x86-64'
+        run: build/10b/test/Mp4Test.exe
 
       - name: Package
         if: env.CI_FULL_EVENT == 'true' || matrix.target_cpu == 'x86-64'

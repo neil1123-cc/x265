@@ -42,3 +42,4 @@ build/
 /.github/**/__pycache__/
 /.github/**/*.pyc
 Status.md
+AgentState.md

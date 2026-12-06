@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 TARGET = Path('source/output/mp4.cpp')
-SIGNATURE = 'bool MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)'
+SIGNATURE = 'int MP4Muxer::configureParameterSets(const x265_nal* nal, uint32_t nalcount)'
 
 
 def extract_braced_block(text, signature):
