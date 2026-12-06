@@ -50,8 +50,9 @@ class GOPOutput : public OutputFile
 protected:
     bool b_fail;
     int openFile(const char* fname);
-    FILE* open_file_for_write(const std::string fname, bool retry);
+    FILE* open_file_for_write(const std::string& fname, bool retry);
     bool smart_fwrite(const void* data, std::size_t size, FILE* file);
+    bool waitForDiskSpace() const;
     void clean_up();
 
     FILE* gop_file;

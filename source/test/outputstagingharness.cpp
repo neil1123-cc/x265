@@ -9,12 +9,20 @@
 
 #include "common.h"
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
+#include <stdio.h>
 #include <string_view>
+#include <thread>
 #include <windows.h>
+
+#include "../output/gop.h"
 
 namespace fs = std::filesystem;
 
@@ -22,6 +30,14 @@ namespace {
 
 std::string_view testFault;
 bool injectedInterruption = false;
+bool gopEnospc = false;
+unsigned gopCancelChecks = 0;
+
+void injectException(const char* operation)
+{
+    std::fprintf(stderr, "injected exception: %s\n", operation);
+    throw std::bad_alloc();
+}
 
 bool isInterrupted()
 {
@@ -47,17 +63,29 @@ BOOL moveFile(LPCWSTR existing, LPCWSTR destination, DWORD flags)
 {
     const fs::path from = fs::path(existing).filename();
     const fs::path to = fs::path(destination).filename();
+    if (to == "READY" && testFault == "throw-before-ready")
+        injectException("before READY");
     if (to == "READY" && testFault == "crash-before-ready")
         crash("before READY");
     if (from == to && to == "b.hevc" && (testFault == "fail-second" || testFault == "fail-rollback"))
         return fail("publish b.hevc", ERROR_ACCESS_DENIED);
+    if (from == to && to == "b.hevc" && testFault == "disk-full-after-first")
+        return fail("publish b.hevc", ERROR_DISK_FULL);
     if (from == to && to == "c.yuv" && testFault == "fail-third")
         return fail("publish c.yuv", ERROR_ACCESS_DENIED);
     if (from != to && to == "a.hevc" && testFault == "fail-rollback")
         return fail("restore a.hevc", ERROR_ACCESS_DENIED);
+    if (from != to && to == "a.hevc" && testFault == "throw-rollback")
+        injectException("restore a.hevc");
 
     const BOOL result = MoveFileExW(existing, destination, flags);
-    if (result && from == to && to == "a.hevc" && testFault == "crash-after-first")
+    if (result && from == to && to == "a.hevc" &&
+        (testFault == "throw-after-first" || testFault == "throw-rollback"))
+        injectException("after publishing a.hevc");
+    if (result && to == "COMMITTED" && testFault == "throw-after-committed")
+        injectException("after COMMITTED");
+    if (result && from == to && to == "a.hevc" &&
+        (testFault == "crash-after-first" || testFault == "crash-with-unused-stage"))
         crash("after publishing a.hevc");
     if (result && from == to && to == "b.hevc" && testFault == "crash-after-second")
         crash("after publishing b.hevc");
@@ -67,7 +95,8 @@ BOOL moveFile(LPCWSTR existing, LPCWSTR destination, DWORD flags)
         crash("after publishing a.y4m");
     if (result && to == "COMMITTED" && testFault == "crash-after-committed")
         crash("after COMMITTED");
-    if (result && from.native().starts_with(L"restore.") && to == "b.hevc" && testFault == "crash-rollback")
+    if (result && (from.native().starts_with(L"old.") || from.native().starts_with(L"restore.")) &&
+        to == "b.hevc" && testFault == "crash-rollback")
         crash("after restoring b.hevc");
     if (result && to == "ROLLED_BACK" && testFault == "crash-after-rolled-back")
         crash("after ROLLED_BACK");
@@ -84,14 +113,49 @@ BOOL moveFile(LPCWSTR existing, LPCWSTR destination, DWORD flags)
 
 BOOL flushFile(HANDLE handle)
 {
-    if (testFault == "fail-backup")
+    if (testFault == "fail-backup" || testFault == "throw-during-backup" || testFault == "disk-full-after-first")
     {
         wchar_t path[32768];
         const DWORD length = GetFinalPathNameByHandleW(handle, path, sizeof(path) / sizeof(*path), FILE_NAME_NORMALIZED);
-        if (length && length < sizeof(path) / sizeof(*path) && fs::path(path).filename().native().starts_with(L"old."))
-            return fail("flush backup", ERROR_DISK_FULL);
+        if (length && length < sizeof(path) / sizeof(*path))
+        {
+            const auto filename = fs::path(path).filename().native();
+            if (testFault == "disk-full-after-first" && filename.starts_with(L"restore."))
+                return fail("flush restoration copy", ERROR_DISK_FULL);
+            if ((testFault == "fail-backup" || testFault == "throw-during-backup") && filename.starts_with(L"old."))
+            {
+                if (testFault == "throw-during-backup")
+                    injectException("flush backup");
+                return fail("flush backup", ERROR_DISK_FULL);
+            }
+        }
     }
     return FlushFileBuffers(handle);
+}
+
+bool cancelGopRetry()
+{
+    return gopEnospc && ++gopCancelChecks == 2;
+}
+
+FILE* openGopFile(const char* path, const char* mode)
+{
+    if (testFault == "gop-open-enospc" && std::string_view(path).ends_with(".hevc-gop-data"))
+    {
+        gopEnospc = true;
+        std::fputs("injected disk full on GOP open\n", stderr);
+        errno = ENOSPC;
+        return nullptr;
+    }
+    return X265_NS::x265_fopen(path, mode);
+}
+
+std::size_t writeGopFile(const void*, std::size_t, std::size_t, FILE*)
+{
+    gopEnospc = true;
+    std::fputs("injected disk full on GOP write\n", stderr);
+    errno = ENOSPC;
+    return 0;
 }
 
 }
@@ -103,34 +167,50 @@ BOOL flushFile(HANDLE handle)
 #undef MoveFileExW
 #undef FlushFileBuffers
 
-int main(int argc, char** argv)
+#define x265_fopen openGopFile
+#define fwrite writeGopFile
+#include "../output/gop.cpp"
+#undef x265_fopen
+#undef fwrite
+
+class GopRetryProbe : public GOPOutput
 {
-    if (argc < 2 || argc > 3)
-        return 2;
-    testFault = argv[1];
-    std::vector<std::string> targets = { "first/a.hevc", "second/b.hevc", "second/c.yuv" };
-    if (testFault == "crash-y4m")
-        targets.front() = "first/a.y4m";
-    if (testFault == "case-alias")
-        targets.back() = "second/B.HEVC";
-    if (testFault == "missing-dos-name")
-        targets.back() = "second/OUTPUT~2.YUV";
-    if (argc == 3)
-        targets.front() = argv[2];
+public:
+    explicit GopRetryProbe(X265_NS::InputFileInfo& info) : GOPOutput("probe.gop", info) {}
+
+    bool checkRetry()
+    {
+        if (isFail())
+            return false;
+        bool failed;
+        if (testFault == "gop-open-enospc")
+        {
+            FILE* file = open_file_for_write("probe-000002.hevc-gop-data", true);
+            failed = !file;
+            if (file)
+                std::fclose(file);
+        }
+        else
+        {
+            const char data = 'x';
+            data_pos = 0;
+            failed = !smart_fwrite(&data, sizeof(data), gop_file);
+        }
+        clean_up();
+        return failed && isFail() && gopCancelChecks == 2;
+    }
+};
+
+int commit(const std::vector<std::string>& targets)
+{
     X265_NS::OutputStaging staging;
-    if (testFault == "recover-coordinator")
-        return staging.begin({ targets[0] }) ? 0 : 1;
-    if (testFault == "recover-remote" || testFault == "crash-rollback" || testFault == "crash-after-rolled-back")
-        return staging.begin({ targets[1] }) ? 0 : 1;
     if (!staging.begin(targets))
         return 1;
-    if (testFault == "recover")
-        return 0;
-    if (testFault == "hold")
+    if (testFault == "crash-with-unused-stage")
     {
-        std::puts("locked");
-        std::fflush(stdout);
-        return std::getchar() == EOF ? 2 : 0;
+        std::string staged;
+        if (!staging.prepare("first/optional.cutree", staged, false, true))
+            return 2;
     }
     for (const std::string& target : targets)
     {
@@ -144,4 +224,64 @@ int main(int argc, char** argv)
             return 2;
     }
     return staging.commit(isInterrupted) ? 0 : 3;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2 || argc > 3)
+        return 2;
+    testFault = argv[1];
+    if (testFault == "gop-open-enospc" || testFault == "gop-write-enospc")
+    {
+        X265_NS::InputFileInfo info = {};
+        info.isCancelled = cancelGopRetry;
+        GopRetryProbe output(info);
+        return output.checkRetry() ? 0 : 1;
+    }
+    std::vector<std::string> targets = { "first/a.hevc", "second/b.hevc", "second/c.yuv" };
+    if (testFault == "crash-y4m")
+        targets.front() = "first/a.y4m";
+    if (testFault == "case-alias")
+        targets.back() = "second/B.HEVC";
+    if (testFault == "missing-dos-name")
+        targets.back() = "second/OUTPUT~2.YUV";
+    if (argc == 3)
+        targets.front() = argv[2];
+    if (testFault == "recover-coordinator")
+    {
+        X265_NS::OutputStaging staging;
+        return staging.begin({ targets[0] }) ? 0 : 1;
+    }
+    if (testFault == "recover-remote" || testFault == "crash-rollback" || testFault == "crash-after-rolled-back")
+    {
+        X265_NS::OutputStaging staging;
+        return staging.begin({ targets[1] }) ? 0 : 1;
+    }
+    if (testFault == "recover")
+    {
+        X265_NS::OutputStaging staging;
+        return staging.begin(targets) ? 0 : 1;
+    }
+    if (testFault == "hold")
+    {
+        X265_NS::OutputStaging staging;
+        if (!staging.begin(targets))
+            return 1;
+        std::puts("locked");
+        std::fflush(stdout);
+        return std::getchar() == EOF ? 2 : 0;
+    }
+    const int status = commit(targets);
+    if (testFault.starts_with("throw-"))
+    {
+        // Check in this process so normal process exit cannot conceal a leaked lock.
+        for (const wchar_t* path : { L"first/.x265-abr.lock", L"second/.x265-abr.lock" })
+        {
+            HANDLE lock = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (lock == INVALID_HANDLE_VALUE)
+                return 5;
+            CloseHandle(lock);
+        }
+    }
+    return status;
 }

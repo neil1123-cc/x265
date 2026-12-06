@@ -207,6 +207,48 @@ def check_two_pass_zonefile(exe, work):
                **execution, pipe=True, error=b"2nd pass has more frames than 1st pass (24)")
 
 
+def check_stats_publish(exe, work):
+    stats = work / "protected.stats"
+    cutree = stats.with_suffix(".stats.cutree")
+    options = ("--aq-mode", "2", "--cutree")
+    old_stats = b"old text statistics\n"
+    old_cutree = b"old CU-tree statistics\n"
+    stats.write_bytes(old_stats)
+    cutree.write_bytes(old_cutree)
+
+    orphan = work / ".x265-stats-orphan"
+    orphan.mkdir()
+    orphaned_stats = orphan / "protected.stats.temp"
+    orphaned_stats.write_bytes(old_stats)
+    old_staging = set(work.glob(".x265-stats-*"))
+
+    stats.unlink()
+    stats.mkdir()
+    encode(exe, work, "stats-target-is-directory", FRAMES, 3, 1, stats.name, *options,
+           error=b"must be a regular file")
+    assert stats.is_dir() and cutree.read_bytes() == old_cutree
+    assert set(work.glob(".x265-stats-*")) == old_staging
+    stats.rmdir()
+    stats.write_bytes(old_stats)
+
+    encode(exe, work, "stats-publish-success", FRAMES, 3, 1, stats.name, *options)
+    assert stats.read_bytes() != old_stats and cutree.read_bytes() != old_cutree
+    assert set(work.glob(".x265-stats-*")) == old_staging
+    assert orphaned_stats.read_bytes() == old_stats
+    encode(exe, work, "stats-publish-reopen", FRAMES, 3, 2, stats.name, *options)
+
+    chunk_stats = "chunk.stats"
+    encode(exe, work, "stats-chunk", FRAMES, 3, 1, chunk_stats, *options,
+           "--chunk-start", "2", "--chunk-end", "12", "--no-open-gop", output_frames=11)
+    assert len(STAT_ENTRY.findall((work / chunk_stats).read_bytes())) == 12
+
+    stats_without_cutree = "optional-cutree.stats"
+    encode(exe, work, "stats-without-cutree", FRAMES, 0, 1, stats_without_cutree, *options, lookahead=0)
+    assert len(STAT_ENTRY.findall((work / stats_without_cutree).read_bytes())) == FRAMES
+    assert not (work / f"{stats_without_cutree}.cutree").exists()
+    assert set(work.glob(".x265-stats-*")) == old_staging
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder", type=Path, required=True)
@@ -224,6 +266,7 @@ def main():
         check_reordered_masking(exe, work)
         check_zonefile(exe, work)
         check_two_pass_zonefile(exe, work)
+        check_stats_publish(exe, work)
     print("rate control regressions passed")
 
 

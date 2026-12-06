@@ -11,7 +11,7 @@ SHARED_REQUIRED_SNIPPETS = (
     '!std::strcmp(long_options[long_options_index].name, "fullhelp")',
 )
 MAIN_REQUIRED_SNIPPETS = (
-    'bool isCliExitRequest = ret >= 0 || hasCliExitRequest(argc, argv);',
+    'bool isCliExitRequest = ret >= 0 || isLockedReader || hasCliExitRequest(argc, argv);',
     'bool isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);',
     'else if (cliopt[0].parseExitCode >= 0)',
     'ret = cliopt[0].parseExitCode;',
@@ -52,7 +52,7 @@ def check_repo(repo_root):
     helper_pos = helper_text.find('static inline bool hasCliExitRequest(int argc, char** argv)')
     help_pos = helper_text.find("if (c == 'h' || c == 'V')", helper_pos if helper_pos >= 0 else 0)
     fullhelp_pos = helper_text.find('!std::strcmp(long_options[long_options_index].name, "fullhelp")', help_pos if help_pos >= 0 else 0)
-    request_pos = main_text.find('bool isCliExitRequest = ret >= 0 || hasCliExitRequest(argc, argv);')
+    request_pos = main_text.find('bool isCliExitRequest = ret >= 0 || isLockedReader || hasCliExitRequest(argc, argv);')
     abr_pos = main_text.find('bool isAbrLadder = !isCliExitRequest && checkAbrLadder(argc, argv, &abrConfig);', request_pos if request_pos >= 0 else 0)
     exit_branch_pos = main_text.find('else if (cliopt[0].parseExitCode >= 0)', abr_pos if abr_pos >= 0 else 0)
     exit_assign_pos = main_text.find('ret = cliopt[0].parseExitCode;', exit_branch_pos if exit_branch_pos >= 0 else 0)

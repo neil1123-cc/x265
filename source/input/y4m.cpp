@@ -116,6 +116,7 @@ Y4MInput::Y4MInput(InputFileInfo& info, bool alpha, int format)
     info.csp = colorSpace;
     info.depth = depth;
     info.frameCount = -1;
+    info.frameCountIsEstimate = true;
     size_t estFrameSize = framesize + sizeof(header) + 1; /* assume basic FRAME\n headers */
     /* try to estimate frame count, if this is not stdin */
     if (ifs != stdin && !stream.isPipe())

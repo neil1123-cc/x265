@@ -617,6 +617,7 @@ the CU-tree sidecar. A leftover sidecar does not prove that it belongs to that
 text log. Existing matching pairs produced by file mode remain compatible.
 API callers must synchronize publication with readers opening the pair and
 must not modify or truncate published files in place while they are mapped.
+The CLI uses its output transaction and directory locks for this purpose.
 
 Distribution
 ~~~~~~~~~~~~

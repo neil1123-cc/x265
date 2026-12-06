@@ -29,21 +29,28 @@
 #include "gop.h"
 
 #include <cerrno>
-#include <cstdio>
+#include <chrono>
 #include <cstring>
-#ifndef _MSC_VER
-#include <unistd.h>
-#endif
+#include <stdio.h>
+#include <thread>
 
 using namespace X265_NS;
 
-#ifdef _MSC_VER
-    #include <windows.h>
-    #define sleep(x) Sleep((x) * 1000)
-#endif
-#define TIME_WAIT 30
+static constexpr auto retryDelay = std::chrono::seconds(30);
 
-FILE* GOPOutput::open_file_for_write(const std::string fname, bool retry)
+bool GOPOutput::waitForDiskSpace() const
+{
+    const auto deadline = std::chrono::steady_clock::now() + retryDelay;
+    while (!info.isCancelled || !info.isCancelled())
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+}
+
+FILE* GOPOutput::open_file_for_write(const std::string& fname, bool retry)
 {
     int err;
     while(true)
@@ -65,8 +72,10 @@ FILE* GOPOutput::open_file_for_write(const std::string fname, bool retry)
         if (!retry || err != ENOSPC)
             break;
         general_log(nullptr, getName(), X265_LOG_WARNING,
-            "unable to open file %s for writing, error %d %s, retrying in %d seconds.\n", fname.c_str(), err, std::strerror(err), TIME_WAIT);
-        sleep(TIME_WAIT);
+            "unable to open file %s for writing, error %d %s, retrying in %d seconds.\n",
+            fname.c_str(), err, std::strerror(err), (int)retryDelay.count());
+        if (!waitForDiskSpace())
+            break;
     }
     // Failed
     b_fail = true;
@@ -81,7 +90,8 @@ bool GOPOutput::smart_fwrite(const void* data, std::size_t size, FILE* file)
     int err = 0;
     while(true)
     {
-        written = std::fwrite(data, 1, size, file);
+        errno = 0;
+        written = ::fwrite(data, 1, size, file);
         if(written == size)
         {
             data_pos += written;
@@ -95,9 +105,9 @@ bool GOPOutput::smart_fwrite(const void* data, std::size_t size, FILE* file)
             if (std::fseek(file, data_pos, SEEK_SET) == 0)
             {
                 general_log(nullptr, getName(), X265_LOG_WARNING,
-                    "unable to write, error %d %s, retrying in %d seconds.\n", err, std::strerror(err), TIME_WAIT);
-                sleep(TIME_WAIT);
-                continue;
+                    "unable to write, error %d %s, retrying in %d seconds.\n", err, std::strerror(err), (int)retryDelay.count());
+                if (waitForDiskSpace())
+                    continue;
             }
         }
         break;
@@ -133,9 +143,6 @@ void GOPOutput::clean_up()
 
 int GOPOutput::openFile(const char* gop_filename)
 {
-    gop_file = open_file_for_write(gop_filename, false);
-    if(!gop_file) return -1;
-
     std::string gop_fn(gop_filename);
     std::size_t pos;
     if((pos = gop_fn.rfind('/')) != std::string::npos || (pos = gop_fn.rfind('\\')) != std::string::npos)
@@ -149,7 +156,8 @@ int GOPOutput::openFile(const char* gop_filename)
     else
         filename_prefix = gop_fn;
 
-    return 0;
+    gop_file = open_file_for_write(gop_filename, false);
+    return gop_file ? 0 : -1;
 }
 
 void GOPOutput::setParam(x265_param *p_param)

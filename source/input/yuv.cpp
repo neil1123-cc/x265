@@ -105,6 +105,7 @@ YUVInput::YUVInput(InputFileInfo& info, bool alpha, int format)
     }
 
     info.frameCount = -1;
+    info.frameCountIsEstimate = true;
     /* try to estimate frame count, if this is not stdin */
     if (ifs != stdin && !stream.isPipe())
     {

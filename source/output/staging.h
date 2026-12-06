@@ -22,14 +22,16 @@ class OutputStaging
 {
 public:
     OutputStaging() = default;
-    ~OutputStaging();
+    ~OutputStaging() noexcept;
     OutputStaging(const OutputStaging&) = delete;
     OutputStaging& operator=(const OutputStaging&) = delete;
 
     bool begin(const std::vector<std::string>& paths);
-    bool prepare(const char* filename, std::string& staged, bool primary = false);
+    bool prepare(const char* filename, std::string& staged, bool primary = false, bool optional = false);
     bool checkAuxiliary(const char* filename) const;
+    bool protectInput(const char* filename);
     bool commit(bool (*isInterrupted)() = nullptr);
+    int runReader(char* const argv[], bool (*isInterrupted)());
 
 private:
     struct Output
@@ -37,10 +39,13 @@ private:
         std::filesystem::path target;
         std::filesystem::path targetKey;
         std::filesystem::path directory;
+        std::filesystem::path nativeDirectory;
         bool gop;
+        bool optional;
     };
 
     std::vector<Output> m_outputs;
+    std::vector<std::filesystem::path> m_inputs;
     std::vector<std::pair<std::filesystem::path, intptr_t>> m_locks;
     bool m_stdout = false;
     bool m_keepStaging = false;
