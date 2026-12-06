@@ -232,7 +232,7 @@ public:
     void    getEstimatedPictureCost(Frame *pic);
     void    setLookaheadQueue();
     int     findSliceType(int poc);
-    bool    generatemcstf(Frame * frame, PicList refPic, int poclast);
+    bool    generatemcstf(Frame* frame, PicList& refs, int lastPoc);
     bool    isFilterThisframe(uint8_t sliceTypeConfig, int curSliceType);
 
 
