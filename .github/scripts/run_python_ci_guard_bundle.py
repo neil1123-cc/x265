@@ -18,6 +18,7 @@ WORKFLOW_GUARD_SUITE = (
     ('python', '.github/scripts/test_check_ci_guards_helpers.py'),
     ('python', '.github/scripts/test_check_ci_guards_checks.py'),
     ('python', '.github/scripts/test_check_ci_guards_data.py'),
+    ('python', '.github/scripts/test_check_linux_ci_graph.py'),
 )
 PROFDATA_GUARD_SUITE = WORKFLOW_GUARD_SUITE + (
     ('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),

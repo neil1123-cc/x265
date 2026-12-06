@@ -78,9 +78,9 @@ jobs:
             -DENABLE_TESTS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j$(nproc)
-          test -f x265      && echo "CLI binary OK"
-          test -f libx265.a && echo "Static library OK"
+          make -j"$(nproc)"
+          test -s x265
+          test -s libx265.a
           ./x265 --version
           echo "--- Unit tests ---"
           ./test/TestBench
@@ -90,6 +90,8 @@ jobs:
         with:
           name: x265-8bit
           path: build/8bit/x265
+          if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
       - name: Upload library artifacts
@@ -97,6 +99,8 @@ jobs:
         with:
           name: lib-8bit
           path: build/8bit/libx265.a
+          if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   build-10bit:
@@ -152,8 +156,8 @@ jobs:
             -DENABLE_TESTS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j$(nproc)
-          test -f x265 && echo "10-bit CLI OK"
+          make -j"$(nproc)"
+          test -s x265
           ./x265 --version
           ./test/TestBench
 
@@ -162,6 +166,8 @@ jobs:
         with:
           name: x265-10bit
           path: build/10bit/x265
+          if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   build-12bit:
@@ -218,8 +224,8 @@ jobs:
             -DENABLE_TESTS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j$(nproc)
-          test -f x265 && echo "12-bit CLI OK"
+          make -j"$(nproc)"
+          test -s x265
           ./x265 --version
           ./test/TestBench
 
@@ -228,13 +234,88 @@ jobs:
         with:
           name: x265-12bit
           path: build/12bit/x265
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  build-multilib-component:
+    name: "Build Multi-lib ${{ matrix.depth }}-bit component"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - depth: 10
+            main12: 'OFF'
+          - depth: 12
+            main12: 'ON'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-multilib-component-${{ matrix.depth }}-${{ runner.os }}-master-${{ github.sha }}
+          restore-keys: |
+            ccache-multilib-component-${{ matrix.depth }}-${{ runner.os }}-master-
+            ccache-multilib-${{ runner.os }}-master-
+
+      - name: Restore apt packages
+        uses: actions/cache/restore@v5
+        with:
+          path: /home/runner/apt-archives
+          key: apt-build-ubuntu-24.04-v2
+          restore-keys: apt-build-ubuntu-24.04-v2
+      - name: Pre-populate apt cache
+        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
+          source .github/scripts/ensure_cmake4.sh
+          ensure_cmake4
+          cmake --version
+          dirname "$(command -v cmake)" >> "$GITHUB_PATH"
+
+      - name: Build component (no CLI/API export)
+        env:
+          BIT_DEPTH: ${{ matrix.depth }}
+          MAIN12: ${{ matrix.main12 }}
+        run: |
+          export PATH="/usr/lib/ccache:$PATH"
+          mkdir -p "build/multilib/${BIT_DEPTH}bit" && cd "build/multilib/${BIT_DEPTH}bit"
+          cmake ../../../source \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHIGH_BIT_DEPTH=ON \
+            -DMAIN12="$MAIN12" \
+            -DENABLE_SHARED=OFF \
+            -DENABLE_CLI=OFF \
+            -DEXPORT_C_API=OFF \
+            -DENABLE_ASSEMBLY=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          make -j"$(nproc)"
+          test -s libx265.a
+
+      - name: Upload component library
+        uses: actions/upload-artifact@v7
+        with:
+          name: x265-multilib-${{ matrix.depth }}bit-component
+          path: build/multilib/${{ matrix.depth }}bit/libx265.a
+          if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   build-multilib:
     name: "Build Multi-lib (8+10+12 bit)"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    needs: [build-8bit, build-10bit, build-12bit]
+    needs: [build-8bit, build-10bit, build-12bit, build-multilib-component]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -271,43 +352,26 @@ jobs:
           mkdir -p /home/runner/apt-archives
           cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
 
-      - name: Build 12-bit component (no CLI/API export)
-        run: |
-          export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p build/multilib/12bit && cd build/multilib/12bit
-          cmake ../../../source \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DHIGH_BIT_DEPTH=ON \
-            -DMAIN12=ON \
-            -DENABLE_SHARED=OFF \
-            -DENABLE_CLI=OFF \
-            -DEXPORT_C_API=OFF \
-            -DENABLE_ASSEMBLY=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j$(nproc)
+      - name: Download 10-bit component library
+        uses: actions/download-artifact@v8
+        with:
+          name: x265-multilib-10bit-component
+          path: build/multilib/10bit
 
-      - name: Build 10-bit component (no CLI/API export)
-        run: |
-          export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p build/multilib/10bit && cd build/multilib/10bit
-          cmake ../../../source \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DHIGH_BIT_DEPTH=ON \
-            -DENABLE_SHARED=OFF \
-            -DENABLE_CLI=OFF \
-            -DEXPORT_C_API=OFF \
-            -DENABLE_ASSEMBLY=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j$(nproc)
+      - name: Download 12-bit component library
+        uses: actions/download-artifact@v8
+        with:
+          name: x265-multilib-12bit-component
+          path: build/multilib/12bit
 
       - name: Build 8-bit multilib (links all three)
         run: |
           export PATH="/usr/lib/ccache:$PATH"
           mkdir -p build/multilib/8bit && cd build/multilib/8bit
-          ln -sf ../../multilib/10bit/libx265.a libx265_main10.a
-          ln -sf ../../multilib/12bit/libx265.a libx265_main12.a
+          test -s ../10bit/libx265.a
+          test -s ../12bit/libx265.a
+          ln -sf ../10bit/libx265.a libx265_main10.a
+          ln -sf ../12bit/libx265.a libx265_main12.a
           cmake ../../../source \
             -DCMAKE_BUILD_TYPE=Release \
             -DENABLE_SHARED=ON \
@@ -319,8 +383,10 @@ jobs:
             -DLINKED_12BIT=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j$(nproc)
-          test -f x265 && echo "Multi-lib CLI OK"
+          make -j"$(nproc)"
+          test -s x265
+          test -s libx265.a
+          test -s libx265.so
           ./x265 --version
 
       - name: Upload artifacts
@@ -331,6 +397,8 @@ jobs:
             build/multilib/8bit/x265
             build/multilib/8bit/libx265.so*
             build/multilib/8bit/libx265.a
+          if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   # ───────────────────────────────────────────────────────────────────────────
