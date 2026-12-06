@@ -1947,7 +1947,8 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
             if (!m_pocLast)
             {
                 /*One shot allocation of frames in OriginalPictureBuffer*/
-                int numFramesinOPB = X265_MAX(m_param->bframes, m_param->frameNumThreads) + 2;
+                // Retain past MCSTF references, reordered B frames, in-flight frames and the next copy.
+                int numFramesinOPB = m_param->mcstfFrameRange + m_param->bframes + m_param->frameNumThreads + 1;
                 for (int i = 0; i < numFramesinOPB; i++)
                 {
                     Frame* dupFrame = new Frame;
@@ -2526,9 +2527,13 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
 
             if (m_param->bEnableTemporalFilter)
             {
-                X265_CHECK(!m_lookahead->m_origPicBuf->m_mcstfOrigPicFreeList.empty(), "Frames not available in Encoded OPB");
-
                 Frame* dupFrame = m_lookahead->m_origPicBuf->m_mcstfOrigPicFreeList.popBackMCSTF();
+                if (!dupFrame)
+                {
+                    m_aborted = true;
+                    x265_log(m_param, X265_LOG_ERROR, "No temporal-filter original-picture buffer available, aborting encode\n");
+                    return -1;
+                }
                 dupFrame->m_fencPic->copyFromFrame(frameEnc[0]->m_fencPic);
                 dupFrame->m_mcstffencPic->copyFromFrame(frameEnc[0]->m_mcstffencPic);
                 dupFrame->m_poc = frameEnc[0]->m_poc;

@@ -233,7 +233,7 @@ public:
     void    setLookaheadQueue();
     int     findSliceType(int poc);
     int32_t estimateNoise(Frame* curFrame);
-    bool    generatemcstf(Frame * frame, PicList refPic, int poclast);
+    bool    generatemcstf(Frame* frame, PicList& refs, int lastPoc);
     bool    isFilterThisframe(uint8_t sliceTypeConfig, int curSliceType);
 
 

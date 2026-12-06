@@ -59,7 +59,12 @@ const double s_refStrengths[3][4] =
   {0.30, 0.30, 0.30, 0.30}   // otherwise
 };
 
+#define MCSTF_FRAC_MAX_RANGE 3
+
 namespace X265_NS {
+    int motionErrorLumaInt_avx2(const pixel* fenc, intptr_t fencStride, const pixel* ref, intptr_t refStride, int bs);
+    int motionSearchLumaFrac_avx2(const pixel* orig, intptr_t origStride, const pixel* ref, intptr_t refStride,
+        int x, int y, int cx, int cy, int range, int bs, int leastError, int bitDepth, bool useSad, MV* bestMv);
     class OrigPicBuffer
     {
     public:
@@ -93,6 +98,7 @@ namespace X265_NS {
         int m_useSADinME;
         int m_motionVectorFactor;
         int32_t  m_bitDepth;
+        bool m_enableAVX2 = false;
 
         void init(const x265_param* param);
 
@@ -100,7 +106,7 @@ namespace X265_NS {
             MV* previous = 0, uint32_t prevmvStride = 0, int factor = 1);
 
         void motionEstimationLumaDoubleRes(MotionEstimatorTLD& m_tld, MV* mvs, uint32_t mvStride, PicYuv* orig, PicYuv* buffer, int blockSize,
-            MV* previous, uint32_t prevMvStride, int factor, int* minError);
+            MV* previous, uint32_t prevMvStride, int factor, int* minError, const double* blockVariance, uint32_t varStride);
 
         int motionErrorLumaSSD(MotionEstimatorTLD& m_tld, pixel* src,
             int stride,
@@ -161,7 +167,8 @@ namespace X265_NS {
         TemporalFilter();
         ~TemporalFilter();
 
-        void init(const x265_param* param);
+        bool init(const x265_param* param);
+        void prepareBlockVariance(PicYuv* orig);
 
         //private:
             // Private static member variables
@@ -185,6 +192,9 @@ namespace X265_NS {
         uint8_t m_sliceTypeConfig;
 
         MotionEstimatorTLD* m_metld;
+
+        double* m_blockVariance;
+        uint32_t m_blockVarStride;
 
         int createRefPicInfo(TemporalFilterRefPicInfo* refFrame, x265_param* param);
 

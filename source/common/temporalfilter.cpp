@@ -31,6 +31,95 @@
 
 using namespace X265_NS;
 
+static int motionErrorLumaInt_c(const pixel* fenc, intptr_t fencStride, const pixel* ref, intptr_t refStride, int bs)
+{
+    // Preserve the old SSE-to-int conversion without signed overflow for 12-bit 16x16 blocks.
+    uint32_t error = 0;
+    for (int y = 0; y < bs; y++, fenc += fencStride, ref += refStride)
+    {
+        for (int x = 0; x < bs; x++)
+        {
+            int diff = fenc[x] - ref[x];
+            error += diff * diff;
+        }
+    }
+    return static_cast<int>(error);
+}
+
+static int motionSearchLumaFrac_c(
+    const pixel* origOrigin, intptr_t origStride,
+    const pixel* buffOrigin, intptr_t buffStride,
+    int x, int y, int cx, int cy, int range,
+    int bs, int leastError, int bitDepth, bool useSad, MV* bestMv)
+{
+    X265_CHECK(range >= 0 && range <= MCSTF_FRAC_MAX_RANGE && (bs == 8 || bs == 16), "unsupported fractional search\n");
+
+    // Cover every vertical phase with one horizontal pass per column of the search window.
+    const int baseDy = (cy - range) >> 4;
+    const int numRows = bs + 5 + ((cy + range) >> 4) - baseDy;
+    int tempArray[2 * MCSTF_FRAC_MAX_RANGE + 1][16 + 8][16];
+
+    for (int i = 0; i <= 2 * range; i++)
+    {
+        const int dx = cx - range + i;
+        const int* xFilter = s_interpolationFilter[dx & 0xF];
+        for (int t = 1; t <= numRows; t++)
+        {
+            const pixel* sourceRow = buffOrigin + (y + t + baseDy - 3) * buffStride;
+            for (int x1 = 0; x1 < bs; x1++)
+            {
+                const pixel* rowStart = sourceRow + x + x1 + (dx >> 4) - 3;
+                int sum = 0;
+                sum += xFilter[1] * rowStart[1];
+                sum += xFilter[2] * rowStart[2];
+                sum += xFilter[3] * rowStart[3];
+                sum += xFilter[4] * rowStart[4];
+                sum += xFilter[5] * rowStart[5];
+                sum += xFilter[6] * rowStart[6];
+                tempArray[i][t][x1] = sum;
+            }
+        }
+    }
+
+    const int maxSampleValue = (1 << bitDepth) - 1;
+    for (int dy = cy - range; dy <= cy + range; dy++)
+    {
+        const int* yFilter = s_interpolationFilter[dy & 0xF];
+        const int rowOffset = (dy >> 4) - baseDy;
+        for (int i = 0; i <= 2 * range; i++)
+        {
+            const int (*temp)[16] = tempArray[i] + rowOffset;
+            int error = 0;
+            for (int y1 = 0; y1 < bs && error <= leastError; y1++)
+            {
+                const pixel* origRow = origOrigin + (y + y1) * origStride;
+                uint32_t rowError = 0;
+                for (int x1 = 0; x1 < bs; x1++)
+                {
+                    int sum = 0;
+                    sum += yFilter[1] * temp[y1 + 1][x1];
+                    sum += yFilter[2] * temp[y1 + 2][x1];
+                    sum += yFilter[3] * temp[y1 + 3][x1];
+                    sum += yFilter[4] * temp[y1 + 4][x1];
+                    sum += yFilter[5] * temp[y1 + 5][x1];
+                    sum += yFilter[6] * temp[y1 + 6][x1];
+                    sum = (sum + (1 << 11)) >> 12;
+                    sum = sum < 0 ? 0 : (sum > maxSampleValue ? maxSampleValue : sum);
+                    int diff = sum - origRow[x + x1];
+                    rowError += useSad ? abs(diff) : diff * diff;
+                }
+                error = static_cast<int>(static_cast<uint32_t>(error) + rowError);
+            }
+            if (error < leastError)
+            {
+                bestMv->set(cx - range + i, dy);
+                leastError = error;
+            }
+        }
+    }
+    return leastError;
+}
+
 void OrigPicBuffer::addPicture(Frame* inFrame)
 {
     m_mcstfPicList.pushFrontMCSTF(*inFrame);
@@ -149,15 +238,19 @@ TemporalFilter::TemporalFilter()
     m_chromaFactor = 0.55;
     m_sigmaMultiplier = 9.0;
     m_sigmaZeroPoint = 10.0;
+    m_metld = nullptr;
+    m_blockVariance = nullptr;
+    m_blockVarStride = 0;
 }
 
 TemporalFilter::~TemporalFilter()
 {
     if (m_metld)
         delete m_metld;
+    X265_FREE(m_blockVariance);
 }
 
-void TemporalFilter::init(const x265_param* param)
+bool TemporalFilter::init(const x265_param* param)
 {
     m_param = param;
     m_bitDepth = param->internalBitDepth;
@@ -167,6 +260,25 @@ void TemporalFilter::init(const x265_param* param)
     m_numComponents = (m_internalCsp != X265_CSP_I400) ? MAX_NUM_COMPONENT : 1;
 
     m_metld = new MotionEstimatorTLD;
+    m_blockVarStride = m_sourceWidth / 8;
+    m_blockVariance = X265_MALLOC(double, size_t(m_blockVarStride) * (m_sourceHeight / 8));
+    return m_blockVariance != nullptr;
+}
+
+void TemporalFilter::prepareBlockVariance(PicYuv* orig)
+{
+    constexpr int blockSize = 8;
+    for (int y = 0; y + blockSize <= orig->m_picHeight; y += blockSize)
+    {
+        for (int x = 0; x + blockSize <= orig->m_picWidth; x += blockSize)
+        {
+            const pixel* block = orig->m_picOrg[0] + y * orig->m_stride + x;
+            const uint64_t moments = primitives.cu[partitionFromSizes(blockSize, blockSize)].var(block, orig->m_stride);
+            const double sum = uint32_t(moments);
+            m_blockVariance[(y / blockSize) * m_blockVarStride + x / blockSize] =
+                uint32_t(moments >> 32) - (sum * sum) / (blockSize * blockSize);
+        }
+    }
 }
 
 int TemporalFilter::createRefPicInfo(TemporalFilterRefPicInfo* refFrame, x265_param* param)
@@ -321,28 +433,12 @@ int MotionEstimatorTLD::motionErrorLumaSSD(MotionEstimatorTLD& m_metld,
         dy /= m_motionVectorFactor;
 
         const pixel* bufferRowStart = buffOrigin + (y + dy) * buffStride + (x + dx);
-#if 0
-        const pixel* origRowStart = origOrigin + y * origStride + x;
-
-        for (int y1 = 0; y1 < bs; y1++)
-        {
-            for (int x1 = 0; x1 < bs; x1++)
-            {
-                int diff = origRowStart[x1] - bufferRowStart[x1];
-                error += diff * diff;
-            }
-
-            origRowStart += origStride;
-            bufferRowStart += buffStride;
-        }
-#else
-        int partEnum = partitionFromSizes(bs, bs);
-        /* copy PU block into cache */
-        primitives.pu[partEnum].copy_pp(predPUYuv.m_buf[0], FENC_STRIDE, bufferRowStart, buffStride);
-
-        error = (int)primitives.cu[partEnum].sse_pp(m_metld.me.fencPUYuv.m_buf[0], FENC_STRIDE, predPUYuv.m_buf[0], FENC_STRIDE);
-
+#ifdef HAVE_MCSTF_AVX2
+        if (m_enableAVX2 && (bs == 8 || bs == 16))
+            error = motionErrorLumaInt_avx2(m_metld.me.fencPUYuv.m_buf[0], FENC_STRIDE, bufferRowStart, buffStride, bs);
+        else
 #endif
+            error = motionErrorLumaInt_c(m_metld.me.fencPUYuv.m_buf[0], FENC_STRIDE, bufferRowStart, buffStride, bs);
         if (error > besterror)
         {
             return error;
@@ -805,7 +901,7 @@ void MotionEstimatorTLD::motionEstimationLuma(MotionEstimatorTLD& m_metld, MV *m
 
 
 void MotionEstimatorTLD::motionEstimationLumaDoubleRes(MotionEstimatorTLD& m_metld, MV *mvs, uint32_t mvStride, PicYuv *orig, PicYuv *buffer, int blockSize,
-    MV *previous, uint32_t prevMvStride, int factor, int* minError)
+    MV *previous, uint32_t prevMvStride, int factor, int* minError, const double* blockVariance, uint32_t varStride)
 {
 
     int range = 0;
@@ -895,24 +991,13 @@ void MotionEstimatorTLD::motionEstimationLumaDoubleRes(MotionEstimatorTLD& m_met
             }
 
             prevBest = best;
-            int doubleRange = 3;
-            for (int y2 = prevBest.y - doubleRange; y2 <= prevBest.y + doubleRange; y2++)
-            {
-                for (int x2 = prevBest.x - doubleRange; x2 <= prevBest.x + doubleRange; x2++)
-                {
-                    if (m_useSADinME)
-                        error = motionErrorLumaSAD(m_metld, orig->m_picOrg[0], (int)orig->m_stride, buffer->m_picOrg[0], blockX, blockY, x2, y2, blockSize, leastError);
-                    else
-                        error = motionErrorLumaSSD(m_metld, orig->m_picOrg[0], (int)orig->m_stride, buffer->m_picOrg[0], blockX, blockY, x2, y2, blockSize, leastError);
-
-                    if (error < leastError)
-                    {
-                        best.set(x2, y2);
-                        leastError = error;
-                    }
-                }
-            }
-
+            auto search = motionSearchLumaFrac_c;
+#ifdef HAVE_MCSTF_AVX2
+            if (m_enableAVX2)
+                search = motionSearchLumaFrac_avx2;
+#endif
+            leastError = search(orig->m_picOrg[0], orig->m_stride, buffer->m_picOrg[0], buffer->m_stride,
+                blockX, blockY, prevBest.x, prevBest.y, MCSTF_FRAC_MAX_RANGE, blockSize, leastError, m_bitDepth, m_useSADinME != 0, &best);
 
             if (blockY > 0)
             {
@@ -948,27 +1033,7 @@ void MotionEstimatorTLD::motionEstimationLumaDoubleRes(MotionEstimatorTLD& m_met
                 }
             }
 
-            // calculate average
-            double avg = 0.0;
-            for (int x1 = 0; x1 < blockSize; x1++)
-            {
-                for (int y1 = 0; y1 < blockSize; y1++)
-                {
-                    avg = avg + *(orig->m_picOrg[0] + (blockX + x1 + orig->m_stride * (blockY + y1)));
-                }
-            }
-            avg = avg / (blockSize * blockSize);
-
-            // calculate variance
-            double variance = 0;
-            for (int x1 = 0; x1 < blockSize; x1++)
-            {
-                for (int y1 = 0; y1 < blockSize; y1++)
-                {
-                    int pix = *(orig->m_picOrg[0] + (blockX + x1 + orig->m_stride * (blockY + y1)));
-                    variance = variance + (pix - avg) * (pix - avg);
-                }
-            }
+            const double variance = blockVariance[(blockY / blockSize) * varStride + blockX / blockSize];
 
             leastError = (int)(20 * ((leastError + 5.0) / (variance + 5.0)) + (leastError / (blockSize * blockSize)) / 50);
 

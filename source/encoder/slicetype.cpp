@@ -1923,14 +1923,16 @@ void Lookahead::compCostBref(Lowres **frames, int start, int end, int num)
 void CostEstimateGroup::estimatelowresmotion(MotionEstimatorTLD& m_metld, Frame* curframe, int refId)
 {
     m_metld.m_bitDepth = curframe->m_param->internalBitDepth;
+    m_metld.m_enableAVX2 = (curframe->m_param->cpuid & X265_CPU_AVX2) != 0;
     TemporalFilterRefPicInfo* ref = &curframe->m_mcstfRefList[refId];
 
     m_metld.motionEstimationLuma(m_metld, ref->mvs0, ref->mvsStride0, curframe->m_lowres.lowerResPlane[0], (int)(curframe->m_lowres.lumaStride / 2), (curframe->m_lowres.lines / 2), (curframe->m_lowres.width / 2), ref->lowerRes, 16, curframe->m_param->searchRangeForLayer2);
     m_metld.motionEstimationLuma(m_metld, ref->mvs1, ref->mvsStride1, curframe->m_lowres.lowresPlane[0], (int)(curframe->m_lowres.lumaStride), (curframe->m_lowres.lines), (curframe->m_lowres.width), ref->lowres, 16, curframe->m_param->searchRangeForLayer1, ref->mvs0, ref->mvsStride0, 2);
     m_metld.motionEstimationLuma(m_metld, ref->mvs2, ref->mvsStride2, curframe->m_fencPic->m_picOrg[0], (int)curframe->m_fencPic->m_stride, curframe->m_fencPic->m_picHeight, curframe->m_fencPic->m_picWidth, ref->picBuffer->m_picOrg[0], 16, curframe->m_param->searchRangeForLayer0, ref->mvs1, ref->mvsStride1, 2);
-    m_metld.motionEstimationLumaDoubleRes(m_metld, ref->mvs, ref->mvsStride, curframe->m_fencPic, ref->picBuffer, 8, ref->mvs2, ref->mvsStride2, 1, ref->error);
+    m_metld.motionEstimationLumaDoubleRes(m_metld, ref->mvs, ref->mvsStride, curframe->m_fencPic, ref->picBuffer, 8,
+        ref->mvs2, ref->mvsStride2, 1, ref->error, curframe->m_mcstf->m_blockVariance, curframe->m_mcstf->m_blockVarStride);
 
-    curframe->m_lowres.lowresMcstfMvs[0][refId][0].x = 1;
+    curframe->m_lowres.mcstfMotionRefPoc[refId] = ref->poc;
 }
 
 inline int enqueueRefFrame(Frame* iterFrame, Frame* curFrame, bool isPreFiltered, int16_t i)
@@ -1968,55 +1970,19 @@ bool Lookahead::isFilterThisframe(uint8_t sliceTypeConfig, int curSliceType)
      return ((sliceTypeConfig & newSliceType) != 0);
 }
 
-bool Lookahead::generatemcstf(Frame * frameEnc, PicList refPic, int poclast)
- {
-     frameEnc->m_mcstf->m_numRef = 0;
-
-    for (int iterPOC = (frameEnc->m_poc - frameEnc->m_mcstf->m_range);
-            iterPOC <= (frameEnc->m_poc + frameEnc->m_mcstf->m_range); iterPOC++)
+bool Lookahead::generatemcstf(Frame* frame, PicList& refs, int lastPoc)
+{
+    TemporalFilter& filter = *frame->m_mcstf;
+    filter.m_numRef = 0;
+    const int begin = X265_MAX(0, frame->m_poc - filter.m_range);
+    const int end = X265_MIN(lastPoc - 1, frame->m_poc + filter.m_range);
+    for (int poc = begin; poc <= end; poc++)
     {
-         bool isFound = false;
-        if (iterPOC != frameEnc->m_poc)
-        {
-                //search for the reference frame in the Original Picture Buffer
-            if (!isFound)
-                {
-                for (int j = 0; j < (2 * frameEnc->m_mcstf->m_range); j++)
-                {
-                    if (iterPOC < 0)
-                         continue;
-                    if (iterPOC >= poclast)
-                         {
-
-                    TemporalFilter * mcstf = frameEnc->m_mcstf;
-                    while (mcstf->m_numRef)
-                    {
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs0, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 16) * (mcstf->m_sourceHeight / 16)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs1, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 16) * (mcstf->m_sourceHeight / 16)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs2, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 16) * (mcstf->m_sourceHeight / 16)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].mvs, 0, sizeof(MV) * ((mcstf->m_sourceWidth / 4) * (mcstf->m_sourceHeight / 4)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].noise, 0, sizeof(int) * ((mcstf->m_sourceWidth / 4) * (mcstf->m_sourceHeight / 4)));
-                        memset(frameEnc->m_mcstfRefList[mcstf->m_numRef].error, 0, sizeof(int) * ((mcstf->m_sourceWidth / 4) * (mcstf->m_sourceHeight / 4)));
-
-                        mcstf->m_numRef--;
-                    }
-
-                    break;
-                    }
-                    Frame * iterFrame = refPic.getPOCMCSTF(iterPOC);
-                    if (iterFrame->m_poc == iterPOC)
-                    {
-                        if (!enqueueRefFrame(iterFrame, frameEnc, false, (int16_t)(iterPOC - frameEnc->m_poc)))
-                        {
-                            return false;
-                        };
-                        break;
-                    }
-                }
-            }
-        }
+        if (poc == frame->m_poc)
+            continue;
+        if (Frame* ref = refs.getPOCMCSTF(poc))
+            enqueueRefFrame(ref, frame, false, (int16_t)(poc - frame->m_poc));
     }
-
     return true;
 }
 
@@ -2295,13 +2261,14 @@ void Lookahead::slicetypeDecide()
                     fflush(stderr);
                 }
 
+                frameEnc->m_mcstf->prepareBlockVariance(frameEnc->m_fencPic);
                 for (int j = 1; j <= frameEnc->m_mcstf->m_numRef; j++)
                 {
                     TemporalFilterRefPicInfo* ref = &frameEnc->m_mcstfRefList[j - 1];
                     int i = ref->poc;
 
                     /* Skip search if already done */
-                    if (frames[b + 1]->lowresMcstfMvs[0][j - 1][0].x != 0x7FFF)
+                    if (frameEnc->m_lowres.mcstfMotionRefPoc[j - 1] == ref->poc)
                         continue;
 
                     estGroup.add(j - 1, i, frameEnc->m_poc);

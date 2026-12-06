@@ -99,10 +99,13 @@ bool Frame::create(x265_param *param, float* quantOffsets)
         m_mcstf = new TemporalFilter;
         m_mcstffencPic = new PicYuv;
         m_mcstf->m_range = param->mcstfFrameRange;
-        m_mcstf->init(param);
+        std::memset(m_mcstfRefList, 0, sizeof(m_mcstfRefList));
+        if (!m_mcstf->init(param))
+            return false;
 
         for (int i = 0; i < (m_mcstf->m_range << 1); i++)
-            m_mcstf->createRefPicInfo(&m_mcstfRefList[i], m_param);
+            if (!m_mcstf->createRefPicInfo(&m_mcstfRefList[i], m_param))
+                return false;
 
         m_fencPicSubsampled2 = new PicYuv;
         m_fencPicSubsampled4 = new PicYuv;

@@ -195,11 +195,6 @@ bool Lowres::create(x265_param* param, PicYuv *origPic, uint32_t qgSize)
         }
     }
 
-    for (int i = 0; i < 4; i++)
-    {
-        CHECKED_MALLOC(lowresMcstfMvs[0][i], MV, cuCount);
-    }
-
     for (int i = 0; i < bframes + 2; i++)
     {
         CHECKED_MALLOC(lowresMvs[0][i], MV, cuCount);
@@ -288,10 +283,6 @@ void Lowres::destroy(x265_param* param)
         }
     }
 
-    for (int i = 0; i < 4; i++)
-    {
-        X265_FREE(lowresMcstfMvs[0][i]);
-    }
     X265_FREE(qpAqOffset);
     X265_FREE(invQscaleFactor);
     X265_FREE(qpCuTreeOffset);
@@ -369,10 +360,8 @@ void Lowres::init(PicYuv *origPic, int poc)
         lowresMvs[1][i][0].x = 0x7FFF;
     }
 
-    for (int i = 0; i < 4; i++)
-    {
-        lowresMcstfMvs[0][i][0].x = 0x7FFF;
-    }
+    for (int& refPoc : mcstfMotionRefPoc)
+        refPoc = -1;
 
     for (int i = 0; i < bframes + 2; i++)
         intraMbs[i] = 0;

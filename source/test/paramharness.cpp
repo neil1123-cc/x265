@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 using namespace X265_NS;
 
@@ -195,6 +196,102 @@ static bool testCuTreeStrength()
         }
     }
     return ok;
+}
+
+static bool testMcstfRangeFour()
+{
+#if EXPORT_C_API
+    const x265_api* api = x265_api_get(0);
+#else
+    const x265_api* api = X265_NS::x265_api_get(0);
+#endif
+    if (!api)
+        return false;
+
+    constexpr int width = 64;
+    constexpr int height = 64;
+    constexpr int frames = 24;
+    pixel luma[width * height];
+    pixel chroma[width * height / 4];
+    std::fill_n(chroma, width * height / 4, (pixel)(1 << (X265_DEPTH - 1)));
+
+    for (int totalFrames : { frames, 0 })
+    {
+        x265_param param;
+        if (api->param_default_preset(&param, "ultrafast", nullptr) < 0)
+            return false;
+        param.sourceWidth = width;
+        param.sourceHeight = height;
+        param.fpsNum = 24;
+        param.fpsDenom = 1;
+        param.totalFrames = totalFrames;
+        param.frameNumThreads = 1;
+        param.bframes = 0;
+        param.bEnableWavefront = 0;
+        param.bEnableTemporalFilter = 1;
+        param.mcstfFrameRange = param.lookaheadDepth = 4;
+        param.keyframeMax = param.keyframeMin = 8;
+        param.scenecutThreshold = 0;
+        std::memcpy(param.numaPools, "none", sizeof("none"));
+        param.logLevel = X265_LOG_NONE;
+
+        std::unique_ptr<x265_encoder, decltype(api->encoder_close)> encoder(api->encoder_open(&param), api->encoder_close);
+        if (!encoder)
+        {
+            std::fprintf(stderr, "MCSTF range 4: setup failed with totalFrames=%d\n", totalFrames);
+            return false;
+        }
+        x265_param actual{};
+        api->encoder_parameters(encoder.get(), &actual);
+        if (!actual.bEnableTemporalFilter || actual.mcstfFrameRange != 4)
+        {
+            std::fprintf(stderr, "MCSTF range 4: filter settings were not retained\n");
+            return false;
+        }
+
+        x265_picture input, output{};
+        api->picture_init(&actual, &input);
+        input.planes[0] = luma;
+        input.planes[1] = input.planes[2] = chroma;
+        input.stride[0] = width * sizeof(pixel);
+        input.stride[1] = input.stride[2] = input.stride[0] / 2;
+
+        int encoded = 0;
+        bool drained = false;
+        for (int i = 0; i <= 2 * frames; i++)
+        {
+            const bool flushing = i >= frames;
+            if (!flushing)
+            {
+                for (int y = 0; y < height; y++)
+                    for (int x = 0; x < width; x++)
+                        luma[y * width + x] = (pixel)(((x + i) * 13 + y * 7) & PIXEL_MAX);
+                input.pts = i;
+            }
+            x265_nal* nals = nullptr;
+            uint32_t count = 0;
+            const int result = api->encoder_encode(encoder.get(), &nals, &count, flushing ? nullptr : &input, &output);
+            if (!result && flushing)
+            {
+                drained = true;
+                break;
+            }
+            if (result < 0 || result > 1 || (result && (output.poc != encoded || !nals || !count)))
+            {
+                std::fprintf(stderr, "MCSTF range 4: totalFrames=%d, call %d returned %d for output POC %d (expected %d)\n",
+                             totalFrames, i, result, output.poc, encoded);
+                return false;
+            }
+            encoded += result;
+        }
+        if (!drained || encoded != frames)
+        {
+            std::fprintf(stderr, "MCSTF range 4: totalFrames=%d, drained=%d, encoded %d of %d frames\n",
+                         totalFrames, drained, encoded, frames);
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool testSsimRdParsing()
@@ -1134,6 +1231,7 @@ bool testEncoderParams()
 {
     bool ok = testFiniteAdaptiveQuantAndCuTreeOptions();
     ok = testCuTreeStrength() && ok;
+    ok = testMcstfRangeFour() && ok;
     ok = testSsimRdParsing() && ok;
     ok = testAqFastEdgeParsing() && ok;
     ok = testPsyOptions() && ok;
