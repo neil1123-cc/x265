@@ -47,9 +47,8 @@ runs:
     - name: Build 8b-lib profiling CLI
       if: ${{ inputs.profile-class == '8b-lib' }}
       shell: msys2 {0}
-      env:
-        PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
       run: |
+        export PKG_CONFIG_PATH="$(cygpath -am /usr/local/lib/pkgconfig)"
         lsmash_args=()
         if [ "${{ inputs.enable-lsmash }}" = 'true' ] || [ "${{ inputs.enable-lsmash }}" = 'ON' ]; then
           lsmash_args=(-DENABLE_LSMASH=ON)
@@ -85,9 +84,8 @@ runs:
     - name: Build 12b-lib profiling CLI
       if: ${{ inputs.profile-class == '12b-lib' }}
       shell: msys2 {0}
-      env:
-        PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
       run: |
+        export PKG_CONFIG_PATH="$(cygpath -am /usr/local/lib/pkgconfig)"
         lsmash_args=()
         if [ "${{ inputs.enable-lsmash }}" = 'true' ] || [ "${{ inputs.enable-lsmash }}" = 'ON' ]; then
           lsmash_args=(-DENABLE_LSMASH=ON)
@@ -124,9 +122,8 @@ runs:
     - name: Build all profiling CLI
       if: ${{ inputs.profile-class == 'all' }}
       shell: msys2 {0}
-      env:
-        PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
       run: |
+        export PKG_CONFIG_PATH="$(cygpath -am /usr/local/lib/pkgconfig)"
         lsmash_args=()
         if [ "${{ inputs.enable-lsmash }}" = 'true' ] || [ "${{ inputs.enable-lsmash }}" = 'ON' ]; then
           lsmash_args=(-DENABLE_LSMASH=ON)
