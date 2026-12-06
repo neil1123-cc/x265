@@ -41,6 +41,22 @@ def latest_run(get, workflow, tag, sha):
     return max(matching, key=lambda run: run['run_number'], default=None)
 
 
+def publisher_scheduled(get, run, publisher):
+    if publisher is None:
+        return False
+    if publisher.get('runner_id'):
+        return True
+    if run['status'] == 'completed' or publisher['status'] == 'completed':
+        return False
+    group_name = f'x265-release-refs/tags/{run["head_branch"]}'
+    groups = get(f'/actions/runs/{run["id"]}/concurrency_groups?per_page=100')['concurrency_groups']
+    return any(
+        member.get('job_id') == publisher['id'] and member['run_id'] == run['id']
+        for group in groups if group['group_name'] == group_name
+        for member in group['group_members'] if member['status'] in ('pending', 'in_progress')
+    )
+
+
 def pending_jobs(get, workflow, run):
     run_id, attempt = run['id'], run['run_attempt']
     url = f'/actions/runs/{run_id}/jobs?filter=all&per_page=100'
@@ -53,12 +69,16 @@ def pending_jobs(get, workflow, run):
 
     pending = set(REQUIRED_RELEASE_NEEDS[workflow]) - {'build'}
     pending.update(f'build ({cpu})' for cpu in RELEASE_CPUS)
-    # Partial reruns keep unselected jobs. The matrix has a separate job per CPU.
     latest = {}
+    publisher = None
     for job in jobs:
         name = job['name']
         job_attempt = job['run_attempt']
-        if name in ('publish-release', 'build') or job_attempt > attempt:
+        if job_attempt > attempt:
+            return {'current attempt metadata'}
+        if name == 'publish-release' and job_attempt == attempt:
+            publisher = job
+        if name in ('publish-release', 'build'):
             continue
         if name not in latest or job_attempt > latest[name]['run_attempt']:
             latest[name] = job
@@ -72,6 +92,12 @@ def pending_jobs(get, workflow, run):
             pending.add(name)
         else:
             raise RuntimeError(f'Run {run_id} attempt {attempt}: {name} ended with {job["conclusion"]}')
+
+    # Queue admission confirms GitHub evaluated needs for this attempt, even if the other publisher holds the lock.
+    if not pending and any(job['run_attempt'] < attempt for job in latest.values()):
+        completed_successfully = run['status'] == 'completed' and run.get('conclusion') == 'success'
+        if not completed_successfully and not publisher_scheduled(get, run, publisher):
+            pending.add('current attempt release prerequisites')
 
     if pending and run['status'] == 'completed':
         raise RuntimeError(f'Run {run_id} attempt {attempt} is missing successful jobs: {", ".join(sorted(pending))}')
