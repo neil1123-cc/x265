@@ -102,10 +102,14 @@ class WindowsDependencyCacheKeyTests(unittest.TestCase):
         self.action = self.action.replace('-DMI_BUILD_TESTS=OFF', '-DMI_BUILD_TESTS=ON', 1)
         self.assert_changed_keys()
 
+    def test_enable_inputs_follow_case_insensitive_actions_comparison(self):
+        self.inputs.update({f'use-{dependency}': 'TrUe' for dependency in self.original})
+        self.assertEqual(self.keys(), self.original)
+
     def test_disabled_patches_are_not_read(self):
         self.lsmash_patch.unlink()
         self.gop_patch.unlink()
-        self.inputs.update({'use-lsmash': 'false', 'use-gop-muxer': 'false'})
+        self.inputs.update({'use-lsmash': 'FALSE', 'use-gop-muxer': 'False'})
         self.assertEqual(self.keys(), {name: self.original[name] for name in ('ffmpeg', 'obuparse')})
 
     def test_missing_enabled_patch_fails_without_writing_any_outputs(self):

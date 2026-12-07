@@ -36,14 +36,14 @@ def dependency_cache_keys(inputs, workspace, action_source):
         except OSError as error:
             raise ValueError(f'Cannot read {dependency} patch {patch}: {error.strerror}') from error
 
-    if inputs['use-ffmpeg'] == 'true':
+    if inputs['use-ffmpeg'].casefold() == 'true':
         keys['ffmpeg'] = make_key(
             'ffmpeg', ('Checkout FFmpeg', 'Compile FFmpeg', 'Install FFmpeg'),
             inputs['ffmpeg-configure'],
         )
-    if inputs['use-obuparse'] == 'true':
+    if inputs['use-obuparse'].casefold() == 'true':
         keys['obuparse'] = make_key('obuparse', ('Checkout Obuparse', 'Compile Obuparse'))
-    if inputs['use-lsmash'] == 'true':
+    if inputs['use-lsmash'].casefold() == 'true':
         keys['lsmash'] = make_key(
             'lsmash', ('Checkout L-SMASH', 'Compile L-SMASH'),
             inputs['lsmash-repository'], patch_digest('lsmash'),
@@ -51,7 +51,7 @@ def dependency_cache_keys(inputs, workspace, action_source):
             inputs['lsmash-extra-cflags'], inputs['lsmash-extra-ldflags'],
             keys.get('obuparse'),
         )
-    if inputs['use-gop-muxer'] == 'true':
+    if inputs['use-gop-muxer'].casefold() == 'true':
         keys['gop-muxer'] = make_key(
             'gop-muxer', ('Checkout GOP muxer', 'Compile GOP muxer'),
             inputs['gop-muxer-repository'], patch_digest('gop-muxer'),

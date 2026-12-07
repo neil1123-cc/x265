@@ -114,6 +114,21 @@ def main():
 
         expect_pass(run_checker(*metadata_args(metadata_path, '--require-dependency-fields', '--require-fresh-slot')))
 
+        actual_cache_keys = clone_metadata()
+        actual_cache_keys['actions_dependency_cache_keys'] = {
+            name: f'{name}-v2-{"a" * 64}' for name in ('ffmpeg', 'obuparse', 'lsmash')
+        }
+        write_metadata(metadata_path, actual_cache_keys)
+        expect_pass(run_checker(*metadata_args(metadata_path, '--require-dependency-fields', '--require-fresh-slot')))
+
+        actual_cache_keys['actions_dependency_cache_keys']['ffmpeg'] = 'ffmpeg-n8.1-full-v4-clang'
+        write_metadata(metadata_path, actual_cache_keys)
+        expect_fail(run_checker(*metadata_args(metadata_path)), 'invalid actions_dependency_cache_keys entry: ffmpeg')
+
+        actual_cache_keys['actions_dependency_cache_keys'] = {}
+        write_metadata(metadata_path, actual_cache_keys)
+        expect_fail(run_checker(*metadata_args(metadata_path)), 'actions_dependency_cache_keys must be a non-empty JSON object')
+
         missing_layout = clone_metadata()
         missing_layout.pop('layout')
         write_metadata(metadata_path, missing_layout)

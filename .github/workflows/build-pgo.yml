@@ -65,6 +65,7 @@ jobs:
       generation: ${{ steps.bundle.outputs.generation }}
       source_commit: ${{ steps.bundle.outputs.source_commit }}
       llvm_profdata_version: ${{ steps.bundle.outputs.llvm_profdata_version }}
+      actions_dependency_cache_keys: ${{ steps.dependencies.outputs.cache-keys-json }}
     defaults:
       run:
         shell: msys2 {0}
@@ -77,6 +78,7 @@ jobs:
         fetch-tags: true
 
     - name: Setup Shared Dependencies
+      id: dependencies
       uses: ./x265/.github/actions/setup-windows-deps
       with:
         ffmpeg-cache-suffix: pgo-v1-clang
@@ -285,8 +287,11 @@ jobs:
 
     - name: Push Profdata to Branch
       shell: bash
+      env:
+        ACTIONS_DEPENDENCY_CACHE_KEYS: ${{ needs.generate.outputs.actions_dependency_cache_keys }}
       run: |
         set -euo pipefail
+        : "${ACTIONS_DEPENDENCY_CACHE_KEYS:?Missing Windows dependency cache keys from PGO generate}"
 
         python x265/.github/scripts/pgo_training.py verify-merged pgo-tools pgo-merged
         llvm_profdata="$PWD/pgo-tools/llvm-profdata.exe"
@@ -436,6 +441,7 @@ jobs:
             "fresh_slot": "profiles/0.profdata",
             "weights_newest_to_oldest": [4, 3, 2, 1]
           },
+          "actions_dependency_cache_keys": ${ACTIONS_DEPENDENCY_CACHE_KEYS},
           "dependencies": {
             "ffmpeg_ref": "${ffmpeg_ref}",
             "ffmpeg_cache_key": "ffmpeg-${ffmpeg_ref}-${ffmpeg_cache_suffix}",

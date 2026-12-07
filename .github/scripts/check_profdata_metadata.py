@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 EXPECTED_LAYOUT = 'per-target-bounded-window'
 EXPECTED_WINDOW = {
@@ -243,6 +244,14 @@ def main():
     source_commit = metadata.get('source_commit')
     if args.current_commit and source_commit and source_commit != args.current_commit:
         print(f"::warning::PGO profdata source_commit differs from build commit: metadata={args.metadata_path} target={args.expected_target} branch={args.expected_branch} source_commit={source_commit} build_commit={args.current_commit}")
+    if 'actions_dependency_cache_keys' in metadata:
+        cache_keys = metadata['actions_dependency_cache_keys']
+        if not isinstance(cache_keys, dict) or not cache_keys:
+            fail(args.metadata_path, 'actions_dependency_cache_keys must be a non-empty JSON object')
+        for dependency, key in cache_keys.items():
+            if (dependency not in {'ffmpeg', 'obuparse', 'lsmash', 'gop-muxer'}
+                    or not isinstance(key, str) or not re.fullmatch(rf'{dependency}-v2-[0-9a-f]{{64}}', key)):
+                fail(args.metadata_path, f'invalid actions_dependency_cache_keys entry: {dependency}')
     dependencies = metadata.get('dependencies')
     if isinstance(dependencies, dict):
         missing_dependencies = [field for field in REQUIRED_DEPENDENCY_FIELDS if field not in dependencies]
