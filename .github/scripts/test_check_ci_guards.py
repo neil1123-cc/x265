@@ -1446,10 +1446,12 @@ def main():
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout-cone-mode: false\n\n    - name: Checkout GOP muxer', '\n    - name: Checkout GOP muxer', count=1), 'Checkout L-SMASH must disable sparse-checkout cone mode for mixed file/directory checkout', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout: |\n          gop_muxer.cpp\n          gop_muxer.h', '        sparse-checkout: .'), 'Checkout GOP muxer must sparse-checkout only gop_muxer.cpp and gop_muxer.h', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          diffutils\n          mingw-w64-clang-x86_64-python'), 'Setup Windows dependencies must reuse runner Python', 'windows-deps-checkout-scope'),
-            case(lambda repo: replace_text(windows_deps_action(repo), '-CommandType Application -TotalCount 1', '-CommandType Application'), 'Setup Windows dependencies must discover one runner Python', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), '-CommandType Application -TotalCount 1', '-CommandType Application'), 'Setup Windows dependencies must discover runner Python, CMake and Ninja', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          diffutils\n          mingw-w64-clang-x86_64-cmake'), 'Setup Windows dependencies must reuse runner CMake and Ninja', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), 'test "$(command -v ninja)" -ef "$runner_ninja"', 'ninja --version'), 'Windows toolchain must isolate runner build tools', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          p7zip\n          diffutils'), 'Setup Windows dependencies must not install p7zip globally; package steps install it on demand', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          git\n          diffutils'), 'Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', 'windows-deps-checkout-scope'),
-            case(lambda repo: replace_text(windows_deps_action(repo), 'ORIGINAL_PATH=%s:/c/Program Files/Git/cmd', 'ORIGINAL_PATH=%s'), 'Windows toolchain must isolate runner Git', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), 'ORIGINAL_PATH=%s:%s', 'ORIGINAL_PATH=%s'), 'Windows toolchain must isolate runner build tools', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), 'export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"', 'export PATH="/clang64/bin:/usr/bin"'), 'L-SMASH cold build must retain runner Git in its restricted PATH', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-llvm-tools\n', ''), 'Setup Windows dependencies must install only the CLANG64 LLVM tools package', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-llvm-tools\n', '          mingw-w64-clang-x86_64-llvm-tools\n          mingw-w64-clang-x86_64-llvm\n'), 'Setup Windows dependencies must install only the CLANG64 LLVM tools package', 'windows-deps-checkout-scope'),
@@ -3544,8 +3546,8 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            mingw-w64-x86_64-cmake',
-                    '            git\n            mingw-w64-x86_64-cmake',
+                    '            mingw-w64-x86_64-gcc',
+                    '            git\n            mingw-w64-x86_64-gcc',
                 ),
                 'Windows GCC diagnostics setup must not install unused MSYS2 package git',
                 'windows-gcc-diagnostics-setup',
@@ -3553,8 +3555,8 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    "            mingw-w64-x86_64-cmake",
-                    "            make\n            mingw-w64-x86_64-cmake",
+                    "            mingw-w64-x86_64-gcc",
+                    "            make\n            mingw-w64-x86_64-gcc",
                 ),
                 'Windows GCC diagnostics setup must not install unused MSYS2 package make',
                 'windows-gcc-diagnostics-setup',
@@ -3562,8 +3564,8 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            mingw-w64-x86_64-cmake',
-                    '            mingw-w64-x86_64-python\n            mingw-w64-x86_64-cmake',
+                    '            mingw-w64-x86_64-gcc',
+                    '            mingw-w64-x86_64-python\n            mingw-w64-x86_64-gcc',
                 ),
                 'Windows GCC diagnostics setup must not install unused MSYS2 package mingw-w64-x86_64-python',
                 'windows-gcc-diagnostics-setup',

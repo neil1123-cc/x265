@@ -649,9 +649,12 @@ jobs:
             .github
             source
 
-      - name: Find runner Python
+      - name: Find runner build tools
         shell: pwsh
-        run: '"X265_RUNNER_PYTHON=$((Get-Command python.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV'
+        run: |
+          "X265_RUNNER_PYTHON=$((Get-Command python.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV
+          "X265_RUNNER_CMAKE=$((Get-Command cmake.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV
+          "X265_RUNNER_NINJA=$((Get-Command ninja.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV
 
       - name: Setup GCC diagnostics
         uses: msys2/setup-msys2@v2
@@ -660,10 +663,8 @@ jobs:
           msystem: MINGW64
           update: true
           install: >-
-            mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ccache
             mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-ninja
 
       - name: Cache GCC diagnostics compilation
         id: compiler-cache
@@ -677,9 +678,15 @@ jobs:
         run: |
           set -euo pipefail
           runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")
-          export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"
+          runner_cmake=$(cygpath -u "$X265_RUNNER_CMAKE")
+          runner_ninja=$(cygpath -u "$X265_RUNNER_NINJA")
+          export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}:${runner_cmake%/*}:${runner_ninja%/*}"
           test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
           test "$(command -v python)" -ef "$runner_python"
+          test "$(command -v cmake)" -ef "$runner_cmake"
+          test "$(command -v ninja)" -ef "$runner_ninja"
+          cmake --version
+          ninja --version
           source x265/.github/scripts/cxx20_scan_helpers.sh
 
           configure_cxx20_scan x265/source build/cxx20-gcc-compile-commands \

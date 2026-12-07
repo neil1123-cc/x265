@@ -3614,6 +3614,8 @@ def validate_windows_deps_checkout_scope(repo_root):
         fail('Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', action_path)
     if 'mingw-w64-clang-x86_64-python' in package_names:
         fail('Setup Windows dependencies must reuse runner Python instead of installing CLANG64 Python', action_path)
+    if package_names & {'mingw-w64-clang-x86_64-cmake', 'mingw-w64-clang-x86_64-ninja'}:
+        fail('Setup Windows dependencies must reuse runner CMake and Ninja', action_path)
     if 'p7zip' in package_names:
         fail('Setup Windows dependencies must not install p7zip globally; package steps install it on demand', action_path)
     llvm_tools = 'mingw-w64-clang-x86_64-llvm-tools'
@@ -3623,18 +3625,25 @@ def validate_windows_deps_checkout_scope(repo_root):
     if cache_keys.get('shell') != 'pwsh' or not {
         '$runnerPython = (Get-Command python.exe -CommandType Application -TotalCount 1).Source',
         '"X265_RUNNER_PYTHON=$runnerPython" >> $env:GITHUB_ENV',
+        '"X265_RUNNER_CMAKE=$((Get-Command cmake.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV',
+        '"X265_RUNNER_NINJA=$((Get-Command ninja.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV',
     } <= set(shell_active_logical_lines(cache_keys.get('run', ''))):
-        fail('Setup Windows dependencies must discover one runner Python in PowerShell', action_path)
+        fail('Setup Windows dependencies must discover runner Python, CMake and Ninja in PowerShell', action_path)
     provenance = shell_active_logical_lines(action_step_run(parsed, action_path, 'Verify MSYS2 Toolchain'))
     for required in (
         "test -x '/c/Program Files/Git/cmd/git.exe'",
         'runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")',
-        'export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"',
+        'runner_cmake=$(cygpath -u "$X265_RUNNER_CMAKE")',
+        'runner_ninja=$(cygpath -u "$X265_RUNNER_NINJA")',
+        'runner_tools="/c/Program Files/Git/cmd:${runner_python%/*}:${runner_cmake%/*}:${runner_ninja%/*}"',
+        'export PATH="$PATH:$runner_tools"',
         'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
         'test "$(command -v python)" -ef "$runner_python"',
-        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd:%s\\n\' "$ORIGINAL_PATH" "${runner_python%/*}" >> "$GITHUB_ENV"',
+        'test "$(command -v cmake)" -ef "$runner_cmake"',
+        'test "$(command -v ninja)" -ef "$runner_ninja"',
+        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:%s\\n\' "$ORIGINAL_PATH" "$runner_tools" >> "$GITHUB_ENV"',
     ):
-        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner Git and Python: {required}')
+        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner build tools: {required}')
     lsmash_lines = shell_active_logical_lines(action_step_run(parsed, action_path, 'Compile L-SMASH'))
     require_active_line_contains(
         lsmash_lines, 'export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"', action_path,
@@ -6041,30 +6050,35 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
         fail('Windows GCC diagnostics setup must declare an MSYS2 install package list', build_path)
     package_set = set(packages.split())
     for required in (
-        'mingw-w64-x86_64-cmake',
+        'mingw-w64-x86_64-ccache',
         'mingw-w64-x86_64-gcc',
-        'mingw-w64-x86_64-ninja',
     ):
         if required not in package_set:
             fail(f'Windows GCC diagnostics setup must install {required}', build_path)
-    for forbidden in ('git', 'make', 'nasm', 'pkgconf', 'mingw-w64-x86_64-python'):
+    for forbidden in ('git', 'make', 'nasm', 'pkgconf', 'mingw-w64-x86_64-python',
+                      'mingw-w64-x86_64-cmake', 'mingw-w64-x86_64-ninja'):
         if forbidden in package_set:
             fail(f'Windows GCC diagnostics setup must not install unused MSYS2 package {forbidden}', build_path)
-    find_python = workflow_step(parsed, build_path, 'cxx20-gcc-compile-commands', 'Find runner Python')
-    if find_python.get('shell') != 'pwsh' or find_python.get('run', '').strip() != (
-        '"X265_RUNNER_PYTHON=$((Get-Command python.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV'
-    ):
-        fail('Windows GCC diagnostics must discover one runner Python in PowerShell', build_path)
+    find_tools = workflow_step(parsed, build_path, 'cxx20-gcc-compile-commands', 'Find runner build tools')
+    if find_tools.get('shell') != 'pwsh' or not {
+        f'"X265_RUNNER_{tool.upper()}=$((Get-Command {tool}.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV'
+        for tool in ('python', 'cmake', 'ninja')
+    } <= set(shell_active_logical_lines(find_tools.get('run', ''))):
+        fail('Windows GCC diagnostics must discover runner Python, CMake and Ninja in PowerShell', build_path)
     diagnostics = shell_active_logical_lines(workflow_step_run(
         parsed, build_path, 'cxx20-gcc-compile-commands', 'Run GCC C++20 compile command diagnostics',
     ))
     for required in (
         'runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")',
-        'export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"',
+        'runner_cmake=$(cygpath -u "$X265_RUNNER_CMAKE")',
+        'runner_ninja=$(cygpath -u "$X265_RUNNER_NINJA")',
+        'export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}:${runner_cmake%/*}:${runner_ninja%/*}"',
         'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
         'test "$(command -v python)" -ef "$runner_python"',
+        'test "$(command -v cmake)" -ef "$runner_cmake"',
+        'test "$(command -v ninja)" -ef "$runner_ninja"',
     ):
-        require_active_line_contains(diagnostics, required, build_path, f'Windows GCC diagnostics must use runner Git and Python: {required}')
+        require_active_line_contains(diagnostics, required, build_path, f'Windows GCC diagnostics must use runner build tools: {required}')
     print('Windows GCC diagnostics setup validated')
 
 
