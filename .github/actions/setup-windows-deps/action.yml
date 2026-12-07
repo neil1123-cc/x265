@@ -126,8 +126,6 @@ runs:
       run: |
         $runnerPython = (Get-Command python.exe -CommandType Application -TotalCount 1).Source
         "X265_RUNNER_PYTHON=$runnerPython" >> $env:GITHUB_ENV
-        "X265_RUNNER_CMAKE=$((Get-Command cmake.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV
-        "X265_RUNNER_NINJA=$((Get-Command ninja.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV
         & $runnerPython -B "$env:GITHUB_ACTION_PATH/../../scripts/windows_deps_cache_keys.py"
 
     - name: Cache FFmpeg
@@ -245,6 +243,8 @@ runs:
           mingw-w64-clang-x86_64-libc++
           mingw-w64-clang-x86_64-libwinpthread
           mingw-w64-clang-x86_64-pkgconf
+          mingw-w64-clang-x86_64-cmake
+          mingw-w64-clang-x86_64-ninja
           mingw-w64-clang-x86_64-ccache
           mingw-w64-clang-x86_64-llvm-tools
           ${{ inputs.extra-msys2-packages }}
@@ -260,15 +260,10 @@ runs:
         # Keep MSYS2's restricted system path while reusing the runner's tools.
         test -x '/c/Program Files/Git/cmd/git.exe'
         runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")
-        runner_cmake=$(cygpath -u "$X265_RUNNER_CMAKE")
-        runner_ninja=$(cygpath -u "$X265_RUNNER_NINJA")
-        runner_tools="/c/Program Files/Git/cmd:${runner_python%/*}:${runner_cmake%/*}:${runner_ninja%/*}"
-        export PATH="$PATH:$runner_tools"
+        export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"
         test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
         test "$(command -v python)" -ef "$runner_python"
-        test "$(command -v cmake)" -ef "$runner_cmake"
-        test "$(command -v ninja)" -ef "$runner_ninja"
-        printf 'MSYS2_PATH_TYPE=inherit\nORIGINAL_PATH=%s:%s\n' "$ORIGINAL_PATH" "$runner_tools" >> "$GITHUB_ENV"
+        printf 'MSYS2_PATH_TYPE=inherit\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd:%s\n' "$ORIGINAL_PATH" "${runner_python%/*}" >> "$GITHUB_ENV"
         '/c/Program Files/Git/cmd/git.exe' --version
         python --version
         echo "=== Dependency provenance ==="
@@ -278,12 +273,8 @@ runs:
         echo "lsmash=${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} suffix=${{ inputs.lsmash-cache-suffix }} patch=${{ inputs.lsmash-patch-path }} cache=${{ steps.cache-keys.outputs.lsmash }} enabled=${{ inputs.use-lsmash }}"
         echo "gop_muxer=${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} suffix=${{ inputs.gop-muxer-cache-suffix }} patch=${{ inputs.gop-muxer-patch-path }} enabled=${{ inputs.use-gop-muxer }} cache=${{ steps.cache-keys.outputs.gop-muxer }}"
         echo "=== Toolchain paths and versions ==="
-        printf 'cmake=%s\n' "$runner_cmake"
-        cmake --version | head -1
-        printf 'ninja=%s\n' "$runner_ninja"
-        ninja --version
         llvm_profdata=/clang64/bin/llvm-profdata.exe
-        for tool in clang c++ ld.lld llvm-ar llvm-ranlib llvm-profdata pkg-config; do
+        for tool in clang c++ ld.lld llvm-ar llvm-ranlib llvm-profdata cmake ninja pkg-config; do
           case "$tool" in
             llvm-profdata) tool_path="$llvm_profdata" ;;
             *) tool_path=$(command -v "$tool") ;;

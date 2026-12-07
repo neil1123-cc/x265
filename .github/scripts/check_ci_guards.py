@@ -3614,8 +3614,6 @@ def validate_windows_deps_checkout_scope(repo_root):
         fail('Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', action_path)
     if 'mingw-w64-clang-x86_64-python' in package_names:
         fail('Setup Windows dependencies must reuse runner Python instead of installing CLANG64 Python', action_path)
-    if package_names & {'mingw-w64-clang-x86_64-cmake', 'mingw-w64-clang-x86_64-ninja'}:
-        fail('Setup Windows dependencies must reuse runner CMake and Ninja', action_path)
     if 'p7zip' in package_names:
         fail('Setup Windows dependencies must not install p7zip globally; package steps install it on demand', action_path)
     llvm_tools = 'mingw-w64-clang-x86_64-llvm-tools'
@@ -3625,25 +3623,18 @@ def validate_windows_deps_checkout_scope(repo_root):
     if cache_keys.get('shell') != 'pwsh' or not {
         '$runnerPython = (Get-Command python.exe -CommandType Application -TotalCount 1).Source',
         '"X265_RUNNER_PYTHON=$runnerPython" >> $env:GITHUB_ENV',
-        '"X265_RUNNER_CMAKE=$((Get-Command cmake.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV',
-        '"X265_RUNNER_NINJA=$((Get-Command ninja.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV',
     } <= set(shell_active_logical_lines(cache_keys.get('run', ''))):
-        fail('Setup Windows dependencies must discover runner Python, CMake and Ninja in PowerShell', action_path)
+        fail('Setup Windows dependencies must discover one runner Python in PowerShell', action_path)
     provenance = shell_active_logical_lines(action_step_run(parsed, action_path, 'Verify MSYS2 Toolchain'))
     for required in (
         "test -x '/c/Program Files/Git/cmd/git.exe'",
         'runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")',
-        'runner_cmake=$(cygpath -u "$X265_RUNNER_CMAKE")',
-        'runner_ninja=$(cygpath -u "$X265_RUNNER_NINJA")',
-        'runner_tools="/c/Program Files/Git/cmd:${runner_python%/*}:${runner_cmake%/*}:${runner_ninja%/*}"',
-        'export PATH="$PATH:$runner_tools"',
+        'export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"',
         'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
         'test "$(command -v python)" -ef "$runner_python"',
-        'test "$(command -v cmake)" -ef "$runner_cmake"',
-        'test "$(command -v ninja)" -ef "$runner_ninja"',
-        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:%s\\n\' "$ORIGINAL_PATH" "$runner_tools" >> "$GITHUB_ENV"',
+        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd:%s\\n\' "$ORIGINAL_PATH" "${runner_python%/*}" >> "$GITHUB_ENV"',
     ):
-        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner build tools: {required}')
+        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner Git and Python: {required}')
     lsmash_lines = shell_active_logical_lines(action_step_run(parsed, action_path, 'Compile L-SMASH'))
     require_active_line_contains(
         lsmash_lines, 'export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"', action_path,
