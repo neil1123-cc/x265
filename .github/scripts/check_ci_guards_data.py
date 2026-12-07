@@ -1383,6 +1383,7 @@ def build_step_requirements():
             'python .github/scripts/check_release_needs.py',
             'python .github/scripts/test_check_release_needs.py',
             'python .github/scripts/test_check_release_version.py',
+            'python .github/scripts/test_check_cxx20_scan_parallel.py',
             'python .github/scripts/test_check_nasm_cache.py',
             'python .github/scripts/test_check_pgo_consume_chain.py',
         )),

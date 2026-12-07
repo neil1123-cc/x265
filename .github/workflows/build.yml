@@ -235,44 +235,48 @@ jobs:
           NPROC=$(nproc)
           NINJA_JOBS_PAIR=$(( (NPROC + 1) / 2 ))
 
-          configure_cxx20_scan x265/source build/cxx20-warning-scan \
-            -DENABLE_CLI=ON \
-            -DENABLE_ASSEMBLY=OFF \
-            -DENABLE_HDR10_PLUS=ON \
-            -DENABLE_MKV=ON \
-            -DENABLE_ZIMG=ON
-          check_cxx20_commands_clang build/cxx20-warning-scan \
-            --min-cpp-commands=60 \
-            --required-depth-define=-DX265_DEPTH=8 \
-            --forbidden-flag=-DX265_DEPTH=10 \
-            --forbidden-flag=-DX265_DEPTH=12 \
-            --required-file-substring=source/encoder/ \
-            --required-file-substring=source/common/ \
-            --required-file-substring=source/input/ \
-            --required-file-substring=source/output/ \
-            --required-file-substring=source/filters/zimgfilter.cpp \
-            --required-file-substring=source/abrEncApp.cpp \
-            --required-file-substring=source/dynamicHDR10/ \
-            --required-file-flag=source/filters/zimgfilter.cpp=-DENABLE_ZIMG \
-            --forbidden-file-substring=source/input/lavf.cpp \
-            --forbidden-file-substring=source/output/mp4.cpp
-
-          configure_cxx20_scan x265/source build/cxx20-warning-scan-12bit \
-            -DENABLE_CLI=ON \
-            -DENABLE_ASSEMBLY=OFF \
-            -DENABLE_HDR10_PLUS=ON \
-            -DENABLE_MKV=ON \
-            -DHIGH_BIT_DEPTH=ON \
-            -DMAIN12=ON
-          check_cxx20_commands_clang build/cxx20-warning-scan-12bit \
-            --min-cpp-commands=60 \
-            --required-depth-define=-DX265_DEPTH=12 \
-            --forbidden-flag=-DX265_DEPTH=8 \
-            --forbidden-flag=-DX265_DEPTH=10 \
-            --required-file-substring=source/abrEncApp.cpp
-          ninja -C build/cxx20-warning-scan cli -j "$NINJA_JOBS_PAIR" &
+          (
+            configure_cxx20_scan x265/source build/cxx20-warning-scan \
+              -DENABLE_CLI=ON \
+              -DENABLE_ASSEMBLY=OFF \
+              -DENABLE_HDR10_PLUS=ON \
+              -DENABLE_MKV=ON \
+              -DENABLE_ZIMG=ON
+            check_cxx20_commands_clang build/cxx20-warning-scan \
+              --min-cpp-commands=60 \
+              --required-depth-define=-DX265_DEPTH=8 \
+              --forbidden-flag=-DX265_DEPTH=10 \
+              --forbidden-flag=-DX265_DEPTH=12 \
+              --required-file-substring=source/encoder/ \
+              --required-file-substring=source/common/ \
+              --required-file-substring=source/input/ \
+              --required-file-substring=source/output/ \
+              --required-file-substring=source/filters/zimgfilter.cpp \
+              --required-file-substring=source/abrEncApp.cpp \
+              --required-file-substring=source/dynamicHDR10/ \
+              --required-file-flag=source/filters/zimgfilter.cpp=-DENABLE_ZIMG \
+              --forbidden-file-substring=source/input/lavf.cpp \
+              --forbidden-file-substring=source/output/mp4.cpp
+            ninja -C build/cxx20-warning-scan cli -j "$NINJA_JOBS_PAIR"
+          ) &
           ninja_warning_scan_pid=$!
-          ninja -C build/cxx20-warning-scan-12bit cli -j "$NINJA_JOBS_PAIR" &
+
+          (
+            configure_cxx20_scan x265/source build/cxx20-warning-scan-12bit \
+              -DENABLE_CLI=ON \
+              -DENABLE_ASSEMBLY=OFF \
+              -DENABLE_HDR10_PLUS=ON \
+              -DENABLE_MKV=ON \
+              -DHIGH_BIT_DEPTH=ON \
+              -DMAIN12=ON
+            check_cxx20_commands_clang build/cxx20-warning-scan-12bit \
+              --min-cpp-commands=60 \
+              --required-depth-define=-DX265_DEPTH=12 \
+              --forbidden-flag=-DX265_DEPTH=8 \
+              --forbidden-flag=-DX265_DEPTH=10 \
+              --required-file-substring=source/abrEncApp.cpp
+            ninja -C build/cxx20-warning-scan-12bit cli -j "$NINJA_JOBS_PAIR"
+          ) &
           ninja_warning_scan_12bit_pid=$!
 
           if is_full_warning_scan; then
