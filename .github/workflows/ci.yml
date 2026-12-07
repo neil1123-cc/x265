@@ -14,6 +14,7 @@ permissions:
 env:
   DEBIAN_FRONTEND: noninteractive
   CCACHE_DIR: /home/runner/.ccache
+  APT_ARCHIVES: /tmp/x265-apt-archives
 
 defaults:
   run:
@@ -24,48 +25,54 @@ jobs:
     name: "Build 8-bit"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      BIT_DEPTH: '8'
     steps:
-      - uses: actions/checkout@v6
+      - &checkout_x265
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Cache ccache
+      - &cache_single_depth
+        name: Cache ccache
         uses: actions/cache@v5
         with:
           path: ~/.ccache
-          key: ccache-8bit-${{ runner.os }}-master-${{ github.sha }}
-          restore-keys: ccache-8bit-${{ runner.os }}-master-
+          key: ccache-${{ env.BIT_DEPTH }}bit-${{ runner.os }}-master-${{ github.sha }}
+          restore-keys: ccache-${{ env.BIT_DEPTH }}bit-${{ runner.os }}-master-
 
       - name: Cache apt packages
         uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
+        with: &apt_build_cache
+          path: /tmp/x265-apt-archives/*.deb
           key: apt-build-ubuntu-24.04-v2
-          restore-keys: apt-build-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
-      - name: Install build dependencies
+      - &install_build_dependencies
+        name: Install build dependencies
         run: |
+          install -d -m 755 "$APT_ARCHIVES"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
+          sudo apt-get -o Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true \
+            install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
           source .github/scripts/ensure_cmake4.sh
           ensure_cmake4
           cmake --version
           dirname "$(command -v cmake)" >> "$GITHUB_PATH"
 
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Build
+      - &build_single_depth
+        name: Build
         run: |
           export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p build/8bit && cd build/8bit
+          mkdir -p "build/${BIT_DEPTH}bit"
+          cd "build/${BIT_DEPTH}bit" || exit
+          depth_flags=()
+          case "$BIT_DEPTH" in
+            10) depth_flags=(-DHIGH_BIT_DEPTH=ON) ;;
+            12) depth_flags=(-DHIGH_BIT_DEPTH=ON -DMAIN12=ON) ;;
+          esac
           cmake ../../source \
             -DCMAKE_BUILD_TYPE=Release \
+            "${depth_flags[@]}" \
             -DENABLE_SHARED=OFF \
             -DENABLE_CLI=ON \
             -DENABLE_ASSEMBLY=ON \
@@ -76,14 +83,14 @@ jobs:
           test -s x265
           test -s libx265.a
           ./x265 --version
-          echo "--- Unit tests ---"
-          ./test/TestBench
+          ./test/TestBench --nobench
 
-      - name: Upload CLI binary
+      - &upload_single_depth_cli
+        name: Upload CLI binary
         uses: actions/upload-artifact@v7
         with:
-          name: x265-8bit
-          path: build/8bit/x265
+          name: x265-${{ env.BIT_DEPTH }}bit
+          path: build/${{ env.BIT_DEPTH }}bit/x265
           if-no-files-found: error
           overwrite: true
           retention-days: 3
@@ -101,136 +108,34 @@ jobs:
     name: "Build 10-bit"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      BIT_DEPTH: '10'
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout_x265
+      - *cache_single_depth
 
-      - name: Cache ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.ccache
-          key: ccache-10bit-${{ runner.os }}-master-${{ github.sha }}
-          restore-keys: ccache-10bit-${{ runner.os }}-master-
-
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-build-ubuntu-24.04-v2
-          restore-keys: apt-build-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
-          source .github/scripts/ensure_cmake4.sh
-          ensure_cmake4
-          cmake --version
-          dirname "$(command -v cmake)" >> "$GITHUB_PATH"
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Build
-        run: |
-          export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p build/10bit && cd build/10bit
-          cmake ../../source \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DHIGH_BIT_DEPTH=ON \
-            -DENABLE_SHARED=OFF \
-            -DENABLE_CLI=ON \
-            -DENABLE_ASSEMBLY=ON \
-            -DENABLE_TESTS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j"$(nproc)"
-          test -s x265
-          ./x265 --version
-          ./test/TestBench
-
-      - name: Upload CLI binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: x265-10bit
-          path: build/10bit/x265
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
+      - &restore_build_apt
+        name: Restore apt packages
+        uses: actions/cache/restore@v5
+        with: *apt_build_cache
+      - *install_build_dependencies
+      - *build_single_depth
+      - *upload_single_depth_cli
 
   build-12bit:
     name: "Build 12-bit"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      BIT_DEPTH: '12'
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout_x265
+      - *cache_single_depth
 
-      - name: Cache ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.ccache
-          key: ccache-12bit-${{ runner.os }}-master-${{ github.sha }}
-          restore-keys: ccache-12bit-${{ runner.os }}-master-
-
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-build-ubuntu-24.04-v2
-          restore-keys: apt-build-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
-          source .github/scripts/ensure_cmake4.sh
-          ensure_cmake4
-          cmake --version
-          dirname "$(command -v cmake)" >> "$GITHUB_PATH"
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Build
-        run: |
-          export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p build/12bit && cd build/12bit
-          cmake ../../source \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DHIGH_BIT_DEPTH=ON \
-            -DMAIN12=ON \
-            -DENABLE_SHARED=OFF \
-            -DENABLE_CLI=ON \
-            -DENABLE_ASSEMBLY=ON \
-            -DENABLE_TESTS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j"$(nproc)"
-          test -s x265
-          ./x265 --version
-          ./test/TestBench
-
-      - name: Upload CLI binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: x265-12bit
-          path: build/12bit/x265
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
+      - *restore_build_apt
+      - *install_build_dependencies
+      - *build_single_depth
+      - *upload_single_depth_cli
 
   build-multilib-component:
     name: "Build Multi-lib ${{ matrix.depth }}-bit component"
@@ -245,9 +150,7 @@ jobs:
           - depth: 12
             main12: 'ON'
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout_x265
 
       - name: Cache ccache
         uses: actions/cache@v5
@@ -258,23 +161,8 @@ jobs:
             ccache-multilib-component-${{ matrix.depth }}-${{ runner.os }}-master-
             ccache-multilib-${{ runner.os }}-master-
 
-      - name: Restore apt packages
-        uses: actions/cache/restore@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-build-ubuntu-24.04-v2
-          restore-keys: apt-build-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
-          source .github/scripts/ensure_cmake4.sh
-          ensure_cmake4
-          cmake --version
-          dirname "$(command -v cmake)" >> "$GITHUB_PATH"
+      - *restore_build_apt
+      - *install_build_dependencies
 
       - name: Build component (no CLI/API export)
         env:
@@ -311,9 +199,7 @@ jobs:
     timeout-minutes: 45
     needs: [build-8bit, build-10bit, build-12bit, build-multilib-component]
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout_x265
 
       - name: Cache ccache
         uses: actions/cache@v5
@@ -322,29 +208,8 @@ jobs:
           key: ccache-multilib-${{ runner.os }}-master-${{ github.sha }}
           restore-keys: ccache-multilib-${{ runner.os }}-master-
 
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-build-ubuntu-24.04-v2
-          restore-keys: apt-build-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
-          source .github/scripts/ensure_cmake4.sh
-          ensure_cmake4
-          cmake --version
-          dirname "$(command -v cmake)" >> "$GITHUB_PATH"
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
+      - *restore_build_apt
+      - *install_build_dependencies
 
       - name: Download 10-bit component library
         uses: actions/download-artifact@v8
@@ -459,26 +324,20 @@ jobs:
 
       - name: Cache apt packages
         uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
+        with: &apt_test_cache
+          path: /tmp/x265-apt-archives/*.deb
           key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
-      - name: Install runtime dependencies
+      - &install_runtime_dependencies
+        name: Install runtime dependencies
         run: |
           if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
               ! command -v ffmpeg >/dev/null; then
+            install -d -m 755 "$APT_ARCHIVES"
             sudo apt-get update -qq
-            sudo apt-get install -y -qq libnuma1 ffmpeg
+            sudo apt-get -o Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true \
+              install -y -qq libnuma1 ffmpeg
           fi
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
 
       - name: Prepare test fixtures
         id: prepare-test-fixtures
@@ -772,14 +631,10 @@ jobs:
           name: x265-8bit
           path: dist
 
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
+      - &restore_test_apt
+        name: Restore apt packages
+        uses: actions/cache/restore@v5
+        with: *apt_test_cache
 
       - name: Install runtime dependencies
         run: |
@@ -787,15 +642,11 @@ jobs:
               ! command -v ffmpeg >/dev/null ||
               ! command -v ffprobe >/dev/null ||
               ! command -v wget >/dev/null; then
+            install -d -m 755 "$APT_ARCHIVES"
             sudo apt-get update -qq
-            sudo apt-get install -y -qq libnuma1 ffmpeg wget
+            sudo apt-get -o Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true \
+              install -y -qq libnuma1 ffmpeg wget
           fi
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
 
       - name: Cache xiph.org test videos
         id: cache-videos
@@ -948,28 +799,8 @@ jobs:
           name: x265-12bit
           path: dist/12bit
 
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install runtime dependencies
-        run: |
-          if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
-              ! command -v ffmpeg >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq libnuma1 ffmpeg
-          fi
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
+      - *restore_test_apt
+      - *install_runtime_dependencies
 
       - name: Run tests
         id: run-tests

@@ -4,10 +4,68 @@ from pathlib import Path
 from check_ci_guards_helpers import load_yaml, workflow_jobs
 
 
+def assert_single_depth_builds(jobs):
+    assert jobs['test-8bit-short-suites']['needs'] == 'build-8bit'
+    assert jobs['test-video-and-validation']['needs'] == 'build-8bit'
+    assert set(jobs['test-10bit-12bit-encoding']['needs']) == {'build-10bit', 'build-12bit'}
+
+    for depth in (8, 10, 12):
+        build = jobs[f'build-{depth}bit']
+        assert build['env']['BIT_DEPTH'] == str(depth)
+        assert not build.get('needs') and 'strategy' not in build, f'{depth}-bit needs its own root build job'
+        steps = build['steps']
+        builds = [step for step in steps if step.get('name') == 'Build']
+        assert len(builds) == 1
+        build_step, = builds
+        assert not build_step.get('continue-on-error')
+        bench = [line.strip() for line in build_step['run'].splitlines() if './test/TestBench' in line]
+        assert bench == ['./test/TestBench --nobench'], f'{depth}-bit must run all TestBench correctness checks'
+        uploads = [step for step in steps if step.get('uses', '').startswith('actions/upload-artifact@')]
+        expected = [(f'x265-{depth}bit', f'build/{depth}bit/x265')]
+        if depth == 8:
+            expected.append(('lib-8bit', 'build/8bit/libx265.a'))
+        observed = []
+        for upload in uploads:
+            assert steps.index(build_step) < steps.index(upload) and 'if' not in upload
+            options = upload['with']
+            assert options['if-no-files-found'] == 'error' and options['overwrite'] is True
+            assert options['retention-days'] == 3
+            observed.append(tuple(options[key].replace('${{ env.BIT_DEPTH }}', str(depth)) for key in ('name', 'path')))
+        assert observed == expected, f'{depth}-bit artifact names or paths changed: {observed}'
+
+
+def assert_apt_archives(workflow):
+    archive_dir = workflow['env']['APT_ARCHIVES']
+    assert archive_dir == '/tmp/x265-apt-archives'
+    writers = {'build-8bit', 'test-8bit-short-suites'}
+    for job_id, job in workflow['jobs'].items():
+        if job_id == 'summary-report':
+            continue
+        steps = job['steps']
+        caches = [step for step in steps if step.get('with', {}).get('key', '').startswith('apt-')]
+        assert len(caches) == 1, f'{job_id} must restore its package cache once'
+        cache, = caches
+        group = 'build' if job_id.startswith('build-') else 'test'
+        assert cache['with'] == {'path': f'{archive_dir}/*.deb', 'key': f'apt-{group}-ubuntu-24.04-v2'}
+        action = 'actions/cache@v5' if job_id in writers else 'actions/cache/restore@v5'
+        assert cache['uses'] == action, f'{job_id} must keep one cache writer per package set'
+        install = next(step for step in steps if step.get('name', '').startswith('Install '))
+        assert steps.index(cache) < steps.index(install)
+        assert not install.get('continue-on-error') and 'if' not in install
+        script = install['run']
+        assert 'install -d -m 755 "$APT_ARCHIVES"' in script
+        assert 'sudo apt-get update -qq' in script
+        assert 'Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true' in script
+        assert not any(step.get('name') in {'Pre-populate apt cache', 'Prepare apt cache'} for step in steps)
+
+
 def main():
     repo = Path(__file__).resolve().parents[2]
     path = Path('.github/workflows/ci.yml')
-    jobs = workflow_jobs(load_yaml(repo, path), path)
+    workflow = load_yaml(repo, path)
+    jobs = workflow_jobs(workflow, path)
+    assert_single_depth_builds(jobs)
+    assert_apt_archives(workflow)
 
     component_name = 'build-multilib-component'
     component = jobs[component_name]
@@ -31,8 +89,6 @@ def main():
         'Multi-lib must wait for all single-depth builds and both components'
     )
     assert 'if' not in multilib, 'Multi-lib must use the default upstream success gate'
-    for job in single_depth_builds:
-        assert any('./test/TestBench' in step.get('run', '') for step in jobs[job]['steps']), f'{job} must run TestBench'
     downloads = {
         step['with']['name']: step['with']['path']
         for step in multilib['steps']
