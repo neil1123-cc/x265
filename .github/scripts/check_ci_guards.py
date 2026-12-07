@@ -166,10 +166,10 @@ def validate_ensure_linux_sanitizer_toolchain_helper(repo_root, bash):
         'missing Linux sanitizer toolchain helper',
         required_text=(
             'ensure_linux_sanitizer_toolchain() {',
-            'for tool in clang++ ld.lld ninja; do',
+            'for tool in clang++ ld.lld ninja ccache; do',
             'Using preinstalled Linux sanitizer toolchain',
             'sudo apt-get update',
-            'sudo apt-get install -y clang lld ninja-build',
+            'sudo apt-get install -y clang lld ninja-build ccache',
             'Installed fallback Linux sanitizer toolchain:',
         ),
         required_message='Linux sanitizer toolchain helper missing detail',

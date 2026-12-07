@@ -115,6 +115,32 @@ class LinuxDiagnosticCacheTest(unittest.TestCase):
         ):
             self.assertFalse(old['key'].startswith(current['restore-keys']))
 
+    def test_sanitizer_preparation_uses_one_package_transaction(self):
+        prepare = next(step for step in self.jobs[SANITIZER]['steps'] if step.get('id') == 'compiler-cache')
+        setup = prepare['run'].split('toolchain=$(', 1)[0].replace('source x265/', 'source ')
+        mocks = r'''
+command() {
+  if [ "$1" = -v ]; then
+    case " $MISSING_TOOLS " in *" $2 "*) return 1;; esac
+    return 0
+  fi
+  builtin command "$@"
+}
+sudo() {
+  printf 'sudo %s\n' "$*"
+  return "${PACKAGE_EXIT:-0}"
+}
+'''
+        for missing in ('', 'ccache', 'ld.lld ccache'):
+            with self.subTest(missing=missing):
+                result = self.run_bash(REPO, mocks + setup, MISSING_TOOLS=missing)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [line for line in result.stdout.splitlines() if line.startswith('sudo ')]
+                self.assertEqual(calls, ['sudo apt-get update', 'sudo apt-get install -y clang lld ninja-build ccache'] if missing else [])
+        result = self.run_bash(REPO, mocks + setup, MISSING_TOOLS='ccache', PACKAGE_EXIT='7')
+        self.assertEqual(result.returncode, 7)
+        self.assertNotIn('Installed fallback', result.stdout)
+
     def replay_diagnostics(self, job, event='push', sanitizer_error='0'):
         step = next(step for step in self.jobs[job]['steps'] if step.get('name') == BUILD_STEPS[job])
         with tempfile.TemporaryDirectory() as temporary:

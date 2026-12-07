@@ -5,7 +5,7 @@ ensure_linux_sanitizer_toolchain() {
   local missing=()
   local tool
 
-  for tool in clang++ ld.lld ninja; do
+  for tool in clang++ ld.lld ninja ccache; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       missing+=("$tool")
     fi
@@ -17,6 +17,6 @@ ensure_linux_sanitizer_toolchain() {
   fi
 
   sudo apt-get update
-  sudo apt-get install -y clang lld ninja-build
+  sudo apt-get install -y clang lld ninja-build ccache
   echo "Installed fallback Linux sanitizer toolchain: ${missing[*]}"
 }

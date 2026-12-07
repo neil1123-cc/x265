@@ -75,7 +75,7 @@ def main():
     fixtures = next(step for step in short_steps if step.get('id') == 'prepare-test-fixtures')
     report = next(step for step in short_steps if step.get('name') == 'Write short suite summaries')
     assert report['if'] == 'always()', 'The short 8-bit reports must run after suite failures or skips'
-    for suite in ('cli-presets', 'rate-control', 'analysis-save-load', 'threading'):
+    for suite in ('cli-presets', 'rate-control', 'analysis-save-load', 'threading', 'encoding-features'):
         assert f'test-{suite}' not in jobs, f'{suite} must use the shared runner'
         suite_step = next(step for step in short_steps if step.get('id') == suite)
         assert short_steps.index(fixtures) < short_steps.index(suite_step) < short_steps.index(report)

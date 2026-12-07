@@ -444,7 +444,7 @@ jobs:
   # ───────────────────────────────────────────────────────────────────────────
 
   test-8bit-short-suites:
-    name: "Test 8-bit - Presets, Rate Control, Analysis, Threading"
+    name: "Test 8-bit - Presets, Rate Control, Analysis, Threading, Encoding Features"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: build-8bit
@@ -484,7 +484,7 @@ jobs:
         id: prepare-test-fixtures
         run: |
           chmod +x "$X265"
-          mkdir -p testdata/{cli-presets,rate-control,analysis-save-load,threading}
+          mkdir -p testdata/{cli-presets,rate-control,analysis-save-load,threading,encoding-features}
           # The longer clips also supply the frames used by the shorter suites.
           ffmpeg -y -f lavfi -i testsrc=duration=4:size=416x240:rate=30 -pix_fmt yuv420p testdata/test_420_416x240.yuv
           ffmpeg -y -f lavfi -i testsrc=duration=3:size=832x480:rate=30 -pix_fmt yuv420p testdata/test_420_832x480.yuv
@@ -626,6 +626,97 @@ jobs:
           echo "=== Threading Results FAIL=$FAIL ==="
           test $FAIL -eq 0
 
+      - name: Encoding Features
+        id: encoding-features
+        if: ${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}
+        working-directory: testdata/encoding-features
+        run: |
+          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv422p test_422_416x240.yuv
+          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv444p test_444_416x240.yuv
+          FAIL=0
+          run_x265() {
+            local label="$1"; shift
+            echo "=== $label ==="
+            "$@" 2>&1 | tee x265_last.log
+            local rc=${PIPESTATUS[0]}
+            local summary=$(grep "encoded" x265_last.log | tail -1)
+            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> summary.log
+            return $rc
+          }
+          echo "" > summary.log
+          run_x265 "Lossless"          "$X265" --preset ultrafast --lossless                                       --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "CU Lossless"       "$X265" --preset medium --crf 22 --cu-lossless                              --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          for ctu in 16 32 64; do
+            run_x265 "CTU $ctu"        "$X265" --preset medium --ctu $ctu --crf 28                                 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          done
+          for aqmode in 0 3; do
+            run_x265 "AQ Mode $aqmode" "$X265" --preset medium --aq-mode $aqmode --crf 28                          --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          done
+          for me in hex umh full; do
+            run_x265 "ME $me"          "$X265" --preset medium --me $me --crf 28                                   --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          done
+          run_x265 "SAO + Deblock"     "$X265" --preset medium --sao --deblock 2:2 --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "No SAO/Deblock"    "$X265" --preset medium --no-sao --no-deblock --crf 28                      --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Limit SAO"         "$X265" --preset medium --limit-sao --crf 28                                --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Weighted P + B"    "$X265" --preset medium --weightp --weightb --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "B-frames 0"        "$X265" --preset medium --bframes 0 --crf 28                                --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "B-frames 16"       "$X265" --preset medium --bframes 16 --crf 28                               --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Infinite Keyint"   "$X265" --preset medium --keyint -1 --crf 28                                --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Short Keyint"      "$X265" --preset medium --keyint 10 --min-keyint 5 --crf 28                 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Closed GOP"        "$X265" --preset medium --no-open-gop --crf 28                              --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Constrained Intra" "$X265" --preset medium --constrained-intra --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          for rd in 2 5; do
+            run_x265 "RD Level $rd"    "$X265" --preset medium --rd $rd --crf 28                                   --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          done
+          for rdoq in 0 2; do
+            run_x265 "RDOQ Level $rdoq" "$X265" --preset medium --rdoq-level $rdoq --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          done
+          run_x265 "Scaling List"      "$X265" --preset medium --scaling-list default --crf 28                     --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Noise Reduction"   "$X265" --preset medium --nr-intra 500 --nr-inter 300 -F4 --crf 28          --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Psy-RD + Psy-RDOQ" "$X265" --preset medium --psy-rd 1.5 --psy-rdoq 1.0 --crf 28              --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "No Psy"            "$X265" --preset medium --no-psy-rd --no-psy-rdoq --crf 28                  --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Multiple Slices"   "$X265" --preset medium --slices 4 --crf 28                                 --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Temporal Layers"   "$X265" --preset medium --temporal-layers 3 --b-adapt 0 --crf 28            --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "HEVC-AQ"           "$X265" --preset medium --hevc-aq --no-cutree --crf 28                      --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "HME"               "$X265" --preset medium --hme --crf 28                                      --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Lowpass DCT"       "$X265" --preset medium --lowpass-dct --crf 28                              --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Streaming Flags"   "$X265" --preset medium --hrd --aud --repeat-headers --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 -F4 --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "422 Input"         "$X265" --preset medium --crf 28 --input-res 416x240 --input-csp i422 --fps 30 --frames 30 -o out.hevc test_422_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "444 Input"         "$X265" --preset medium --crf 28 --input-res 416x240 --input-csp i444 --fps 30 --frames 30 -o out.hevc test_444_416x240.yuv || FAIL=$((FAIL+1))
+          rm -f out.hevc
+
+          run_x265 "Segment Encoding"  "$X265" --preset ultrafast --no-open-gop --chunk-start 10 --chunk-end 50 --crf 28 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+
+          # ── Quality Metrics ──
+          run_x265 "SSIM Metric"   "$X265" --preset medium --ssim        --crf 22 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          grep -qi "ssim" x265_last.log || { echo "FAIL: ssim not reported"; FAIL=$((FAIL+1)); }
+          run_x265 "PSNR Metric"   "$X265" --preset medium --psnr        --crf 22 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          grep -qi "psnr" x265_last.log || { echo "FAIL: psnr not reported"; FAIL=$((FAIL+1)); }
+          run_x265 "SSIM + PSNR"  "$X265" --preset medium --ssim --psnr --crf 22 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Hash (MD5)"   "$X265" --preset medium --hash 1      --crf 22 --input-res 416x240 --fps 30 --frames 30 -o out.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Recon Output" "$X265" --preset medium               --crf 22 --input-res 416x240 --fps 30 --frames 30 -o out.hevc -r recon.yuv ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          test -f recon.yuv && echo "Recon file created OK" || { echo "FAIL: recon file missing"; FAIL=$((FAIL+1)); }
+          rm -f out.hevc recon.yuv
+
+          # ── MCSTF, SBRC & Interlace ──
+          ffmpeg -y -f lavfi -i testsrc=duration=3:size=1920x1080:rate=25 -pix_fmt yuv420p test_420_1080p.yuv
+          run_x265 "MCSTF slower"          "$X265" --preset slower    --crf 24 --mcstf --bframes 5 --frame-threads 1 --no-cutree --input-res 832x480 --fps 30 --frames 60 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "MCSTF medium"          "$X265" --preset medium    --crf 26 --mcstf --bframes 5 --frame-threads 1 --tskip-fast --constrained-intra --input-res 832x480 --fps 30 --frames 60 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "MCSTF slow"            "$X265" --preset slow      --crf 24 --mcstf --bframes 5 --input-res 832x480 --fps 30 --frames 60 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "SBRC slow"             "$X265" --preset slow      --crf 26 --sbrc --no-open-gop --keyint 60 --min-keyint 60 --vbv-bufsize 6000 --vbv-maxrate 5000 --temporal-layers 4 --b-adapt 0 --no-cutree --input-res 1920x1080 --fps 25 --frames 50 -o out.hevc test_420_1080p.yuv || FAIL=$((FAIL+1))
+          run_x265 "SBRC superfast"        "$X265" --preset superfast --crf 22 --sbrc --no-open-gop --vbv-maxrate 9000 --vbv-bufsize 7500 --keyint 100 --min-keyint 100 --input-res 1920x1080 --fps 25 --frames 50 -o out.hevc test_420_1080p.yuv || FAIL=$((FAIL+1))
+          run_x265 "Interlace TFF"         "$X265" --preset faster    --interlace tff --crf 28 --input-res 832x480 --fps 30 --frames 60 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Interlace BFF"         "$X265" --preset fast      --interlace bff --crf 28 --input-res 832x480 --fps 30 --frames 60 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Interlace BFF+weightb" "$X265" --preset fast      --interlace bff --weightb --crf 28 --input-res 832x480 --fps 30 --frames 60 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          rm -f out.hevc
+
+          echo ""
+          echo "==================== ENCODING SUMMARY ===================="
+          cat summary.log 2>/dev/null || true
+          echo "=========================================================="
+          echo "=== Encoding Features Results FAIL=$FAIL ==="
+          test $FAIL -eq 0
+
       - name: Write short suite summaries
         if: always()
         run: |
@@ -666,169 +757,7 @@ jobs:
             write_suite_summary '码率控制模式' '${{ steps.rate-control.outcome }}' 'rate-control'
             write_suite_summary '分析信息保存与加载' '${{ steps.analysis-save-load.outcome }}' 'analysis-save-load'
             write_suite_summary '线程与并行' '${{ steps.threading.outcome }}' 'threading'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  test-encoding-features:
-    name: "Test Encoding Features"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build-8bit
-    steps:
-      - name: Download 8-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-8bit
-          path: dist
-
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install runtime dependencies
-        run: |
-          if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
-              ! command -v ffmpeg >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq libnuma1 ffmpeg
-          fi
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Run tests
-        id: run-tests
-        run: |
-          chmod +x dist/x265
-          X265=$(pwd)/dist/x265
-          mkdir -p testdata
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=832x480:rate=30 -pix_fmt yuv420p  testdata/test_420_832x480.yuv
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv422p  testdata/test_422_416x240.yuv
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv444p  testdata/test_444_416x240.yuv
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv420p  testdata/test_420_416x240.yuv
-          FAIL=0
-          run_x265() {
-            local label="$1"; shift
-            echo "=== $label ==="
-            "$@" 2>&1 | tee /tmp/x265_last.log
-            local rc=${PIPESTATUS[0]}
-            local summary=$(grep "encoded" /tmp/x265_last.log | tail -1)
-            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> /tmp/summary.log
-            return $rc
-          }
-          echo "" > /tmp/summary.log
-          run_x265 "Lossless"          $X265 --preset ultrafast --lossless                                       --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "CU Lossless"       $X265 --preset medium --crf 22 --cu-lossless                              --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          for ctu in 16 32 64; do
-            run_x265 "CTU $ctu"        $X265 --preset medium --ctu $ctu --crf 28                                 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          done
-          for aqmode in 0 3; do
-            run_x265 "AQ Mode $aqmode" $X265 --preset medium --aq-mode $aqmode --crf 28                          --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          done
-          for me in hex umh full; do
-            run_x265 "ME $me"          $X265 --preset medium --me $me --crf 28                                   --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          done
-          run_x265 "SAO + Deblock"     $X265 --preset medium --sao --deblock 2:2 --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "No SAO/Deblock"    $X265 --preset medium --no-sao --no-deblock --crf 28                      --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Limit SAO"         $X265 --preset medium --limit-sao --crf 28                                --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Weighted P + B"    $X265 --preset medium --weightp --weightb --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "B-frames 0"        $X265 --preset medium --bframes 0 --crf 28                                --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "B-frames 16"       $X265 --preset medium --bframes 16 --crf 28                               --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Infinite Keyint"   $X265 --preset medium --keyint -1 --crf 28                                --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Short Keyint"      $X265 --preset medium --keyint 10 --min-keyint 5 --crf 28                 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Closed GOP"        $X265 --preset medium --no-open-gop --crf 28                              --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Constrained Intra" $X265 --preset medium --constrained-intra --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          for rd in 2 5; do
-            run_x265 "RD Level $rd"    $X265 --preset medium --rd $rd --crf 28                                   --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          done
-          for rdoq in 0 2; do
-            run_x265 "RDOQ Level $rdoq" $X265 --preset medium --rdoq-level $rdoq --crf 28                        --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          done
-          run_x265 "Scaling List"      $X265 --preset medium --scaling-list default --crf 28                     --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Noise Reduction"   $X265 --preset medium --nr-intra 500 --nr-inter 300 -F4 --crf 28          --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Psy-RD + Psy-RDOQ" $X265 --preset medium --psy-rd 1.5 --psy-rdoq 1.0 --crf 28              --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "No Psy"            $X265 --preset medium --no-psy-rd --no-psy-rdoq --crf 28                  --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Multiple Slices"   $X265 --preset medium --slices 4 --crf 28                                 --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Temporal Layers"   $X265 --preset medium --temporal-layers 3 --b-adapt 0 --crf 28            --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "HEVC-AQ"           $X265 --preset medium --hevc-aq --no-cutree --crf 28                      --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "HME"               $X265 --preset medium --hme --crf 28                                      --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Lowpass DCT"       $X265 --preset medium --lowpass-dct --crf 28                              --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Streaming Flags"   $X265 --preset medium --hrd --aud --repeat-headers --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 -F4 --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "422 Input"         $X265 --preset medium --crf 28 --input-res 416x240 --input-csp i422 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_422_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "444 Input"         $X265 --preset medium --crf 28 --input-res 416x240 --input-csp i444 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_444_416x240.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out.hevc
-
-          run_x265 "Segment Encoding"  $X265 --preset ultrafast --no-open-gop --chunk-start 10 --chunk-end 50 --crf 28 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-
-          # ── Quality Metrics ──
-          run_x265 "SSIM Metric"   $X265 --preset medium --ssim        --crf 22 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          grep -qi "ssim" /tmp/x265_last.log || { echo "FAIL: ssim not reported"; FAIL=$((FAIL+1)); }
-          run_x265 "PSNR Metric"   $X265 --preset medium --psnr        --crf 22 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          grep -qi "psnr" /tmp/x265_last.log || { echo "FAIL: psnr not reported"; FAIL=$((FAIL+1)); }
-          run_x265 "SSIM + PSNR"  $X265 --preset medium --ssim --psnr --crf 22 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Hash (MD5)"   $X265 --preset medium --hash 1      --crf 22 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Recon Output" $X265 --preset medium               --crf 22 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out.hevc -r /tmp/recon.yuv testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          test -f /tmp/recon.yuv && echo "Recon file created OK" || { echo "FAIL: recon file missing"; FAIL=$((FAIL+1)); }
-          rm -f /tmp/out.hevc /tmp/recon.yuv
-
-          # ── MCSTF, SBRC & Interlace ──
-          ffmpeg -y -f lavfi -i testsrc=duration=3:size=1920x1080:rate=25 -pix_fmt yuv420p testdata/test_420_1080p.yuv
-          run_x265 "MCSTF slower"          $X265 --preset slower    --crf 24 --mcstf --bframes 5 --frame-threads 1 --no-cutree --input-res 832x480 --fps 30 --frames 60 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "MCSTF medium"          $X265 --preset medium    --crf 26 --mcstf --bframes 5 --frame-threads 1 --tskip-fast --constrained-intra --input-res 832x480 --fps 30 --frames 60 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "MCSTF slow"            $X265 --preset slow      --crf 24 --mcstf --bframes 5 --input-res 832x480 --fps 30 --frames 60 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "SBRC slow"             $X265 --preset slow      --crf 26 --sbrc --no-open-gop --keyint 60 --min-keyint 60 --vbv-bufsize 6000 --vbv-maxrate 5000 --temporal-layers 4 --b-adapt 0 --no-cutree --input-res 1920x1080 --fps 25 --frames 50 -o /tmp/out.hevc testdata/test_420_1080p.yuv || FAIL=$((FAIL+1))
-          run_x265 "SBRC superfast"        $X265 --preset superfast --crf 22 --sbrc --no-open-gop --vbv-maxrate 9000 --vbv-bufsize 7500 --keyint 100 --min-keyint 100 --input-res 1920x1080 --fps 25 --frames 50 -o /tmp/out.hevc testdata/test_420_1080p.yuv || FAIL=$((FAIL+1))
-          run_x265 "Interlace TFF"         $X265 --preset faster    --interlace tff --crf 28 --input-res 832x480 --fps 30 --frames 60 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Interlace BFF"         $X265 --preset fast      --interlace bff --crf 28 --input-res 832x480 --fps 30 --frames 60 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Interlace BFF+weightb" $X265 --preset fast      --interlace bff --weightb --crf 28 --input-res 832x480 --fps 30 --frames 60 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out.hevc
-
-          echo ""
-          echo "==================== ENCODING SUMMARY ===================="
-          cat /tmp/summary.log 2>/dev/null || true
-          echo "=========================================================="
-          echo "=== Encoding Features Results FAIL=$FAIL ==="
-          test $FAIL -eq 0
-
-      - name: Write step summary
-        if: always()
-        run: |
-          case '${{ steps.run-tests.outcome }}' in
-            success) test_result='通过' ;;
-            failure) test_result='失败' ;;
-            cancelled) test_result='已取消' ;;
-            skipped) test_result='已跳过' ;;
-            *) test_result='未知' ;;
-          esac
-          {
-            echo '<details>'
-            echo "<summary>编码功能 · $test_result</summary>"
-            echo ""
-            echo "| 测试项 | 帧数 | 帧率（帧/秒） | 码率（kb/s） | 平均 QP |"
-            echo "|------|-------:|----:|---------------:|-------:|"
-            if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
-              while IFS= read -r line; do
-                [ -z "${line//[[:space:]]/}" ] && continue
-                label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-                rest=$(echo "$line" | cut -d'|' -f2-)
-                frames=$(echo "$rest" | grep -oP 'encoded \K\d+' || true)
-                fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-                bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-                qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
-                echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-              done < /tmp/summary.log
-            else
-              echo "| _无编码数据_ | | | | |"
-            fi
-            echo ""
-            echo '</details>'
+            write_suite_summary '编码功能' '${{ steps.encoding-features.outcome }}' 'encoding-features'
           } >> "$GITHUB_STEP_SUMMARY"
 
   test-video-and-validation:
@@ -1130,7 +1059,6 @@ jobs:
       - build-multilib-component
       - build-multilib
       - test-8bit-short-suites
-      - test-encoding-features
       - test-video-and-validation
       - test-10bit-12bit-encoding
     permissions:
