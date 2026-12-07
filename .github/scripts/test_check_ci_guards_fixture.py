@@ -122,6 +122,8 @@ def write_repo(repo, script_file):
         'test_check_compile_commands.py',
         'check_dependency_patch_suffixes.py',
         'test_check_dependency_patch_suffixes.py',
+        'windows_deps_cache_keys.py',
+        'test_check_windows_deps_cache_keys.py',
         'check_release_needs.py',
         'test_check_release_needs.py',
         'check_gnu20_legacy_guard_bundle.py',

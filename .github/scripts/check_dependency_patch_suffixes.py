@@ -24,8 +24,7 @@ DEPENDENCY_RULES = (
         'patch_field': 'lsmash-patch-path',
         'suffix_field': 'lsmash-cache-suffix',
         'action_snippets': (
-            'key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}'
-            '-install-v2-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}',
+            'key: ${{ steps.cache-keys.outputs.lsmash }}',
         ),
         'active_action_lines': (
             'git apply --ignore-whitespace --check ${{ inputs.lsmash-patch-path }}',
@@ -54,9 +53,7 @@ DEPENDENCY_RULES = (
         'patch_field': 'gop-muxer-patch-path',
         'suffix_field': 'gop-muxer-cache-suffix',
         'action_snippets': (
-            'key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}'
-            '-lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}'
-            '-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}',
+            'key: ${{ steps.cache-keys.outputs.gop-muxer }}',
         ),
         'active_action_lines': (
             'git -c core.autocrlf=false reset --hard HEAD',

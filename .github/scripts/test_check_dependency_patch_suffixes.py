@@ -68,7 +68,7 @@ inputs:
         cp -R ffmpeg-install/include/. /usr/local/include/
         cp -R ffmpeg-install/lib/. /usr/local/lib/
         test -d "$dir"
-          key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}-install-v2-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
+          key: ${{ steps.cache-keys.outputs.lsmash }}
         git apply --ignore-whitespace --check ${{ inputs.lsmash-patch-path }}
         git apply --ignore-whitespace ${{ inputs.lsmash-patch-path }}
         git diff --check -- ${{ inputs.lsmash-patch-check-paths }}
@@ -81,7 +81,7 @@ inputs:
         echo "Validated L-SMASH patch anchors"
         cp /usr/local/lib/pkgconfig/liblsmash.pc lsmash-install/lib/pkgconfig/
         install -D -m 644 lsmash-install/lib/pkgconfig/liblsmash.pc /usr/local/lib/pkgconfig/liblsmash.pc
-          key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}-lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
+          key: ${{ steps.cache-keys.outputs.gop-muxer }}
         fetch-depth: 1
         sparse-checkout: gop_muxer.cpp
         sparse-checkout-cone-mode: false
@@ -210,11 +210,11 @@ def main():
         repo = Path(tmp)
         write_repo(repo)
         action = repo / '.github' / 'actions' / 'setup-windows-deps' / 'action.yml'
-        for dependency, removed_key_part in (
-            ('L-SMASH', '-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}'),
-            ('GOP muxer', '-lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}'),
+        for dependency, key_output in (
+            ('L-SMASH', 'steps.cache-keys.outputs.lsmash'),
+            ('GOP muxer', 'steps.cache-keys.outputs.gop-muxer'),
         ):
-            replace_text(action, removed_key_part, '')
+            replace_text(action, key_output, 'steps.legacy-cache.outputs.key')
             expect_fail(run('--repo-root', str(repo)), f'missing {dependency} patch preflight snippet')
             action.write_text(ACTION_TEXT)
         replace_text(

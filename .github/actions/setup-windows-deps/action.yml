@@ -113,13 +113,20 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Compute dependency cache keys
+      id: cache-keys
+      shell: pwsh
+      env:
+        X265_WINDOWS_DEPS_INPUTS: ${{ toJSON(inputs) }}
+      run: python -B "$env:GITHUB_ACTION_PATH/../../scripts/windows_deps_cache_keys.py"
+
     - name: Cache FFmpeg
       if: inputs.use-ffmpeg == 'true'
       id: cache-ffmpeg
       uses: actions/cache/restore@v5
       with:
         path: ffmpeg-install
-        key: ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }}
+        key: ${{ steps.cache-keys.outputs.ffmpeg }}
 
     - name: Cache Obuparse
       if: inputs.use-obuparse == 'true'
@@ -127,7 +134,7 @@ runs:
       uses: actions/cache@v5
       with:
         path: obuparse-install
-        key: obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
+        key: ${{ steps.cache-keys.outputs.obuparse }}
 
     - name: Cache L-SMASH
       if: inputs.use-lsmash == 'true'
@@ -135,8 +142,7 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: lsmash-install
-        # The install generation tracks archive contents. The suffix still tracks the patch.
-        key: lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}-install-v2-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
+        key: ${{ steps.cache-keys.outputs.lsmash }}
 
     - name: Cache GOP muxer
       if: inputs.use-gop-muxer == 'true'
@@ -144,7 +150,7 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: gop-muxer-install
-        key: gop-muxer-${{ inputs.gop-muxer-repository }}-${{ inputs.gop-muxer-ref }}-${{ inputs.gop-muxer-cache-suffix }}-lsmash-${{ inputs.lsmash-repository }}-${{ inputs.lsmash-ref }}-${{ inputs.lsmash-cache-suffix }}-obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }}
+        key: ${{ steps.cache-keys.outputs.gop-muxer }}
 
     - name: Checkout FFmpeg
       if: inputs.use-ffmpeg == 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
@@ -246,11 +252,11 @@ runs:
           *) echo "Unexpected MSYSTEM: ${MSYSTEM:-unset}" >&2; exit 1 ;;
         esac
         echo "=== Dependency provenance ==="
-        echo "ffmpeg=${{ inputs.ffmpeg-ref }} cache=ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }} enabled=${{ inputs.use-ffmpeg }}"
+        echo "ffmpeg=${{ inputs.ffmpeg-ref }} cache=${{ steps.cache-keys.outputs.ffmpeg }} enabled=${{ inputs.use-ffmpeg }}"
         echo "mimalloc=${{ inputs.mimalloc-ref }} enabled=${{ inputs.use-mimalloc }}"
-        echo "obuparse=${{ inputs.obuparse-ref }} cache=obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }} enabled=${{ inputs.use-obuparse }}"
-        echo "lsmash=${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} suffix=${{ inputs.lsmash-cache-suffix }} patch=${{ inputs.lsmash-patch-path }} cache=${{ steps.cache-lsmash.outputs.cache-primary-key }} enabled=${{ inputs.use-lsmash }}"
-        echo "gop_muxer=${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} suffix=${{ inputs.gop-muxer-cache-suffix }} patch=${{ inputs.gop-muxer-patch-path }} enabled=${{ inputs.use-gop-muxer }} cache=${{ steps.cache-gop-muxer.outputs.cache-primary-key }}"
+        echo "obuparse=${{ inputs.obuparse-ref }} cache=${{ steps.cache-keys.outputs.obuparse }} enabled=${{ inputs.use-obuparse }}"
+        echo "lsmash=${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} suffix=${{ inputs.lsmash-cache-suffix }} patch=${{ inputs.lsmash-patch-path }} cache=${{ steps.cache-keys.outputs.lsmash }} enabled=${{ inputs.use-lsmash }}"
+        echo "gop_muxer=${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} suffix=${{ inputs.gop-muxer-cache-suffix }} patch=${{ inputs.gop-muxer-patch-path }} enabled=${{ inputs.use-gop-muxer }} cache=${{ steps.cache-keys.outputs.gop-muxer }}"
         echo "=== Toolchain paths and versions ==="
         for tool in clang c++ ld.lld llvm-ar llvm-ranlib llvm-profdata cmake ninja pkg-config; do
           tool_path=$(command -v "$tool")
