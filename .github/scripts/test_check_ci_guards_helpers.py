@@ -137,6 +137,26 @@ def test_require_active_run_text_and_sanitize_github_expressions():
     assert sanitized.count('github_expr') == 2
 
 
+def test_yaml_step_aliases():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'workflow.yml'
+        path.write_text(
+            'jobs:\n  build:\n    steps:\n'
+            '      - &build\n        name: Build\n        run: |\n          echo shared\n'
+            '      - *build\n', encoding='utf-8',
+        )
+        steps = helpers.load_yaml(path.parent, path.name)['jobs']['build']['steps']
+        assert steps[0] == steps[1] == {'name': 'Build', 'run': 'echo shared\n'}
+        # Whole-step aliases reuse the same script; check its definition once.
+        assert helpers.collect_run_blocks(path) == [(path, 6, 'echo shared')]
+        with patch.object(helpers.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '{"true": {"push": null}, "jobs": {}}'
+            parsed = helpers.parse_yaml_with_ruby(path, 'ruby')
+            assert helpers.workflow_on(parsed, path) == {'push': None}
+            assert 'aliases: true' in run.call_args.args[0][2]
+
+
 def test_named_step_and_required_run():
     steps = [
         {'name': 'Checkout', 'uses': 'actions/checkout@v4'},
@@ -363,6 +383,7 @@ def main():
     test_shell_active_lines_and_logical_lines()
     test_block_scalar_and_collect_run_blocks()
     test_require_active_run_text_and_sanitize_github_expressions()
+    test_yaml_step_aliases()
     test_named_step_and_required_run()
     test_report_failure()
     test_yaml_helpers_and_private_caches()

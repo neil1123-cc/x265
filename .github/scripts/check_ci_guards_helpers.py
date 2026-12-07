@@ -86,7 +86,7 @@ def yaml_safe_load(text):
 
 def parse_yaml_with_ruby(path, ruby):
     result = subprocess.run(
-        [ruby, '-e', 'require "yaml"; require "json"; print JSON.dump(YAML.load_file(ARGV[0]))', str(path)],
+        [ruby, '-e', 'require "yaml"; require "json"; print JSON.dump(YAML.load_file(ARGV[0], aliases: true))', str(path)],
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -174,7 +174,8 @@ def workflow_jobs(parsed, path):
 def workflow_on(parsed, path):
     value = parsed.get('on')
     if value is None:
-        value = parsed.get(True)
+        # YAML 1.1 reads `on` as true; Ruby's JSON bridge stringifies that key.
+        value = parsed.get(True, parsed.get('true'))
     if not isinstance(value, dict):
         fail('workflow YAML is missing an on mapping', path)
     return value
