@@ -14,6 +14,7 @@ permissions:
 env:
   DEBIAN_FRONTEND: noninteractive
   CCACHE_DIR: /home/runner/.ccache
+  X265_NASM_CACHE_DIR: /home/runner/.ccache/nasm
   APT_ARCHIVES: /tmp/x265-apt-archives
 
 defaults:
@@ -45,7 +46,7 @@ jobs:
         uses: actions/cache@v5
         with: &apt_build_cache
           path: /tmp/x265-apt-archives/*.deb
-          key: apt-build-ubuntu-24.04-v2
+          key: apt-build-ubuntu-24.04-v3
 
       - &install_build_dependencies
         name: Install build dependencies
@@ -53,7 +54,7 @@ jobs:
           install -d -m 755 "$APT_ARCHIVES"
           sudo apt-get update -qq
           sudo apt-get -o Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true \
-            install -y -qq build-essential nasm ccache libnuma-dev python3-venv python-is-python3
+            install -y -qq build-essential ninja-build nasm ccache libnuma-dev python3-venv python-is-python3
           source .github/scripts/ensure_cmake4.sh
           ensure_cmake4
           cmake --version
@@ -62,7 +63,6 @@ jobs:
       - &build_single_depth
         name: Build
         run: |
-          export PATH="/usr/lib/ccache:$PATH"
           mkdir -p "build/${BIT_DEPTH}bit"
           cd "build/${BIT_DEPTH}bit" || exit
           depth_flags=()
@@ -70,8 +70,9 @@ jobs:
             10) depth_flags=(-DHIGH_BIT_DEPTH=ON) ;;
             12) depth_flags=(-DHIGH_BIT_DEPTH=ON -DMAIN12=ON) ;;
           esac
-          cmake ../../source \
+          cmake -G Ninja ../../source \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM="$GITHUB_WORKSPACE/.github/scripts/nasm_ci_rules.cmake" \
             "${depth_flags[@]}" \
             -DENABLE_SHARED=OFF \
             -DENABLE_CLI=ON \
@@ -79,7 +80,9 @@ jobs:
             -DENABLE_TESTS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j"$(nproc)"
+          ccache --zero-stats
+          cmake --build . --parallel "$(nproc)"
+          ccache --show-stats
           test -s x265
           test -s libx265.a
           ./x265 --version
@@ -169,10 +172,11 @@ jobs:
           BIT_DEPTH: ${{ matrix.depth }}
           MAIN12: ${{ matrix.main12 }}
         run: |
-          export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p "build/multilib/${BIT_DEPTH}bit" && cd "build/multilib/${BIT_DEPTH}bit"
-          cmake ../../../source \
+          mkdir -p "build/multilib/${BIT_DEPTH}bit"
+          cd "build/multilib/${BIT_DEPTH}bit" || exit
+          cmake -G Ninja ../../../source \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM="$GITHUB_WORKSPACE/.github/scripts/nasm_ci_rules.cmake" \
             -DHIGH_BIT_DEPTH=ON \
             -DMAIN12="$MAIN12" \
             -DENABLE_SHARED=OFF \
@@ -181,7 +185,9 @@ jobs:
             -DENABLE_ASSEMBLY=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j"$(nproc)"
+          ccache --zero-stats
+          cmake --build . --parallel "$(nproc)"
+          ccache --show-stats
           test -s libx265.a
 
       - name: Upload component library
@@ -225,14 +231,15 @@ jobs:
 
       - name: Build 8-bit multilib (links all three)
         run: |
-          export PATH="/usr/lib/ccache:$PATH"
-          mkdir -p build/multilib/8bit && cd build/multilib/8bit
+          mkdir -p build/multilib/8bit
+          cd build/multilib/8bit || exit
           test -s ../10bit/libx265.a
           test -s ../12bit/libx265.a
           ln -sf ../10bit/libx265.a libx265_main10.a
           ln -sf ../12bit/libx265.a libx265_main12.a
-          cmake ../../../source \
+          cmake -G Ninja ../../../source \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM="$GITHUB_WORKSPACE/.github/scripts/nasm_ci_rules.cmake" \
             -DENABLE_SHARED=ON \
             -DENABLE_CLI=ON \
             -DENABLE_ASSEMBLY=ON \
@@ -242,7 +249,9 @@ jobs:
             -DLINKED_12BIT=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          make -j"$(nproc)"
+          ccache --zero-stats
+          cmake --build . --parallel "$(nproc)"
+          ccache --show-stats
           test -s x265
           test -s libx265.a
           test -s libx265.so

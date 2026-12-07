@@ -46,7 +46,8 @@ def assert_apt_archives(workflow):
         assert len(caches) == 1, f'{job_id} must restore its package cache once'
         cache, = caches
         group = 'build' if job_id.startswith('build-') else 'test'
-        assert cache['with'] == {'path': f'{archive_dir}/*.deb', 'key': f'apt-{group}-ubuntu-24.04-v2'}
+        version = 3 if group == 'build' else 2
+        assert cache['with'] == {'path': f'{archive_dir}/*.deb', 'key': f'apt-{group}-ubuntu-24.04-v{version}'}
         action = 'actions/cache@v5' if job_id in writers else 'actions/cache/restore@v5'
         assert cache['uses'] == action, f'{job_id} must keep one cache writer per package set'
         install = next(step for step in steps if step.get('name', '').startswith('Install '))
@@ -64,6 +65,7 @@ def main():
     path = Path('.github/workflows/ci.yml')
     workflow = load_yaml(repo, path)
     jobs = workflow_jobs(workflow, path)
+    assert workflow['env']['X265_NASM_CACHE_DIR'] == workflow['env']['CCACHE_DIR'] + '/nasm'
     assert_single_depth_builds(jobs)
     assert_apt_archives(workflow)
 
@@ -144,6 +146,14 @@ def main():
         assert f"'{outcome}' '{suite}'" in report['run'], f'The report must show the {suite} outcome'
 
     for job_id, job in jobs.items():
+        if job_id.startswith('build-'):
+            script = next(step['run'] for step in job['steps'] if step.get('name', '').startswith('Build'))
+            assert '/usr/lib/ccache' not in script, 'Use CMake launchers without wrapping the compiler a second time'
+            for language in ('C', 'CXX'):
+                assert f'-DCMAKE_{language}_COMPILER_LAUNCHER=ccache' in script
+            assert 'cmake -G Ninja ' in script
+            assert '-DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM="$GITHUB_WORKSPACE/.github/scripts/nasm_ci_rules.cmake"' in script
+            assert script.index('ccache --zero-stats') < script.index('cmake --build . --parallel') < script.index('ccache --show-stats')
         if not job_id.startswith('test-') or job_id == short_job_id:
             continue
         steps = job['steps']

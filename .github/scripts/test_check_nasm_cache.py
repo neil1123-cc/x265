@@ -72,6 +72,24 @@ class NasmCacheTest(unittest.TestCase):
             self.assertEqual(nasm.call_count, 6)
             self.assertEqual(len(list(self.cache.iterdir())), 6)
 
+    def test_elf64_restore_and_include_invalidation(self):
+        self.command.insert(self.command.index('-o'), '-DPIC')
+        with patch('cache_nasm.subprocess.run', side_effect=self.compile_object) as nasm:
+            self.assertEqual(self.assemble(), 0)
+            self.command[2] = 'elf64'
+            self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 2)
+            self.object.unlink()
+            self.depfile.unlink()
+            self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 2)
+            self.assertEqual(self.object.read_bytes(), b'compiled object')
+            self.assertEqual(self.depfile.read_text(), self.dependencies + '\n\n')
+
+            self.include.write_bytes(b'; changed include\n')
+            self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 3)
+
     def test_failed_assembly_and_unknown_dependency_are_not_saved(self):
         def fail(command, *, capture_output):
             self.compile_object(command, capture_output=capture_output)
