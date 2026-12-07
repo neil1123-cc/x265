@@ -317,28 +317,25 @@ jobs:
   # Each suite reports its result and encoding details on its job page.
   # ───────────────────────────────────────────────────────────────────────────
 
-  test-8bit-short-suites:
-    name: "Test 8-bit - Presets, Rate Control, Analysis, Threading, Encoding Features"
+  test-short-suites:
+    name: "Test 8-bit, 10-bit & 12-bit CLI Suites"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: build-8bit
+    needs: [build-8bit, build-10bit, build-12bit]
+    if: >-
+      !cancelled() && (needs.build-8bit.result == 'success' ||
+      (needs.build-10bit.result == 'success' && needs.build-12bit.result == 'success'))
     env:
       X265: ${{ github.workspace }}/dist/x265
     steps:
-      - name: Download 8-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-8bit
-          path: dist
-
       - name: Cache apt packages
         uses: actions/cache@v5
         with: &apt_test_cache
           path: /tmp/x265-apt-archives/*.deb
           key: apt-test-ubuntu-24.04-v2
 
-      - &install_runtime_dependencies
-        name: Install runtime dependencies
+      - name: Install runtime dependencies
+        id: install-runtime-dependencies
         run: |
           if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
               ! command -v ffmpeg >/dev/null; then
@@ -348,8 +345,17 @@ jobs:
               install -y -qq libnuma1 ffmpeg
           fi
 
+      - name: Download 8-bit binary
+        id: download-8bit
+        if: ${{ needs.build-8bit.result == 'success' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: x265-8bit
+          path: dist
+
       - name: Prepare test fixtures
         id: prepare-test-fixtures
+        if: ${{ steps.download-8bit.outcome == 'success' }}
         run: |
           chmod +x "$X265"
           mkdir -p testdata/{cli-presets,rate-control,analysis-save-load,threading,encoding-features}
@@ -585,6 +591,70 @@ jobs:
           echo "=== Encoding Features Results FAIL=$FAIL ==="
           test $FAIL -eq 0
 
+      - name: Download 10-bit binary
+        id: download-10bit
+        if: >-
+          !cancelled() && steps.install-runtime-dependencies.outcome == 'success' &&
+          needs.build-10bit.result == 'success' && needs.build-12bit.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: x265-10bit
+          path: dist/10bit
+
+      - name: Download 12-bit binary
+        id: download-12bit
+        if: ${{ !cancelled() && steps.download-10bit.outcome == 'success' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: x265-12bit
+          path: dist/12bit
+
+      - name: 10-bit and 12-bit encoding
+        id: high-depth-encoding
+        if: ${{ !cancelled() && steps.download-12bit.outcome == 'success' }}
+        run: |
+          chmod +x dist/10bit/x265 dist/12bit/x265
+          X265_10="$GITHUB_WORKSPACE/dist/10bit/x265"
+          X265_12="$GITHUB_WORKSPACE/dist/12bit/x265"
+          mkdir -p testdata/high-depth-encoding
+          cd testdata/high-depth-encoding || exit 1
+          ffmpeg -y -f lavfi -i testsrc=duration=2:size=832x480:rate=30 -pix_fmt yuv420p10le test_10bit_832x480.yuv
+          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv420p10le test_10bit_416x240.yuv
+          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv420p12le test_12bit_416x240.yuv
+          FAIL=0
+          run_x265() {
+            local label="$1"; shift
+            echo "=== $label ==="
+            "$@" 2>&1 | tee x265_last.log
+            local rc=${PIPESTATUS[0]}
+            local summary=$(grep "encoded" x265_last.log | tail -1)
+            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> summary.log
+            return $rc
+          }
+          echo "" > summary.log
+          run_x265 "10-bit ultrafast CRF"   "$X265_10" --preset ultrafast --crf 28 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_416x240.yuv  || FAIL=$((FAIL+1))
+          run_x265 "10-bit medium CRF"      "$X265_10" --preset medium   --crf 22 --ssim --psnr --input-res 832x480 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_832x480.yuv   || FAIL=$((FAIL+1))
+          run_x265 "10-bit slow ABR + VBV"  "$X265_10" --preset slow     --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 -F4 --ssim --psnr --input-res 832x480 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "10-bit veryslow CRF"    "$X265_10" --preset veryslow --crf 18 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "10-bit lossless"        "$X265_10" --preset ultrafast --lossless             --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "10-bit CQP"             "$X265_10" --preset medium   --qp 28 --ssim --psnr  --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "10-bit 2-pass pass1"    "$X265_10" --preset medium   --bitrate 500 --pass 1 -F4 --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /dev/null test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "10-bit 2-pass pass2"    "$X265_10" --preset medium   --bitrate 500 --pass 2 -F4 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "10-bit tune grain"      "$X265_10" --preset medium   --tune grain --crf 22 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o out.hevc test_10bit_416x240.yuv || FAIL=$((FAIL+1))
+          rm -f out.hevc x265_2pass.log x265_2pass.log.cutree
+          run_x265 "12-bit ultrafast CRF"   "$X265_12" --preset ultrafast --crf 28 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o out.hevc test_12bit_416x240.yuv  || FAIL=$((FAIL+1))
+          run_x265 "12-bit medium CRF"      "$X265_12" --preset medium   --crf 22 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o out.hevc test_12bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "12-bit slow CRF"        "$X265_12" --preset slow     --crf 20 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o out.hevc test_12bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "12-bit lossless"        "$X265_12" --preset ultrafast --lossless             --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o out.hevc test_12bit_416x240.yuv   || FAIL=$((FAIL+1))
+          run_x265 "12-bit ABR + VBV"       "$X265_12" --preset medium   --bitrate 500 --vbv-maxrate 500 --vbv-bufsize 500 -F4 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o out.hevc test_12bit_416x240.yuv || FAIL=$((FAIL+1))
+          rm -f out.hevc
+          echo ""
+          echo "==================== ENCODING SUMMARY ===================="
+          cat summary.log 2>/dev/null || true
+          echo "=========================================================="
+          echo "=== 10-bit/12-bit Encoding Results FAIL=$FAIL ==="
+          test $FAIL -eq 0
+
       - name: Write short suite summaries
         if: always()
         run: |
@@ -626,6 +696,7 @@ jobs:
             write_suite_summary '分析信息保存与加载' '${{ steps.analysis-save-load.outcome }}' 'analysis-save-load'
             write_suite_summary '线程与并行' '${{ steps.threading.outcome }}' 'threading'
             write_suite_summary '编码功能' '${{ steps.encoding-features.outcome }}' 'encoding-features'
+            write_suite_summary '10 位与 12 位编码' '${{ steps.high-depth-encoding.outcome }}' 'high-depth-encoding'
           } >> "$GITHUB_STEP_SUMMARY"
 
   test-video-and-validation:
@@ -640,8 +711,7 @@ jobs:
           name: x265-8bit
           path: dist
 
-      - &restore_test_apt
-        name: Restore apt packages
+      - name: Restore apt packages
         uses: actions/cache/restore@v5
         with: *apt_test_cache
 
@@ -790,106 +860,6 @@ jobs:
           retention-days: 3
 
 
-  test-10bit-12bit-encoding:
-    name: "Test 10-bit & 12-bit Encoding"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    needs: [build-10bit, build-12bit]
-    steps:
-      - name: Download 10-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-10bit
-          path: dist/10bit
-
-      - name: Download 12-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-12bit
-          path: dist/12bit
-
-      - *restore_test_apt
-      - *install_runtime_dependencies
-
-      - name: Run tests
-        id: run-tests
-        run: |
-          chmod +x dist/10bit/x265 dist/12bit/x265
-          X265_10=$(pwd)/dist/10bit/x265
-          X265_12=$(pwd)/dist/12bit/x265
-          mkdir -p testdata
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=832x480:rate=30 -pix_fmt yuv420p10le testdata/test_10bit_832x480.yuv
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv420p10le testdata/test_10bit_416x240.yuv
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv420p12le testdata/test_12bit_416x240.yuv
-          FAIL=0
-          run_x265() {
-            local label="$1"; shift
-            echo "=== $label ==="
-            "$@" 2>&1 | tee /tmp/x265_last.log
-            local rc=${PIPESTATUS[0]}
-            local summary=$(grep "encoded" /tmp/x265_last.log | tail -1)
-            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> /tmp/summary.log
-            return $rc
-          }
-          echo "" > /tmp/summary.log
-          run_x265 "10-bit ultrafast CRF"   $X265_10 --preset ultrafast --crf 28 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_416x240.yuv  || FAIL=$((FAIL+1))
-          run_x265 "10-bit medium CRF"      $X265_10 --preset medium   --crf 22 --ssim --psnr --input-res 832x480 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_832x480.yuv   || FAIL=$((FAIL+1))
-          run_x265 "10-bit slow ABR + VBV"  $X265_10 --preset slow     --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 -F4 --ssim --psnr --input-res 832x480 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "10-bit veryslow CRF"    $X265_10 --preset veryslow --crf 18 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "10-bit lossless"        $X265_10 --preset ultrafast --lossless             --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "10-bit CQP"             $X265_10 --preset medium   --qp 28 --ssim --psnr  --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "10-bit 2-pass pass1"    $X265_10 --preset medium   --bitrate 500 --pass 1 -F4 --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /dev/null testdata/test_10bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "10-bit 2-pass pass2"    $X265_10 --preset medium   --bitrate 500 --pass 2 -F4 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "10-bit tune grain"      $X265_10 --preset medium   --tune grain --crf 22 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 10 --frames 30 -o /tmp/out.hevc testdata/test_10bit_416x240.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out.hevc x265_2pass.log x265_2pass.log.cutree
-          run_x265 "12-bit ultrafast CRF"   $X265_12 --preset ultrafast --crf 28 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o /tmp/out.hevc testdata/test_12bit_416x240.yuv  || FAIL=$((FAIL+1))
-          run_x265 "12-bit medium CRF"      $X265_12 --preset medium   --crf 22 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o /tmp/out.hevc testdata/test_12bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "12-bit slow CRF"        $X265_12 --preset slow     --crf 20 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o /tmp/out.hevc testdata/test_12bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "12-bit lossless"        $X265_12 --preset ultrafast --lossless             --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o /tmp/out.hevc testdata/test_12bit_416x240.yuv   || FAIL=$((FAIL+1))
-          run_x265 "12-bit ABR + VBV"       $X265_12 --preset medium   --bitrate 500 --vbv-maxrate 500 --vbv-bufsize 500 -F4 --ssim --psnr --input-res 416x240 --fps 30 --input-depth 12 --frames 30 -o /tmp/out.hevc testdata/test_12bit_416x240.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out.hevc
-          echo ""
-          echo "==================== ENCODING SUMMARY ===================="
-          cat /tmp/summary.log 2>/dev/null || true
-          echo "=========================================================="
-          echo "=== 10-bit/12-bit Encoding Results FAIL=$FAIL ==="
-          test $FAIL -eq 0
-
-      - name: Write step summary
-        if: always()
-        run: |
-          case '${{ steps.run-tests.outcome }}' in
-            success) test_result='通过' ;;
-            failure) test_result='失败' ;;
-            cancelled) test_result='已取消' ;;
-            skipped) test_result='已跳过' ;;
-            *) test_result='未知' ;;
-          esac
-          {
-            echo '<details>'
-            echo "<summary>10 位与 12 位编码 · $test_result</summary>"
-            echo ""
-            echo "| 测试项 | 位深 | 帧数 | 帧率（帧/秒） | 码率（kb/s） | 平均 QP |"
-            echo "|------|:-----:|-------:|----:|---------------:|-------:|"
-            if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
-              while IFS= read -r line; do
-                [ -z "${line//[[:space:]]/}" ] && continue
-                label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-                rest=$(echo "$line" | cut -d'|' -f2-)
-                frames=$(echo "$rest" | grep -oP 'encoded \K\d+' || true)
-                fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-                bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-                qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
-                depth=$(echo "$label" | grep -oP '^\d+' || echo '-')
-                echo "| \`${label:-?}\` | ${depth} | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-              done < /tmp/summary.log
-            else
-              echo "| _无编码数据_ | | | | | |"
-            fi
-            echo ""
-            echo '</details>'
-          } >> "$GITHUB_STEP_SUMMARY"
-
   summary-report:
     if: always()
     needs:
@@ -898,9 +868,8 @@ jobs:
       - build-12bit
       - build-multilib-component
       - build-multilib
-      - test-8bit-short-suites
+      - test-short-suites
       - test-video-and-validation
-      - test-10bit-12bit-encoding
     permissions:
       contents: read
       actions: read

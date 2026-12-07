@@ -5,9 +5,7 @@ from check_ci_guards_helpers import load_yaml, workflow_jobs
 
 
 def assert_single_depth_builds(jobs):
-    assert jobs['test-8bit-short-suites']['needs'] == 'build-8bit'
     assert jobs['test-video-and-validation']['needs'] == 'build-8bit'
-    assert set(jobs['test-10bit-12bit-encoding']['needs']) == {'build-10bit', 'build-12bit'}
 
     for depth in (8, 10, 12):
         build = jobs[f'build-{depth}bit']
@@ -37,7 +35,7 @@ def assert_single_depth_builds(jobs):
 def assert_apt_archives(workflow):
     archive_dir = workflow['env']['APT_ARCHIVES']
     assert archive_dir == '/tmp/x265-apt-archives'
-    writers = {'build-8bit', 'test-8bit-short-suites'}
+    writers = {'build-8bit', 'test-short-suites'}
     for job_id, job in workflow['jobs'].items():
         if job_id == 'summary-report':
             continue
@@ -119,29 +117,52 @@ def main():
     assert summary['uses'] == './.github/workflows/summary.yml'
     assert summary['with']['needs-json'] == '${{ toJSON(needs) }}'
 
-    short_job_id = 'test-8bit-short-suites'
+    short_job_id = 'test-short-suites'
     short_job = jobs[short_job_id]
-    assert short_job['needs'] == 'build-8bit'
-    assert not short_job.get('continue-on-error'), 'Short 8-bit suite failures must fail the job'
+    assert set(short_job['needs']) == single_depth_builds
+    assert short_job['if'] == (
+        "!cancelled() && (needs.build-8bit.result == 'success' || "
+        "(needs.build-10bit.result == 'success' && needs.build-12bit.result == 'success'))"
+    ), 'Run available short suites even when another depth fails to build'
+    assert not short_job.get('continue-on-error'), 'Short suite failures must fail the job'
     short_steps = short_job['steps']
     short_downloads = [
-        step['with']['name'] for step in short_steps
+        (step['id'], step['with']['name'], step['with']['path']) for step in short_steps
         if step.get('uses', '').startswith('actions/download-artifact@')
     ]
-    assert short_downloads == ['x265-8bit'], 'Short 8-bit suites must share one CLI download'
+    assert short_downloads == [
+        ('download-8bit', 'x265-8bit', 'dist'),
+        ('download-10bit', 'x265-10bit', 'dist/10bit'),
+        ('download-12bit', 'x265-12bit', 'dist/12bit'),
+    ], 'Short suites must use one CLI download per bit depth'
     assert sum(step.get('name') == 'Install runtime dependencies' for step in short_steps) == 1
-    fixtures = next(step for step in short_steps if step.get('id') == 'prepare-test-fixtures')
+    by_id = {step['id']: step for step in short_steps if 'id' in step}
+    fixtures = by_id['prepare-test-fixtures']
+    assert by_id['download-8bit']['if'] == "${{ needs.build-8bit.result == 'success' }}"
+    assert fixtures['if'] == "${{ steps.download-8bit.outcome == 'success' }}"
+    assert by_id['download-10bit']['if'] == (
+        "!cancelled() && steps.install-runtime-dependencies.outcome == 'success' && "
+        "needs.build-10bit.result == 'success' && needs.build-12bit.result == 'success'"
+    ), 'High bit depth downloads need both builds and shared setup, even if an 8-bit step failed'
+    assert by_id['download-12bit']['if'] == "${{ !cancelled() && steps.download-10bit.outcome == 'success' }}"
+    assert by_id['high-depth-encoding']['if'] == "${{ !cancelled() && steps.download-12bit.outcome == 'success' }}"
     report = next(step for step in short_steps if step.get('name') == 'Write short suite summaries')
-    assert report['if'] == 'always()', 'The short 8-bit reports must run after suite failures or skips'
-    for suite in ('cli-presets', 'rate-control', 'analysis-save-load', 'threading', 'encoding-features'):
+    assert report['if'] == 'always()', 'The short suite reports must run after failures or skips'
+    assert 'test-10bit-12bit-encoding' not in jobs, 'High bit depth encoding must use the shared runner'
+    for suite in ('cli-presets', 'rate-control', 'analysis-save-load', 'threading', 'encoding-features', 'high-depth-encoding'):
         assert f'test-{suite}' not in jobs, f'{suite} must use the shared runner'
-        suite_step = next(step for step in short_steps if step.get('id') == suite)
-        assert short_steps.index(fixtures) < short_steps.index(suite_step) < short_steps.index(report)
-        assert suite_step['if'] == "${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}", (
-            f'{suite} must run after setup even if an earlier suite failed'
-        )
+        suite_step = by_id[suite]
+        if suite == 'high-depth-encoding':
+            assert short_steps.index(by_id['download-12bit']) < short_steps.index(suite_step)
+            assert 'cd testdata/high-depth-encoding || exit 1' in suite_step['run'].splitlines()
+        else:
+            assert short_steps.index(fixtures) < short_steps.index(suite_step)
+            assert suite_step['if'] == "${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}", (
+                f'{suite} must run after setup even if an earlier suite failed'
+            )
+            assert suite_step['working-directory'] == f'testdata/{suite}', f'{suite} needs isolated outputs and logs'
+        assert short_steps.index(suite_step) < short_steps.index(report)
         assert not suite_step.get('continue-on-error'), f'{suite} failure must fail the job'
-        assert suite_step['working-directory'] == f'testdata/{suite}', f'{suite} needs isolated outputs and logs'
         outcome = '${{ steps.' + suite + '.outcome }}'
         assert f"'{outcome}' '{suite}'" in report['run'], f'The report must show the {suite} outcome'
 
@@ -162,7 +183,7 @@ def main():
         assert steps.index(tests) < steps.index(report) and report['if'] == 'always()'
         assert 'steps.run-tests.outcome' in report['run'], f'{job_id} must report the test step outcome'
         assert not any(step.get('with', {}).get('name', '').startswith('summaries-') for step in steps)
-    print('Linux Multi-lib, TestBench, short 8-bit suites, and Summary dependencies verified')
+    print('Linux Multi-lib, TestBench, short suites, and Summary dependencies verified')
 
 
 if __name__ == '__main__':
