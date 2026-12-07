@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
 import tempfile
 from threading import Barrier
@@ -49,6 +49,17 @@ class NasmCacheTest(unittest.TestCase):
 
     def assemble(self):
         return cache_nasm.assemble(self.command, str(self.cache))
+
+    def test_dependency_path_separators_use_the_same_cache_entry(self):
+        with (
+            patch('cache_nasm.cache_inputs') as inputs,
+            patch('cache_nasm.read_entry', return_value=(b'object', b'depfile')) as entry,
+        ):
+            for path in (PurePosixPath('C:/src/input.asm'), PureWindowsPath('C:/src/input.asm')):
+                inputs.return_value = (self.object, self.depfile, {path: 'digest'})
+                self.assertEqual(self.assemble(), 0)
+            first, second = entry.call_args_list
+            self.assertEqual(first, second)
 
     def test_restore_and_invalidation(self):
         with patch('cache_nasm.subprocess.run', side_effect=self.compile_object) as nasm:

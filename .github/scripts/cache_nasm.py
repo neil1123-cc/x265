@@ -106,7 +106,8 @@ def assemble(command, cache_dir):
             compiler_hash = file_hash(compiler)
             key = hashlib.sha256(json.dumps([
                 1, compiler_hash, command, os.environ.get('SOURCE_DATE_EPOCH'),
-                sorted((str(path), digest) for path, digest in files.items()),
+                # MinGW Python uses forward slashes even on Windows.
+                sorted((path.as_posix(), digest) for path, digest in files.items()),
             ]).encode()).hexdigest()
     except OSError:
         inputs = None
