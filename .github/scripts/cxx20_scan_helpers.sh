@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+wait_for_jobs() {
+  local status=0
+  local pid
+
+  for pid in "$@"; do
+    if ! wait "$pid"; then
+      status=1
+    fi
+  done
+
+  return "$status"
+}
+
 cxx20_common_check_args=(
   --require-exception-cleanup
   --forbidden-flag-substring=-Wno-deprecated

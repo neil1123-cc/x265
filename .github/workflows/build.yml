@@ -230,18 +230,6 @@ jobs:
         run: |
           set -euo pipefail
           source x265/.github/scripts/cxx20_scan_helpers.sh
-          wait_for_jobs() {
-            local status=0
-            local pid
-
-            for pid in "$@"; do
-              if ! wait "$pid"; then
-                status=1
-              fi
-            done
-
-            return "$status"
-          }
 
           is_full_warning_scan() {
             [ "${CI_FULL_EVENT}" = 'true' ]
@@ -434,18 +422,6 @@ jobs:
         run: |
           set -euo pipefail
           source x265/.github/scripts/cxx20_scan_helpers.sh
-          wait_for_jobs() {
-            local status=0
-            local pid
-
-            for pid in "$@"; do
-              if ! wait "$pid"; then
-                status=1
-              fi
-            done
-
-            return "$status"
-          }
 
           NPROC=$(nproc)
           NINJA_JOBS_TRIPLE=$(( (NPROC + 2) / 3 ))
@@ -581,18 +557,6 @@ jobs:
         run: |
           set -euo pipefail
           source x265/.github/scripts/cxx20_scan_helpers.sh
-          wait_for_jobs() {
-            local status=0
-            local pid
-
-            for pid in "$@"; do
-              if ! wait "$pid"; then
-                status=1
-              fi
-            done
-
-            return "$status"
-          }
 
           is_full_warning_scan() {
             [ "${CI_FULL_EVENT}" = 'true' ]
@@ -720,18 +684,6 @@ jobs:
           test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
           test "$(command -v python)" -ef "$runner_python"
           source x265/.github/scripts/cxx20_scan_helpers.sh
-          wait_for_jobs() {
-            local status=0
-            local pid
-
-            for pid in "$@"; do
-              if ! wait "$pid"; then
-                status=1
-              fi
-            done
-
-            return "$status"
-          }
 
           configure_cxx20_scan x265/source build/cxx20-gcc-compile-commands \
             --cxx-compiler=g++ \
