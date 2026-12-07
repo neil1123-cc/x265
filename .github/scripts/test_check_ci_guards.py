@@ -3509,8 +3509,8 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh\n          ensure_linux_sanitizer_toolchain\n          source x265/.github/scripts/ensure_cmake4.sh\n          ensure_cmake4\n          cmake --version',
-                    '          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh\n          ensure_linux_sanitizer_toolchain\n          cmake --version',
+                    '          source x265/.github/scripts/ensure_cmake4.sh\n          ensure_cmake4\n          cmake --version\n          clang++ --version',
+                    '          cmake --version\n          clang++ --version',
                     count=1,
                 ),
                 'linux-clang-sanitizers must source ensure_cmake4 helper',
@@ -3519,18 +3519,19 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh\n          ensure_linux_sanitizer_toolchain\n          source x265/.github/scripts/ensure_cmake4.sh',
-                    '          source x265/.github/scripts/ensure_cmake4.sh',
+                    '          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh\n',
+                    '',
                     count=1,
                 ),
                 'linux-clang-sanitizers must source Linux sanitizer toolchain helper',
                 'linux-sanitizer-toolchain-setup',
             ),
+            case(lambda repo: replace_text(build_workflow(repo), '          ensure_linux_sanitizer_toolchain\n', ''), 'linux-clang-sanitizers must call Linux sanitizer toolchain helper before compiler use', 'linux-sanitizer-toolchain-setup'),
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh\n          ensure_linux_sanitizer_toolchain\n          source x265/.github/scripts/ensure_cmake4.sh',
-                    '          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh\n          ensure_linux_sanitizer_toolchain\n          sudo apt-get update\n          sudo apt-get install -y clang lld ninja-build\n          source x265/.github/scripts/ensure_cmake4.sh',
+                    '          cmake --version\n          clang++ --version',
+                    '          sudo apt-get update\n          sudo apt-get install -y clang lld ninja-build\n          cmake --version\n          clang++ --version',
                     count=1,
                 ),
                 'linux-clang-sanitizers must not inline duplicate sanitizer toolchain apt bootstrap: sudo apt-get update',

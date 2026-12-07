@@ -4701,30 +4701,27 @@ def validate_linux_cmake_setup(repo_root):
 def validate_linux_sanitizer_toolchain_setup(repo_root):
     build_path = repo_root / BUILD_WORKFLOW
     parsed = load_yaml(repo_root, BUILD_WORKFLOW)
-    active_lines = shell_active_logical_lines(workflow_step_run(
-        parsed,
-        build_path,
-        'linux-clang-sanitizers',
-        'Build and smoke-test with ASan and UBSan',
-    ))
-    require_active_line_contains(
-        active_lines,
-        'source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh',
-        build_path,
-        'linux-clang-sanitizers must source Linux sanitizer toolchain helper',
-    )
-    require_active_line_contains(
-        active_lines,
-        'ensure_linux_sanitizer_toolchain',
-        build_path,
-        'linux-clang-sanitizers must call Linux sanitizer toolchain helper before compiler use',
-    )
-    for forbidden in (
-        'sudo apt-get update',
-        'sudo apt-get install -y clang lld ninja-build',
+    job = 'linux-clang-sanitizers'
+    prepare_name = 'Prepare Linux compiler cache'
+    build_name = 'Build and smoke-test with ASan and UBSan'
+    prepare = workflow_step(parsed, build_path, job, prepare_name)
+    build = workflow_step(parsed, build_path, job, build_name)
+    steps = parsed['jobs'][job]['steps']
+    if prepare.get('if') is not None or steps.index(prepare) >= steps.index(build):
+        fail(f'{job} must always prepare the toolchain before compiler use', build_path)
+    prep_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, job, prepare_name))
+    helper_source = 'source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh'
+    if helper_source not in prep_lines:
+        fail(f'{job} must source Linux sanitizer toolchain helper', build_path)
+    if 'ensure_linux_sanitizer_toolchain' not in prep_lines[prep_lines.index(helper_source) + 1:]:
+        fail(f'{job} must call Linux sanitizer toolchain helper before compiler use', build_path)
+    build_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, job, build_name))
+    for forbidden, lines in (
+        ('sudo apt-get update', build_lines),
+        ('sudo apt-get install -y clang lld ninja-build', prep_lines + build_lines),
     ):
-        if forbidden in active_lines:
-            fail(f'linux-clang-sanitizers must not inline duplicate sanitizer toolchain apt bootstrap: {forbidden}', build_path)
+        if forbidden in lines:
+            fail(f'{job} must not inline duplicate sanitizer toolchain apt bootstrap: {forbidden}', build_path)
     print('Linux sanitizer toolchain setup validated')
 
 

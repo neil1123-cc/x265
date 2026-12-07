@@ -20,6 +20,7 @@ WORKFLOW_GUARD_SUITE = (
     ('python', '.github/scripts/test_check_ci_guards_data.py'),
     ('python', '.github/scripts/test_check_release_peer.py'),
     ('python', '.github/scripts/test_check_linux_ci_graph.py'),
+    ('python', '.github/scripts/test_check_linux_diagnostic_cache.py'),
     ('python', '.github/scripts/test_check_build_scope.py'),
     ('python', '.github/scripts/test_check_windows_cache_modes.py'),
     ('python', '.github/scripts/test_check_windows_cpu_grouping.py'),

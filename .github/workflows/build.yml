@@ -802,6 +802,10 @@ jobs:
     if: needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache/linux-gcc-diagnostics
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 256M
     steps:
       - name: Checkout X265
         uses: actions/checkout@v6
@@ -813,10 +817,35 @@ jobs:
             .github
             source
 
+      - name: Prepare Linux compiler cache
+        id: compiler-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ccache
+          fi
+          toolchain=$(
+            {
+              printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$ImageOS" "$ImageVersion"
+              sha256sum "$(command -v cc)" "$(command -v g++)" "$(command -v ccache)" | cut -d' ' -f1
+            } | sha256sum | cut -d' ' -f1
+          )
+          echo "prefix=x265-linux-diagnostics-v1-gcc-8-cli-12-static-$toolchain-" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Linux diagnostic objects
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.compiler-cache.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.compiler-cache.outputs.prefix }}
+
       - name: Run Linux GCC C++20 compile command diagnostics
         shell: bash
         run: |
           set -euo pipefail
+          ccache --zero-stats
           source x265/.github/scripts/ensure_cmake4.sh
           ensure_cmake4
           cmake --version
@@ -827,6 +856,9 @@ jobs:
 
           configure_cxx20_scan x265/source build/cxx20-linux-gcc-compile-commands \
             --cxx-compiler=g++ \
+            -DCMAKE_C_COMPILER=cc \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DENABLE_CLI=ON \
             -DENABLE_ASSEMBLY=OFF \
             -DENABLE_HDR10_PLUS=ON \
@@ -867,6 +899,9 @@ jobs:
 
           configure_cxx20_scan x265/source build/cxx20-linux-gcc-compile-commands-12bit \
             --cxx-compiler=g++ \
+            -DCMAKE_C_COMPILER=cc \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DENABLE_CLI=OFF \
             -DENABLE_ASSEMBLY=OFF \
             -DENABLE_HDR10_PLUS=OFF \
@@ -890,11 +925,19 @@ jobs:
             --forbidden-file-substring=source/x265cli.cpp
           ninja -C build/cxx20-linux-gcc-compile-commands-12bit x265-static
 
+      - name: Compiler cache statistics
+        if: always() && steps.compiler-cache.outcome == 'success'
+        run: ccache --show-stats --verbose
+
   linux-clang-sanitizers:
     needs: validate-deps-cache-suffix
     if: needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache/linux-clang-sanitizers
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 256M
     steps:
       - name: Checkout X265
         uses: actions/checkout@v6
@@ -906,6 +949,34 @@ jobs:
             .github
             source
 
+      - name: Prepare Linux compiler cache
+        id: compiler-cache
+        shell: bash
+        env:
+          SANITIZER_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'pr' || 'standard' }}
+        run: |
+          set -euo pipefail
+          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh
+          ensure_linux_sanitizer_toolchain
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ccache
+          fi
+          toolchain=$(
+            {
+              printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$ImageOS" "$ImageVersion"
+              sha256sum "$(command -v clang)" "$(command -v clang++)" "$(command -v ld.lld)" "$(command -v ccache)" | cut -d' ' -f1
+            } | sha256sum | cut -d' ' -f1
+          )
+          echo "prefix=x265-linux-diagnostics-v1-clang-asan-ubsan-$SANITIZER_CACHE_MODE-$toolchain-" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Linux diagnostic objects
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.compiler-cache.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.compiler-cache.outputs.prefix }}
+
       - name: Build and smoke-test with ASan and UBSan
         shell: bash
         env:
@@ -913,8 +984,7 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
           set -euo pipefail
-          source x265/.github/scripts/ensure_linux_sanitizer_toolchain.sh
-          ensure_linux_sanitizer_toolchain
+          ccache --zero-stats
           source x265/.github/scripts/ensure_cmake4.sh
           ensure_cmake4
           cmake --version
@@ -938,6 +1008,8 @@ jobs:
           configure_cxx20_scan x265/source "$build_dir" \
             --cxx-compiler=clang++ \
             -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
             -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
             -DENABLE_CLI=ON \
@@ -994,6 +1066,10 @@ jobs:
             echo "Sanitizer reported a runtime issue" >&2
             exit 1
           fi
+
+      - name: Compiler cache statistics
+        if: always() && steps.compiler-cache.outcome == 'success'
+        run: ccache --show-stats --verbose
 
   build:
     needs: validate-deps-cache-suffix
