@@ -160,6 +160,8 @@ def render(needs, jobs, artifacts, run_url, sha, event, attempt, workflow="", re
     if workflow == "Build":
         if event == "workflow_dispatch" or ref.startswith("refs/tags/"):
             context.append("全量构建")
+        elif needs.get("validate-deps-cache-suffix", {}).get("outputs", {}).get("summary-only") == "true":
+            context.append("仅汇总校验")
         elif event == "pull_request":
             context.append("拉取请求检查")
         elif event == "push":

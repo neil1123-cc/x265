@@ -195,6 +195,14 @@ class WorkflowSummaryTests(unittest.TestCase):
         text = report({"run": "success"}, [job("run")], workflow="PGO Timing Diagnostic")
         self.assertEqual(text.splitlines()[2], "PGO Timing Diagnostic · master · 手动触发 · 第 2 次运行")
 
+    def test_summary_only_build_mode(self):
+        needs = {"validate-deps-cache-suffix": {"result": "success", "outputs": {"summary-only": "true"}}}
+        jobs = [job("validate-deps-cache-suffix")]
+        for event, ref in (("push", "refs/heads/master"), ("pull_request", "refs/pull/9/merge")):
+            with self.subTest(event=event):
+                text = summary.render(needs, jobs, [], RUN_URL, SHA, event, 2, "Build", ref)
+                self.assertIn("仅汇总校验", text.splitlines()[2])
+
     def test_missing_or_in_progress_job_data_cannot_show_passed(self):
         pending = job("build", None) | {"status": "in_progress", "completed_at": None}
         for jobs in (None, [], [pending], [job("build") | {"run_attempt": None}]):
