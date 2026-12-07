@@ -128,7 +128,8 @@ command() {
 }
 sudo() {
   printf 'sudo %s\n' "$*"
-  return "${PACKAGE_EXIT:-0}"
+  if [ "$1" = env ]; then return "${PACKAGE_EXIT:-0}"; fi
+  return "${UPDATE_EXIT:-0}"
 }
 '''
         for missing in ('', 'ccache', 'ld.lld ccache'):
@@ -136,10 +137,11 @@ sudo() {
                 result = self.run_bash(REPO, mocks + setup, MISSING_TOOLS=missing)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = [line for line in result.stdout.splitlines() if line.startswith('sudo ')]
-                self.assertEqual(calls, ['sudo apt-get update', 'sudo apt-get install -y clang lld ninja-build ccache'] if missing else [])
-        result = self.run_bash(REPO, mocks + setup, MISSING_TOOLS='ccache', PACKAGE_EXIT='7')
-        self.assertEqual(result.returncode, 7)
-        self.assertNotIn('Installed fallback', result.stdout)
+                self.assertEqual(calls, ['sudo apt-get update', 'sudo env NEEDRESTART_SUSPEND=1 apt-get install -y clang lld ninja-build ccache'] if missing else [])
+        for failure in ('UPDATE_EXIT', 'PACKAGE_EXIT'):
+            result = self.run_bash(REPO, mocks + setup, MISSING_TOOLS='ccache', **{failure: '7'})
+            self.assertEqual(result.returncode, 7)
+            self.assertNotIn('Installed fallback', result.stdout)
 
     def replay_diagnostics(self, job, event='push', sanitizer_error='0'):
         step = next(step for step in self.jobs[job]['steps'] if step.get('name') == BUILD_STEPS[job])

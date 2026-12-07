@@ -44,8 +44,7 @@ def assert_apt_archives(workflow):
         assert len(caches) == 1, f'{job_id} must restore its package cache once'
         cache, = caches
         group = 'build' if job_id.startswith('build-') else 'test'
-        version = 3 if group == 'build' else 2
-        assert cache['with'] == {'path': f'{archive_dir}/*.deb', 'key': f'apt-{group}-ubuntu-24.04-v{version}'}
+        assert cache['with'] == {'path': f'{archive_dir}/*.deb', 'key': f'apt-{group}-ubuntu-24.04-v3'}
         action = 'actions/cache@v5' if job_id in writers else 'actions/cache/restore@v5'
         assert cache['uses'] == action, f'{job_id} must keep one cache writer per package set'
         install = next(step for step in steps if step.get('name', '').startswith('Install '))
@@ -54,7 +53,12 @@ def assert_apt_archives(workflow):
         script = install['run']
         assert 'install -d -m 755 "$APT_ARCHIVES"' in script
         assert 'sudo apt-get update -qq' in script
-        assert 'Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true' in script
+        assert (
+            'sudo env NEEDRESTART_SUSPEND=1 apt-get '
+            '-o Dir::Cache::archives="$APT_ARCHIVES" -o APT::Keep-Downloaded-Packages=true'
+        ) in script, f'{job_id} must suspend restart scanning only during installation'
+        if group == 'test':
+            assert 'install -y -qq --no-install-recommends libnuma1 ffmpeg' in script
         assert not any(step.get('name') in {'Pre-populate apt cache', 'Prepare apt cache'} for step in steps)
 
 

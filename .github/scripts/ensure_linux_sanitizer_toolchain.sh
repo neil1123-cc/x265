@@ -17,6 +17,6 @@ ensure_linux_sanitizer_toolchain() {
   fi
 
   sudo apt-get update
-  sudo apt-get install -y clang lld ninja-build ccache
+  sudo env NEEDRESTART_SUSPEND=1 apt-get install -y clang lld ninja-build ccache
   echo "Installed fallback Linux sanitizer toolchain: ${missing[*]}"
 }
