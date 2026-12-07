@@ -18,8 +18,9 @@ env:
   X265_RELEASE_VERSION: ${{ inputs.release_version }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'push' && (github.event.deleted || !github.event.created)) && github.run_id || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'push' && (github.event.deleted || !github.event.created)) && github.run_id || github.ref }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   validate-guardrails:

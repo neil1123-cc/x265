@@ -5248,11 +5248,11 @@ def validate_required_snippets(repo_root, bash):
     if workflow_on(build_profiling, build_profiling_path).get('push') != {'tags': ['**']}:
         fail('Build Profiling push trigger must cover tags only', build_profiling_path)
     profiling_concurrency = build_profiling.get('concurrency')
-    expected_group = '${{ github.workflow }}-${{ (' + PROFILING_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}'
+    expected_group = '${{ github.workflow }}-${{ github.event_name }}-${{ (' + PROFILING_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}'
     if not isinstance(profiling_concurrency, dict) or profiling_concurrency.get('group') != expected_group:
-        fail('Build Profiling concurrency must isolate skipped pushes and serialize other events by workflow/ref', build_profiling_path)
-    if profiling_concurrency.get('cancel-in-progress') is not True:
-        fail('Build Profiling concurrency must cancel in-progress runs in the same group', build_profiling_path)
+        fail('Build Profiling concurrency must isolate skipped pushes and serialize by workflow/event/ref', build_profiling_path)
+    if profiling_concurrency.get('cancel-in-progress') is not False or profiling_concurrency.get('queue') != 'max':
+        fail('Build Profiling concurrency must queue runs without canceling in-progress runs', build_profiling_path)
     profiling_build = jobs.get('build', {})
     if profiling_build.get('needs') != 'validate-guardrails' or profiling_build.get('if') is not None:
         fail('Build Profiling build job must need validate-guardrails and inherit its gate', build_profiling_path)
@@ -6065,9 +6065,12 @@ def validate_build_workflow_concurrency(repo_root):
     concurrency = parsed.get('concurrency')
     if not isinstance(concurrency, dict):
         fail('Build workflow must declare concurrency', path)
-    expected_group = '${{ github.workflow }}-${{ (' + BUILD_SKIP_PUSH_EVENT + ') && github.run_id || github.ref }}'
+    expected_group = (
+        "${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' || ("
+        + BUILD_SKIP_PUSH_EVENT + ')) && github.run_id || github.ref }}'
+    )
     if concurrency.get('group') != expected_group:
-        fail('Build workflow concurrency must isolate skipped pushes and serialize other events by workflow/ref', path)
+        fail('Build workflow concurrency must isolate manual runs and skipped pushes by run ID', path)
     expected_cancel = "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}"
     if concurrency.get('cancel-in-progress') != expected_cancel:
         fail('Build workflow concurrency must cancel in-progress runs only for PR and non-tag push events', path)
