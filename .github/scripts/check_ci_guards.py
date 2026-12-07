@@ -5981,9 +5981,11 @@ def validate_warning_scan_dependencies(repo_root):
         fail('C++20 warning scan dependency setup must enable obuparse only for manual/tag full scans', build_path)
     if with_values.get('use-lsmash') != full_scan_toggle:
         fail('C++20 warning scan dependency setup must enable L-SMASH only for manual/tag full scans', build_path)
-    ffmpeg_configure = with_values.get('ffmpeg-configure')
+    if with_values.get('ffmpeg-configure') != '${{ env.FFMPEG_LIBRARY_CONFIGURE }}':
+        fail('C++20 warning scan dependency setup must use the shared library-only FFmpeg config', build_path)
+    ffmpeg_configure = parsed.get('env', {}).get('FFMPEG_LIBRARY_CONFIGURE')
     if not isinstance(ffmpeg_configure, str):
-        fail('C++20 warning scan dependency setup must provide ffmpeg-configure', build_path)
+        fail('Build workflow must define the library-only FFmpeg config', build_path)
     for required in (
         '--enable-avformat',
         '--enable-avcodec',
@@ -6005,6 +6007,7 @@ def validate_warning_scan_dependencies(repo_root):
         '--enable-parser=h264,hevc',
         '--enable-encoder=wrapped_avframe,ffv1,rawvideo',
         '--enable-muxer=matroska,rawvideo,yuv4mpegpipe',
+        '--enable-muxer=matroska,yuv4mpegpipe',
         '--enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc',
     ):
         if forbidden in ffmpeg_configure:
@@ -6137,15 +6140,15 @@ def validate_build_matrix_scope(repo_root):
     if target_cpu != expected:
         fail('Build workflow job build must use representative push CPU matrix and full tag/workflow_dispatch matrix', path)
 
-    dependencies = workflow_step(parsed, path, 'build', 'Setup Shared Dependencies (Build Only)')
-    if dependencies.get('id') != 'build-only-deps':
-        fail('Build-only dependencies must expose their outcome to the grouped CPU builds', path)
+    dependencies = workflow_step(parsed, path, 'build', 'Setup Shared Dependencies')
+    if dependencies.get('id') != 'shared-deps':
+        fail('Shared dependencies must expose their outcome to the grouped CPU builds', path)
     primary = workflow_step(parsed, path, 'build', 'Build ${{ matrix.target_cpu }}')
     secondary = workflow_step(parsed, path, 'build', 'Build znver4')
     verify = workflow_step(parsed, path, 'build', 'Verify both grouped CPU builds')
     grouped_gate = (
         "${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' "
-        "&& matrix.target_cpu == 'haswell' && steps.build-only-deps.outcome == 'success' }}"
+        "&& matrix.target_cpu == 'haswell' && steps.shared-deps.outcome == 'success' }}"
     )
     isolated = "env.CI_FULL_EVENT == 'false' && (matrix.target_cpu == 'haswell' || matrix.target_cpu == 'znver4')"
     primary_root = "${{ " + isolated + " && format('build/{0}', matrix.target_cpu) || 'build' }}"
@@ -6431,22 +6434,26 @@ def validate_windows_dependency_smoke_scope(repo_root):
     build_path = repo_root / BUILD_WORKFLOW
     parsed = load_yaml(repo_root, BUILD_WORKFLOW)
 
-    warning_scan_setup_step = workflow_step(parsed, build_path, 'cxx20-warning-scan', 'Setup Shared Dependencies')
-    warning_scan_with_values = warning_scan_setup_step.get('with')
-    if not isinstance(warning_scan_with_values, dict):
-        fail('C++20 warning scan Setup Shared Dependencies step is missing with inputs', build_path)
+    setup = workflow_step(parsed, build_path, 'build', 'Setup Shared Dependencies')
+    if (setup.get('uses') != './x265/.github/actions/setup-windows-deps'
+            or setup.get('if') is not None or setup.get('continue-on-error')):
+        fail('Build workflow must prepare shared dependencies for every CPU', build_path)
+    runtime_cpu = "matrix.target_cpu == 'x86-64'"
+    dependency_inputs = {
+        'ffmpeg-cache-suffix': "${{ " + runtime_cpu + " && 'lavf-cli-v6-clang' || 'lavf-v4-clang' }}",
+        'ffmpeg-configure': '${{ ' + runtime_cpu + ' && env.FFMPEG_RUNTIME_CONFIGURE || env.FFMPEG_LIBRARY_CONFIGURE }}',
+        'use-gop-muxer': "${{ " + runtime_cpu + " && 'true' || 'false' }}",
+        'extra-msys2-packages': '',
+    }
+    for dependency in ('mimalloc', 'obuparse', 'lsmash'):
+        dependency_inputs[f'use-{dependency}'] = "${{ " + runtime_cpu + " && 'true' || env.CI_FULL_EVENT }}"
+    if setup.get('with') != dependency_inputs:
+        fail('Build workflow Setup Shared Dependencies must use the planned FFmpeg config, cache suffix and dependency toggles', build_path)
 
-    runtime_setup_step = workflow_step(parsed, build_path, 'build', 'Setup Shared Dependencies (Runtime Smokes)')
-    runtime_with_values = runtime_setup_step.get('with')
-    if not isinstance(runtime_with_values, dict):
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) step is missing with inputs', build_path)
-    if runtime_with_values.get('ffmpeg-cache-suffix') == warning_scan_with_values.get('ffmpeg-cache-suffix'):
-        fail('Build workflow runtime-smoke FFmpeg cache suffix must differ from warning-scan library-only cache suffix', build_path)
-    if runtime_with_values.get('ffmpeg-cache-suffix') != 'lavf-cli-v6-clang':
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must pin ffmpeg-cache-suffix=lavf-cli-v6-clang', build_path)
-    ffmpeg_configure = runtime_with_values.get('ffmpeg-configure')
+    ffmpeg_configure = parsed.get('env', {}).get('FFMPEG_RUNTIME_CONFIGURE')
     if not isinstance(ffmpeg_configure, str):
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must provide ffmpeg-configure', build_path)
+        fail('Build workflow must define the runtime-smoke FFmpeg config', build_path)
+    configure_options = shell_active_logical_lines(ffmpeg_configure)
     for required in (
         '--enable-ffmpeg',
         '--enable-ffprobe',
@@ -6459,83 +6466,16 @@ def validate_windows_dependency_smoke_scope(repo_root):
         '--enable-encoder=wrapped_avframe,ffv1,rawvideo',
         '--enable-muxer=matroska,rawvideo,yuv4mpegpipe,null',
     ):
-        if not any(required in line.split() for line in shell_active_logical_lines(ffmpeg_configure)):
+        if not any(required in line.split() for line in configure_options):
             fail(f'Build workflow runtime-smoke FFmpeg config must enable dependency: {required}', build_path)
-    if runtime_with_values.get('use-gop-muxer') != 'true':
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must enable GOP muxer', build_path)
-    if runtime_with_values.get('use-mimalloc') != 'true':
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must keep mimalloc enabled', build_path)
-    if runtime_with_values.get('use-obuparse') != 'true':
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must keep obuparse enabled', build_path)
-    if runtime_with_values.get('use-lsmash') != 'true':
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must keep L-SMASH enabled', build_path)
-    expected_packages = ''
-    if runtime_with_values.get('extra-msys2-packages') != expected_packages:
-        fail('Build workflow Setup Shared Dependencies (Runtime Smokes) must not preinstall extra MSYS2 packages', build_path)
 
-    build_only_setup_step = workflow_step(parsed, build_path, 'build', 'Setup Shared Dependencies (Build Only)')
-    build_only_with_values = build_only_setup_step.get('with')
-    if not isinstance(build_only_with_values, dict):
-        fail('Build workflow Setup Shared Dependencies (Build Only) step is missing with inputs', build_path)
-    if build_only_with_values.get('ffmpeg-cache-suffix') != warning_scan_with_values.get('ffmpeg-cache-suffix'):
-        fail('Build workflow build-only FFmpeg cache suffix must reuse warning-scan library-only cache suffix', build_path)
-    if build_only_with_values.get('ffmpeg-cache-suffix') != 'lavf-v4-clang':
-        fail('Build workflow Setup Shared Dependencies (Build Only) must pin ffmpeg-cache-suffix=lavf-v4-clang', build_path)
-    build_only_ffmpeg_configure = build_only_with_values.get('ffmpeg-configure')
-    if not isinstance(build_only_ffmpeg_configure, str):
-        fail('Build workflow Setup Shared Dependencies (Build Only) must provide ffmpeg-configure', build_path)
-    for required in (
-        '--enable-avformat',
-        '--enable-avcodec',
-        '--enable-avutil',
-        '--enable-swscale',
-        '--enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf',
-        '--enable-protocol=file',
+    for step_name, command in (
+        ('MP4 Smokes (All CLI)', 'bash x265/.github/scripts/mp4_smoke_suite.sh all'),
+        ('MP4 Regression Test (10-bit)', 'build/10b/test/Mp4Test.exe'),
     ):
-        if required not in build_only_ffmpeg_configure:
-            fail(f'Build workflow build-only FFmpeg config must enable compile dependency: {required}', build_path)
-    for forbidden in (
-        '--enable-ffmpeg',
-        '--enable-ffprobe',
-        '--enable-avdevice',
-        '--enable-avfilter',
-        '--enable-indev=lavfi',
-        '--enable-filter=testsrc2',
-        '--enable-parser=h264,hevc',
-        '--enable-encoder=wrapped_avframe,ffv1,rawvideo',
-        '--enable-muxer=matroska,yuv4mpegpipe',
-        '--enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc',
-    ):
-        if forbidden in build_only_ffmpeg_configure:
-            fail(f'Build workflow build-only FFmpeg config must stay lightweight and omit: {forbidden}', build_path)
-    if build_only_with_values.get('use-gop-muxer') != 'false':
-        fail('Build workflow Setup Shared Dependencies (Build Only) must disable GOP muxer', build_path)
-    full_deps_toggle = '${{ env.CI_FULL_EVENT }}'
-    if build_only_with_values.get('use-mimalloc') != full_deps_toggle:
-        fail('Build workflow Setup Shared Dependencies (Build Only) must enable mimalloc only for workflow_dispatch/tag full builds', build_path)
-    if build_only_with_values.get('use-obuparse') != full_deps_toggle:
-        fail('Build workflow Setup Shared Dependencies (Build Only) must enable obuparse only for workflow_dispatch/tag full builds', build_path)
-    if build_only_with_values.get('use-lsmash') != full_deps_toggle:
-        fail('Build workflow Setup Shared Dependencies (Build Only) must enable L-SMASH only for workflow_dispatch/tag full builds', build_path)
-    expected_packages = ''
-    if build_only_with_values.get('extra-msys2-packages') != expected_packages:
-        fail('Build workflow Setup Shared Dependencies (Build Only) must not preinstall extra MSYS2 packages', build_path)
-
-    smoke_step = workflow_step(parsed, build_path, 'build', 'Smoke Test L-SMASH')
-    if smoke_step.get('if') != "matrix.target_cpu == 'x86-64'":
-        fail('Build workflow Smoke Test L-SMASH must run only for the x86-64 representative build', build_path)
-
-    active_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Smoke Test L-SMASH'))
-    for required in (
-        'nm /usr/local/lib/liblsmash.a 2>/dev/null | grep -E "lsmash_create_root|lsmash_destroy_root" | head -5',
-        '/tmp/lsmash_smoke.exe',
-        'if ! /tmp/mp4_smoke.exe; then',
-        'pacman -S --needed --noconfirm mingw-w64-clang-x86_64-lldb',
-        'lldb -b -s /tmp/mp4_smoke_lldb.cmd /tmp/mp4_smoke.exe || true',
-        'exit 1',
-        'test -s smoke.mp4',
-    ):
-        require_active_line_contains(active_lines, required, build_path, f'Build workflow Smoke Test L-SMASH must include: {required}')
+        step = workflow_step(parsed, build_path, 'build', step_name)
+        if step.get('if') != runtime_cpu or step.get('run') != command or step.get('continue-on-error'):
+            fail(f'Build workflow must run {step_name} on x86-64 and report failures', build_path)
     print('Windows dependency smoke scope validated')
 
 

@@ -80,7 +80,7 @@ class WindowsCpuGroupingTest(unittest.TestCase):
     def grouped_step_runs(self, step, mode='daily-grouped', cpu='haswell', deps='success', cancelled=False):
         return evaluate(EXPRESSION.fullmatch(step['if'])[1], {
             'needs.validate-deps-cache-suffix.outputs.build-mode': mode,
-            'matrix.target_cpu': cpu, 'steps.build-only-deps.outcome': deps, 'cancelled()': cancelled,
+            'matrix.target_cpu': cpu, 'steps.shared-deps.outcome': deps, 'cancelled()': cancelled,
         })
 
     def cpu_inputs(self, step, full_event='false', cpu='haswell'):
@@ -107,8 +107,10 @@ class WindowsCpuGroupingTest(unittest.TestCase):
         self.assertFalse(self.grouped_step_runs(self.secondary, mode='daily'))
         self.assertFalse(self.grouped_step_runs(self.secondary, mode='full'))
         self.assertFalse(self.grouped_step_runs(self.secondary, cpu='alderlake'))
-        self.assertFalse(self.grouped_step_runs(self.secondary, deps='failure'))
-        self.assertFalse(self.grouped_step_runs(self.secondary, cancelled=True))
+        for step in (self.secondary, self.verify):
+            self.assertFalse(self.grouped_step_runs(step, deps='failure'))
+            self.assertFalse(self.grouped_step_runs(step, deps='skipped'))
+            self.assertFalse(self.grouped_step_runs(step, cancelled=True))
 
     def test_znver4_builds_when_haswell_compile_fails(self):
         with tempfile.TemporaryDirectory() as temporary:

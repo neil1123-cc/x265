@@ -6,6 +6,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from check_ci_guards_helpers import load_yaml
+from test_check_workflow_concurrency import EXPRESSION, evaluate
 from windows_deps_cache_keys import dependency_cache_keys
 
 
@@ -62,6 +64,32 @@ class WindowsDependencyCacheKeyTests(unittest.TestCase):
     def test_ffmpeg_configure_in_same_suffix_changes_only_ffmpeg(self):
         self.inputs['ffmpeg-configure'] += './configure --enable-ffprobe\n'
         self.assert_changed_keys('ffmpeg')
+
+    def test_build_and_warning_scan_share_the_library_only_ffmpeg_cache(self):
+        repo = ACTION_PATH.parents[2]
+        workflow = load_yaml(repo, Path('.github/workflows/build.yml'))
+        defaults = {**self.inputs, 'use-gop-muxer': 'false'}
+
+        def dependency_keys(job, cpu, full):
+            context = {f'env.{key}': value for key, value in workflow['env'].items()}
+            context.update({'matrix.target_cpu': cpu, 'env.CI_FULL_EVENT': full})
+            steps = workflow['jobs'][job]['steps']
+            setup = next(step for step in steps if step.get('name') == 'Setup Shared Dependencies')
+            inputs = defaults.copy()
+            for name, value in setup['with'].items():
+                expression = EXPRESSION.fullmatch(value)
+                inputs[name] = evaluate(expression[1], context) if expression else value
+            return dependency_cache_keys(inputs, self.workspace, self.action)
+
+        runtime = dependency_keys('build', 'x86-64', 'false')
+        self.assertEqual(runtime, dependency_keys('build', 'x86-64', 'true'))
+        self.assertEqual(set(runtime), {'ffmpeg', 'obuparse', 'lsmash', 'gop-muxer'})
+        self.assertEqual(dependency_keys('cxx20-warning-scan', 'x86-64', 'false'), {})
+        library = dependency_keys('build', 'haswell', 'true')
+        self.assertEqual(set(library), {'ffmpeg', 'obuparse', 'lsmash'})
+        self.assertEqual(library, dependency_keys('cxx20-warning-scan', 'x86-64', 'true'))
+        self.assertEqual({'ffmpeg': library['ffmpeg']}, dependency_keys('build', 'haswell', 'false'))
+        self.assertNotEqual(library['ffmpeg'], runtime['ffmpeg'])
 
     def test_patch_bytes_change_keys_along_the_dependency_chain(self):
         for patch, expected in (

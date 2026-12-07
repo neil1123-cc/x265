@@ -42,6 +42,28 @@ permissions:
 
 env:
   X265_RELEASE_VERSION: ${{ inputs.release_version }}
+  FFMPEG_LIBRARY_CONFIGURE: |
+    ./configure --prefix=/usr/local --enable-gpl \
+      --disable-runtime-cpudetect --disable-all --disable-autodetect \
+      --disable-everything --disable-network \
+      --enable-avformat --enable-avcodec --enable-avutil --enable-swscale \
+      --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf \
+      --enable-decoder=h264,hevc,ffv1,ffvhuff,huffyuv,rawvideo,wrapped_avframe,aac,ac3,mp3 \
+      --enable-protocol=file \
+      --cc=cc --cxx=c++ --cpu=x86-64
+  FFMPEG_RUNTIME_CONFIGURE: |
+    ./configure --prefix=/usr/local --enable-gpl \
+      --disable-runtime-cpudetect --disable-all --disable-autodetect \
+      --disable-everything --disable-network \
+      --enable-ffmpeg --enable-ffprobe --enable-avdevice --enable-avfilter \
+      --enable-indev=lavfi --enable-filter=testsrc2,scale \
+      --enable-avformat --enable-avcodec --enable-avutil --enable-swscale \
+      --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc \
+      --enable-decoder=h264,hevc,ffv1,ffvhuff,huffyuv,rawvideo,wrapped_avframe,aac,ac3,mp3 \
+      --enable-parser=h264,hevc \
+      --enable-encoder=wrapped_avframe,ffv1,rawvideo --enable-muxer=matroska,rawvideo,yuv4mpegpipe,null \
+      --enable-protocol=file \
+      --cc=cc --cxx=c++ --cpu=x86-64
 
 concurrency:
   # Give manual runs and skipped pushes their own groups so they never replace pending runs for the ref.
@@ -173,15 +195,7 @@ jobs:
         with:
           ffmpeg-cache-suffix: lavf-v4-clang
           use-ffmpeg: ${{ env.CI_FULL_EVENT }}
-          ffmpeg-configure: |
-            ./configure --prefix=/usr/local --enable-gpl \
-              --disable-runtime-cpudetect --disable-all --disable-autodetect \
-              --disable-everything --disable-network \
-              --enable-avformat --enable-avcodec --enable-avutil --enable-swscale \
-              --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf \
-              --enable-decoder=h264,hevc,ffv1,ffvhuff,huffyuv,rawvideo,wrapped_avframe,aac,ac3,mp3 \
-              --enable-protocol=file \
-              --cc=cc --cxx=c++ --cpu=x86-64
+          ffmpeg-configure: ${{ env.FFMPEG_LIBRARY_CONFIGURE }}
           use-mimalloc: 'false'
           use-obuparse: ${{ env.CI_FULL_EVENT }}
           use-lsmash: ${{ env.CI_FULL_EVENT }}
@@ -1099,173 +1113,17 @@ jobs:
             .github
             source
 
-      - name: Setup Shared Dependencies (Runtime Smokes)
-        if: matrix.target_cpu == 'x86-64'
+      - name: Setup Shared Dependencies
+        id: shared-deps
         uses: ./x265/.github/actions/setup-windows-deps
         with:
-          ffmpeg-cache-suffix: lavf-cli-v6-clang
-          ffmpeg-configure: |
-            ./configure --prefix=/usr/local --enable-gpl \
-              --disable-runtime-cpudetect --disable-all --disable-autodetect \
-              --disable-everything --disable-network \
-              --enable-ffmpeg --enable-ffprobe --enable-avdevice --enable-avfilter \
-              --enable-indev=lavfi --enable-filter=testsrc2,scale \
-              --enable-avformat --enable-avcodec --enable-avutil --enable-swscale \
-              --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf,yuv4mpegpipe,hevc \
-              --enable-decoder=h264,hevc,ffv1,ffvhuff,huffyuv,rawvideo,wrapped_avframe,aac,ac3,mp3 \
-              --enable-parser=h264,hevc \
-              --enable-encoder=wrapped_avframe,ffv1,rawvideo --enable-muxer=matroska,rawvideo,yuv4mpegpipe,null \
-              --enable-protocol=file \
-              --cc=cc --cxx=c++ --cpu=x86-64
-          use-mimalloc: 'true'
-          use-obuparse: 'true'
-          use-lsmash: 'true'
-          use-gop-muxer: 'true'
+          ffmpeg-cache-suffix: ${{ matrix.target_cpu == 'x86-64' && 'lavf-cli-v6-clang' || 'lavf-v4-clang' }}
+          ffmpeg-configure: ${{ matrix.target_cpu == 'x86-64' && env.FFMPEG_RUNTIME_CONFIGURE || env.FFMPEG_LIBRARY_CONFIGURE }}
+          use-mimalloc: ${{ matrix.target_cpu == 'x86-64' && 'true' || env.CI_FULL_EVENT }}
+          use-obuparse: ${{ matrix.target_cpu == 'x86-64' && 'true' || env.CI_FULL_EVENT }}
+          use-lsmash: ${{ matrix.target_cpu == 'x86-64' && 'true' || env.CI_FULL_EVENT }}
+          use-gop-muxer: ${{ matrix.target_cpu == 'x86-64' && 'true' || 'false' }}
           extra-msys2-packages: ''
-
-      - name: Setup Shared Dependencies (Build Only)
-        id: build-only-deps
-        if: matrix.target_cpu != 'x86-64'
-        uses: ./x265/.github/actions/setup-windows-deps
-        with:
-          ffmpeg-cache-suffix: lavf-v4-clang
-          ffmpeg-configure: |
-            ./configure --prefix=/usr/local --enable-gpl \
-              --disable-runtime-cpudetect --disable-all --disable-autodetect \
-              --disable-everything --disable-network \
-              --enable-avformat --enable-avcodec --enable-avutil --enable-swscale \
-              --enable-demuxer=mov,matroska,mpegts,avi,mpegvideo,m4v,mpeg,ogg,asf \
-              --enable-decoder=h264,hevc,ffv1,ffvhuff,huffyuv,rawvideo,wrapped_avframe,aac,ac3,mp3 \
-              --enable-protocol=file \
-              --cc=cc --cxx=c++ --cpu=x86-64
-          use-mimalloc: ${{ env.CI_FULL_EVENT }}
-          use-obuparse: ${{ env.CI_FULL_EVENT }}
-          use-lsmash: ${{ env.CI_FULL_EVENT }}
-          use-gop-muxer: 'false'
-          extra-msys2-packages: ''
-
-      - name: Smoke Test L-SMASH
-        if: matrix.target_cpu == 'x86-64'
-        env:
-          MSYSTEM: CLANG64
-        shell: msys2 {0}
-        run: |
-          set -ex
-          export PATH="/clang64/bin:/usr/bin"
-          echo "=== Step 1: Check library files ==="
-          ls -la /usr/local/lib/liblsmash.a /usr/local/lib/libobuparse.a 2>&1
-          echo "=== Step 2: Check symbols in liblsmash ==="
-          nm /usr/local/lib/liblsmash.a 2>/dev/null | grep -E "lsmash_create_root|lsmash_destroy_root" | head -5
-          echo "=== Step 3: Check obp symbols in liblsmash (verifies obuparse linkage) ==="
-          nm /usr/local/lib/liblsmash.a 2>/dev/null | grep " obp_" | head -10
-          echo "=== Step 4: Compile smoke test ==="
-          cat > /tmp/lsmash_smoke.c << 'SMOKE'
-          #include <stdio.h>
-          #include <lsmash.h>
-          int main(void) {
-              printf("Creating root...\n");
-              lsmash_root_t *root = lsmash_create_root();
-              if (!root) { printf("FAIL: lsmash_create_root returned NULL\n"); return 1; }
-              printf("OK: lsmash_create_root succeeded %p\n", (void*)root);
-              printf("Destroying root...\n");
-              lsmash_destroy_root(root);
-              printf("OK: lsmash_destroy_root succeeded\n");
-              return 0;
-          }
-          SMOKE
-          echo "=== Step 5: Compile smoke test (no ASAN - runtime unavailable in clang64) ==="
-          clang -g -I/usr/local/include -L/usr/local/lib /tmp/lsmash_smoke.c /usr/local/lib/liblsmash.a /usr/local/lib/libobuparse.a -lm -o /tmp/lsmash_smoke.exe
-          cat > /tmp/mp4_smoke.c << 'MP4SMOKE'
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <lsmash.h>
-          int main(void) {
-              printf("Creating root...\n");
-              lsmash_root_t *root = lsmash_create_root();
-              if (!root) { printf("FAIL: lsmash_create_root\n"); return 1; }
-              printf("OK: root %p\n", (void*)root);
-
-              lsmash_file_parameters_t params = {0};
-              printf("Opening file...\n");
-              if (lsmash_open_file("./smoke.mp4", 0, &params) < 0) {
-                  printf("FAIL: lsmash_open_file\n"); lsmash_destroy_root(root); return 1; }
-              printf("Setting file...\n");
-              if (!lsmash_set_file(root, &params)) {
-                  printf("FAIL: lsmash_set_file\n"); lsmash_destroy_root(root); return 1; }
-
-              printf("Creating track...\n");
-              uint32_t track = lsmash_create_track(root, ISOM_MEDIA_HANDLER_TYPE_VIDEO_TRACK);
-              if (!track) { printf("FAIL: lsmash_create_track\n"); lsmash_destroy_root(root); return 1; }
-              printf("OK: track %u\n", track);
-
-              lsmash_media_parameters_t media_params;
-              lsmash_initialize_media_parameters(&media_params);
-              media_params.timescale = 24;
-              if (lsmash_set_media_parameters(root, track, &media_params) < 0) {
-                  printf("FAIL: lsmash_set_media_parameters\n"); lsmash_destroy_root(root); return 1; }
-
-              lsmash_video_summary_t *summary = (lsmash_video_summary_t*)lsmash_create_summary(LSMASH_SUMMARY_TYPE_VIDEO);
-              if (!summary) { printf("FAIL: lsmash_create_summary\n"); lsmash_destroy_root(root); return 1; }
-              summary->sample_type = ISOM_CODEC_TYPE_HVC1_VIDEO;
-              summary->width = 128;
-              summary->height = 72;
-
-              printf("Adding sample entry...\n");
-              uint32_t sampleEntry = lsmash_add_sample_entry(root, track, (lsmash_summary_t*)summary);
-              if (!sampleEntry) { printf("FAIL: lsmash_add_sample_entry\n"); lsmash_destroy_root(root); return 1; }
-              printf("OK: sampleEntry %u\n", sampleEntry);
-
-              // Create a minimal fake HEVC NAL unit (5 bytes: start code + slice)
-              unsigned char fake_nal[5] = {0x00, 0x00, 0x00, 0x01, 0x41};
-              lsmash_sample_t *sample = lsmash_create_sample(16);
-              if (!sample) { printf("FAIL: lsmash_create_sample\n"); lsmash_destroy_root(root); return 1; }
-              memset(sample->data, 0, 16);
-              memcpy(sample->data, fake_nal, 5);
-              sample->length = 16;
-              sample->dts = 0;
-              sample->cts = 0;
-              sample->prop.ra_flags = ISOM_SAMPLE_RANDOM_ACCESS_FLAG_SYNC;
-              sample->index = sampleEntry;
-
-              printf("Appending sample (track=%u)...\n", track);
-              if (lsmash_append_sample(root, track, sample)) {
-                  printf("FAIL: lsmash_append_sample\n"); lsmash_delete_sample(sample); lsmash_destroy_root(root); return 1; }
-              printf("OK: sample appended\n");
-              sample = NULL;
-
-              printf("Finishing movie...\n");
-              lsmash_finish_movie(root, NULL);
-              printf("Closing file...\n");
-              lsmash_close_file(&params);
-              lsmash_destroy_root(root);
-              printf("OK: complete MP4 write smoke passed\n");
-              return 0;
-          }
-          MP4SMOKE
-          echo "=== Step 6: Run root smoke ==="
-          /tmp/lsmash_smoke.exe
-          echo "=== Step 7: MP4 creation smoke (tests lsmash+obuparse ABI) ==="
-          clang -g -I/usr/local/include -L/usr/local/lib /tmp/mp4_smoke.c /usr/local/lib/liblsmash.a /usr/local/lib/libobuparse.a -lm -o /tmp/mp4_smoke.exe
-          cat > /tmp/mp4_smoke_lldb.cmd <<'LLDB'
-          run
-          process status
-          thread list
-          thread backtrace all
-          bt full
-          frame info
-          register read
-          disassemble --pc
-          image list
-          quit
-          LLDB
-          if ! /tmp/mp4_smoke.exe; then
-            pacman -S --needed --noconfirm mingw-w64-clang-x86_64-lldb
-            lldb -b -s /tmp/mp4_smoke_lldb.cmd /tmp/mp4_smoke.exe || true
-            exit 1
-          fi
-          test -s smoke.mp4
-          echo "L-SMASH smoke: PASS"
 
       - name: Build ${{ matrix.target_cpu }}
         id: primary-cpu
@@ -1277,7 +1135,7 @@ jobs:
 
       - name: Build znver4
         id: secondary-cpu
-        if: ${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' && matrix.target_cpu == 'haswell' && steps.build-only-deps.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' && matrix.target_cpu == 'haswell' && steps.shared-deps.outcome == 'success' }}
         uses: ./x265/.github/actions/build-x265-windows
         with:
           target-cpu: znver4
@@ -1285,7 +1143,7 @@ jobs:
           isolate-compiler-cache: 'true'
 
       - name: Verify both grouped CPU builds
-        if: ${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' && matrix.target_cpu == 'haswell' && steps.build-only-deps.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' && matrix.target_cpu == 'haswell' && steps.shared-deps.outcome == 'success' }}
         run: |
           set -euo pipefail
           test -s build/haswell/all/x265.exe
