@@ -311,10 +311,41 @@ def bash_check(bash, script_path, source_path, line):
         fail(message, source_path, line)
 
 
+def bash_run_steps(path):
+    parsed = parse_yaml_file(path, yaml_ruby_fallback(path))
+    if path.name == 'action.yml':
+        groups = ((action_steps(parsed, path), 'bash'),)
+    else:
+        def default_shell(scope):
+            return scope.get('defaults', {}).get('run', {}).get('shell')
+
+        groups = []
+        for job in workflow_jobs(parsed, path).values():
+            labels = job.get('runs-on', '')
+            if isinstance(labels, str):
+                labels = [labels]
+            windows = isinstance(labels, list) and any(
+                label == 'windows' or label.startswith('windows-') for label in labels
+            )
+            shell = default_shell(job) or default_shell(parsed) or ('pwsh' if windows else 'bash')
+            groups.append((job.get('steps', ()), shell))
+    for steps, default in groups:
+        for step in steps:
+            script = step.get('run')
+            shell = (step.get('shell') or default).split()[0]
+            if isinstance(script, str) and script.strip() and shell in ('bash', 'sh', 'msys2'):
+                yield script
+
+
 def validate_run_blocks(repo_root, workflow_dir, action_dir, bash):
     blocks = []
     for path in yaml_files(repo_root, workflow_dir, action_dir):
-        blocks.extend(collect_run_blocks(path))
+        lines_by_script = {}
+        for _, line, raw_script in collect_run_blocks(path):
+            lines_by_script.setdefault(' '.join(raw_script.split()), line)
+        for script in dict.fromkeys(bash_run_steps(path)):
+            line = lines_by_script.get(' '.join(script.split()))
+            blocks.append((path, line, script))
     if not blocks:
         fail('no CI run blocks found')
 

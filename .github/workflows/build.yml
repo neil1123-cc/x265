@@ -208,23 +208,13 @@ jobs:
           target-cpu: x86-64
           kind: diagnostics-clang
 
-      - name: Prepare C++20 warning scan helpers
-        run: cp x265/.github/scripts/cxx20_scan_helpers.sh ./cxx20-scan-helpers.sh
-
       - name: Install ZIMG for warning scan
-        run: |
-          if [ "${CI_FULL_EVENT}" = 'true' ]; then
-            pacman -S --needed --noconfirm mingw-w64-clang-x86_64-zimg mingw-w64-clang-x86_64-ffmpeg
-            test -x /clang64/bin/ffmpeg
-            /clang64/bin/ffmpeg -hide_banner -version | head -1
-          else
-            pacman -S --needed --noconfirm mingw-w64-clang-x86_64-zimg
-          fi
+        run: pacman -S --needed --noconfirm mingw-w64-clang-x86_64-zimg
 
       - name: Check GNU++20 downgrade guardrail
         run: |
           set -euo pipefail
-          source cxx20-scan-helpers.sh
+          source x265/.github/scripts/cxx20_scan_helpers.sh
           configure_cxx20_scan x265/source build/cxx20-downgrade-guard \
             -DCMAKE_CXX_STANDARD=17 \
             -DENABLE_CLI=OFF \
@@ -239,7 +229,7 @@ jobs:
           PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
         run: |
           set -euo pipefail
-          source cxx20-scan-helpers.sh
+          source x265/.github/scripts/cxx20_scan_helpers.sh
           wait_for_jobs() {
             local status=0
             local pid
@@ -429,11 +419,11 @@ jobs:
               "$warning_scan_shared_deps_pid" \
               "$warning_scan_shared_deps_asm_pid"
 
-            test -x /clang64/bin/ffmpeg
-            /clang64/bin/ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=128x72:rate=24 -frames:v 4 -pix_fmt yuv420p build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4
-            test -s build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4
-            build/cxx20-warning-scan-shared-deps-asm/x265.exe build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv
+            # Fixture: ffmpeg 8.1 -f lavfi -i testsrc2=size=128x72:rate=24 -frames:v 4 -pix_fmt yuv420p -c:v libx264 warning-scan.mp4
+            test -s x265/.github/scripts/fixtures/warning-scan.mp4
+            build/cxx20-warning-scan-shared-deps-asm/x265.exe x265/.github/scripts/fixtures/warning-scan.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv 2>&1 | tee build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps.log
             test -s build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv
+            grep -Fq 'encoded 4 frames' build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps.log
           fi
 
 
@@ -443,7 +433,7 @@ jobs:
           PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
         run: |
           set -euo pipefail
-          source cxx20-scan-helpers.sh
+          source x265/.github/scripts/cxx20_scan_helpers.sh
           wait_for_jobs() {
             local status=0
             local pid
@@ -590,7 +580,7 @@ jobs:
           PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
         run: |
           set -euo pipefail
-          source cxx20-scan-helpers.sh
+          source x265/.github/scripts/cxx20_scan_helpers.sh
           wait_for_jobs() {
             local status=0
             local pid
@@ -698,6 +688,10 @@ jobs:
             .github
             source
 
+      - name: Find runner Python
+        shell: pwsh
+        run: '"X265_RUNNER_PYTHON=$((Get-Command python.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV'
+
       - name: Setup GCC diagnostics
         uses: msys2/setup-msys2@v2
         with:
@@ -709,7 +703,6 @@ jobs:
             mingw-w64-x86_64-ccache
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-python
 
       - name: Cache GCC diagnostics compilation
         id: compiler-cache
@@ -722,8 +715,10 @@ jobs:
       - name: Run GCC C++20 compile command diagnostics
         run: |
           set -euo pipefail
-          export PATH="$PATH:/c/Program Files/Git/cmd"
+          runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")
+          export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"
           test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
+          test "$(command -v python)" -ef "$runner_python"
           source x265/.github/scripts/cxx20_scan_helpers.sh
           wait_for_jobs() {
             local status=0

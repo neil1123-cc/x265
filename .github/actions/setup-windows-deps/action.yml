@@ -123,7 +123,10 @@ runs:
       shell: pwsh
       env:
         X265_WINDOWS_DEPS_INPUTS: ${{ toJSON(inputs) }}
-      run: python -B "$env:GITHUB_ACTION_PATH/../../scripts/windows_deps_cache_keys.py"
+      run: |
+        $runnerPython = (Get-Command python.exe -CommandType Application -TotalCount 1).Source
+        "X265_RUNNER_PYTHON=$runnerPython" >> $env:GITHUB_ENV
+        & $runnerPython -B "$env:GITHUB_ACTION_PATH/../../scripts/windows_deps_cache_keys.py"
 
     - name: Cache FFmpeg
       if: inputs.use-ffmpeg == 'true'
@@ -240,7 +243,6 @@ runs:
           mingw-w64-clang-x86_64-libc++
           mingw-w64-clang-x86_64-libwinpthread
           mingw-w64-clang-x86_64-pkgconf
-          mingw-w64-clang-x86_64-python
           mingw-w64-clang-x86_64-cmake
           mingw-w64-clang-x86_64-ninja
           mingw-w64-clang-x86_64-ccache
@@ -255,12 +257,15 @@ runs:
           CLANG64) ;;
           *) echo "Unexpected MSYSTEM: ${MSYSTEM:-unset}" >&2; exit 1 ;;
         esac
-        # Keep MSYS2's restricted system path while reusing the runner's Git.
+        # Keep MSYS2's restricted system path while reusing the runner's tools.
         test -x '/c/Program Files/Git/cmd/git.exe'
-        export PATH="$PATH:/c/Program Files/Git/cmd"
+        runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")
+        export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"
         test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
-        printf 'MSYS2_PATH_TYPE=inherit\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd\n' "$ORIGINAL_PATH" >> "$GITHUB_ENV"
+        test "$(command -v python)" -ef "$runner_python"
+        printf 'MSYS2_PATH_TYPE=inherit\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd:%s\n' "$ORIGINAL_PATH" "${runner_python%/*}" >> "$GITHUB_ENV"
         '/c/Program Files/Git/cmd/git.exe' --version
+        python --version
         echo "=== Dependency provenance ==="
         echo "ffmpeg=${{ inputs.ffmpeg-ref }} cache=${{ steps.cache-keys.outputs.ffmpeg }} enabled=${{ inputs.use-ffmpeg }}"
         echo "mimalloc=${{ inputs.mimalloc-ref }} enabled=${{ inputs.use-mimalloc }}"

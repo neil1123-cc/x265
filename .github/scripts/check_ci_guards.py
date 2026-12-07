@@ -3612,21 +3612,29 @@ def validate_windows_deps_checkout_scope(repo_root):
     package_names = set(install_packages.split())
     if 'git' in package_names:
         fail('Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', action_path)
-    if 'mingw-w64-clang-x86_64-python' not in package_names:
-        fail('Setup Windows dependencies must install CLANG64 Python for C++20 guard helpers', action_path)
+    if 'mingw-w64-clang-x86_64-python' in package_names:
+        fail('Setup Windows dependencies must reuse runner Python instead of installing CLANG64 Python', action_path)
     if 'p7zip' in package_names:
         fail('Setup Windows dependencies must not install p7zip globally; package steps install it on demand', action_path)
     llvm_tools = 'mingw-w64-clang-x86_64-llvm-tools'
     if llvm_tools not in package_names or 'mingw-w64-clang-x86_64-llvm' in package_names:
         fail('Setup Windows dependencies must install only the CLANG64 LLVM tools package', action_path)
+    cache_keys = step_by_name('Compute dependency cache keys')
+    if cache_keys.get('shell') != 'pwsh' or not {
+        '$runnerPython = (Get-Command python.exe -CommandType Application -TotalCount 1).Source',
+        '"X265_RUNNER_PYTHON=$runnerPython" >> $env:GITHUB_ENV',
+    } <= set(shell_active_logical_lines(cache_keys.get('run', ''))):
+        fail('Setup Windows dependencies must discover one runner Python in PowerShell', action_path)
     provenance = shell_active_logical_lines(action_step_run(parsed, action_path, 'Verify MSYS2 Toolchain'))
     for required in (
         "test -x '/c/Program Files/Git/cmd/git.exe'",
-        'export PATH="$PATH:/c/Program Files/Git/cmd"',
+        'runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")',
+        'export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"',
         'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
-        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd\\n\' "$ORIGINAL_PATH" >> "$GITHUB_ENV"',
+        'test "$(command -v python)" -ef "$runner_python"',
+        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd:%s\\n\' "$ORIGINAL_PATH" "${runner_python%/*}" >> "$GITHUB_ENV"',
     ):
-        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner Git: {required}')
+        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner Git and Python: {required}')
     lsmash_lines = shell_active_logical_lines(action_step_run(parsed, action_path, 'Compile L-SMASH'))
     require_active_line_contains(
         lsmash_lines, 'export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"', action_path,
@@ -4930,23 +4938,23 @@ def validate_warning_scan_full_gate(repo_root):
     )
     require_single_line_in_scope(
         cli_lines,
-        'test -x /clang64/bin/ffmpeg',
+        'test -s x265/.github/scripts/fixtures/warning-scan.mp4',
         wait_gate_start,
         wait_gate_end,
         build,
-        'C++20 warning scan seed MP4 must verify CI-installed /clang64/bin/ffmpeg',
+        'C++20 warning scan must require the fixed MP4 fixture',
     )
     require_single_line_in_scope(
         cli_lines,
-        '/clang64/bin/ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=128x72:rate=24 -frames:v 4 -pix_fmt yuv420p build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4',
+        "grep -Fq 'encoded 4 frames' build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps.log",
         wait_gate_start,
         wait_gate_end,
         build,
-        'C++20 warning scan seed MP4 must be generated with CI-installed /clang64/bin/ffmpeg',
+        'C++20 warning scan must verify four decoded and encoded frames',
     )
     require_single_line_in_scope(
         cli_lines,
-        'build/cxx20-warning-scan-shared-deps-asm/x265.exe build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv',
+        'build/cxx20-warning-scan-shared-deps-asm/x265.exe x265/.github/scripts/fixtures/warning-scan.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv 2>&1 | tee build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps.log',
         wait_gate_start,
         wait_gate_end,
         build,
@@ -6016,12 +6024,8 @@ def validate_warning_scan_dependencies(repo_root):
         build_path,
         'C++20 warning scan must install mingw-w64-clang-x86_64-zimg in a dedicated warning-scan step',
     )
-    require_active_line_contains(
-        install_lines,
-        'mingw-w64-clang-x86_64-ffmpeg',
-        build_path,
-        'C++20 warning scan must install MSYS2 FFmpeg CLI for full-scan seed MP4 generation',
-    )
+    if any('mingw-w64-clang-x86_64-ffmpeg' in line for line in install_lines):
+        fail('C++20 warning scan must use the fixed MP4 fixture without installing an extra FFmpeg CLI', build_path)
     print('C++20 warning scan dependency setup validated')
 
 
@@ -6042,21 +6046,27 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
         'mingw-w64-x86_64-cmake',
         'mingw-w64-x86_64-gcc',
         'mingw-w64-x86_64-ninja',
-        'mingw-w64-x86_64-python',
     ):
         if required not in package_set:
             fail(f'Windows GCC diagnostics setup must install {required}', build_path)
-    for forbidden in ('git', 'make', 'nasm', 'pkgconf'):
+    for forbidden in ('git', 'make', 'nasm', 'pkgconf', 'mingw-w64-x86_64-python'):
         if forbidden in package_set:
             fail(f'Windows GCC diagnostics setup must not install unused MSYS2 package {forbidden}', build_path)
+    find_python = workflow_step(parsed, build_path, 'cxx20-gcc-compile-commands', 'Find runner Python')
+    if find_python.get('shell') != 'pwsh' or find_python.get('run', '').strip() != (
+        '"X265_RUNNER_PYTHON=$((Get-Command python.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV'
+    ):
+        fail('Windows GCC diagnostics must discover one runner Python in PowerShell', build_path)
     diagnostics = shell_active_logical_lines(workflow_step_run(
         parsed, build_path, 'cxx20-gcc-compile-commands', 'Run GCC C++20 compile command diagnostics',
     ))
     for required in (
-        'export PATH="$PATH:/c/Program Files/Git/cmd"',
+        'runner_python=$(cygpath -u "$X265_RUNNER_PYTHON")',
+        'export PATH="$PATH:/c/Program Files/Git/cmd:${runner_python%/*}"',
         'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
+        'test "$(command -v python)" -ef "$runner_python"',
     ):
-        require_active_line_contains(diagnostics, required, build_path, f'Windows GCC diagnostics must use runner Git: {required}')
+        require_active_line_contains(diagnostics, required, build_path, f'Windows GCC diagnostics must use runner Git and Python: {required}')
     print('Windows GCC diagnostics setup validated')
 
 

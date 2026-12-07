@@ -939,6 +939,54 @@ def assert_load_yaml_ruby_fallback_handles_boolean_on_key():
         raise AssertionError(f'unexpected workflow on mapping: {on_block!r}')
 
 
+def assert_run_block_shells(bash):
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        workflow = root / 'workflows' / 'shells.yml'
+        action = root / 'actions' / 'shells' / 'action.yml'
+        workflow.parent.mkdir(parents=True)
+        action.parent.mkdir(parents=True)
+        steps = '''jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          $hostDefault = (Get-Date)
+      - &bash_step
+        run: |
+          if true; then echo OK; fi
+        shell: bash
+  linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: |
+          $jobDefault = (Get-Date)
+      - *bash_step
+'''
+        workflow.write_text(steps, encoding='utf-8')
+        action.write_text('''runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $explicit = (Get-Date)
+    - shell: msys2 {0}
+      run: |
+        echo OK
+''', encoding='utf-8')
+        helper_module.validate_run_blocks(root, 'workflows', 'actions', bash)
+        workflow.write_text(steps.replace('echo OK; fi', 'echo OK;'), encoding='utf-8')
+        try:
+            helper_module.validate_run_blocks(root, 'workflows', 'actions', bash)
+        except helper_module.GuardFailure as error:
+            assert error.path == workflow and error.line == 8, (error.path, error.line)
+        else:
+            raise AssertionError('malformed Bash in a reused step passed syntax checks')
+
+
 def main():
     assert_validate_yaml_parse_ruby_fallback()
     assert_validate_yaml_parse_ruby_fallback_rejects_non_mapping()
@@ -946,10 +994,12 @@ def main():
     assert_validate_yaml_parse_ruby_fallback_rejects_missing_runs()
     assert_load_yaml_ruby_fallback_handles_boolean_on_key()
 
-    if not preferred_bash():
+    bash = preferred_bash()
+    if not bash:
         print('bash is unavailable; skipping CI guard tests')
         return
 
+    assert_run_block_shells(bash)
     assert_validator_coverage()
     assert_direct_workflow_script_parity()
     assert_direct_workflow_validator_parity()
@@ -1395,7 +1445,8 @@ def main():
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout: |\n          Makefile\n          configure\n          lsmash.h\n          liblsmash.v\n          cli\n          codecs\n          common\n          core\n          importer', '        sparse-checkout: .', count=1), 'Checkout L-SMASH must sparse-checkout only configure and static-library source inputs', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout-cone-mode: false\n\n    - name: Checkout GOP muxer', '\n    - name: Checkout GOP muxer', count=1), 'Checkout L-SMASH must disable sparse-checkout cone mode for mixed file/directory checkout', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout: |\n          gop_muxer.cpp\n          gop_muxer.h', '        sparse-checkout: .'), 'Checkout GOP muxer must sparse-checkout only gop_muxer.cpp and gop_muxer.h', 'windows-deps-checkout-scope'),
-            case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-python\n', ''), 'Setup Windows dependencies must install CLANG64 Python for C++20 guard helpers', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          diffutils\n          mingw-w64-clang-x86_64-python'), 'Setup Windows dependencies must reuse runner Python', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), '-CommandType Application -TotalCount 1', '-CommandType Application'), 'Setup Windows dependencies must discover one runner Python', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          p7zip\n          diffutils'), 'Setup Windows dependencies must not install p7zip globally; package steps install it on demand', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          git\n          diffutils'), 'Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), 'ORIGINAL_PATH=%s:/c/Program Files/Git/cmd', 'ORIGINAL_PATH=%s'), 'Windows toolchain must isolate runner Git', 'windows-deps-checkout-scope'),
@@ -3475,7 +3526,7 @@ def main():
                     build_workflow(repo),
                     'mingw-w64-clang-x86_64-zimg',
                     'skip-zimg-install',
-                    count=2,
+                    count=1,
                 ),
                 'C++20 warning scan must install mingw-w64-clang-x86_64-zimg in a dedicated warning-scan step',
                 'warning-scan-dependencies',
@@ -3483,11 +3534,11 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    ' mingw-w64-clang-x86_64-ffmpeg',
-                    '',
+                    'mingw-w64-clang-x86_64-zimg',
+                    'mingw-w64-clang-x86_64-zimg mingw-w64-clang-x86_64-ffmpeg',
                     count=1,
                 ),
-                'C++20 warning scan must install MSYS2 FFmpeg CLI for full-scan seed MP4 generation',
+                'C++20 warning scan must use the fixed MP4 fixture without installing an extra FFmpeg CLI',
                 'warning-scan-dependencies',
             ),
             case(
@@ -3511,10 +3562,10 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            mingw-w64-x86_64-python',
-                    '            mingw-w64-x86_64-clang',
+                    '            mingw-w64-x86_64-cmake',
+                    '            mingw-w64-x86_64-python\n            mingw-w64-x86_64-cmake',
                 ),
-                'Windows GCC diagnostics setup must install mingw-w64-x86_64-python',
+                'Windows GCC diagnostics setup must not install unused MSYS2 package mingw-w64-x86_64-python',
                 'windows-gcc-diagnostics-setup',
             ),
             case(
@@ -3658,27 +3709,26 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            test -x /clang64/bin/ffmpeg',
-                    '            command -v ffmpeg',
-                    count=2,
+                    '            test -s x265/.github/scripts/fixtures/warning-scan.mp4',
+                    '            echo skip-fixed-fixture',
                 ),
-                'C++20 warning scan seed MP4 must verify CI-installed /clang64/bin/ffmpeg',
+                'C++20 warning scan must require the fixed MP4 fixture',
                 'warning-scan-full-gate',
             ),
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '/clang64/bin/ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=128x72:rate=24 -frames:v 4 -pix_fmt yuv420p build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4',
-                    'ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=128x72:rate=24 -frames:v 4 -pix_fmt yuv420p build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4',
+                    "grep -Fq 'encoded 4 frames' build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps.log",
+                    'echo skip-frame-count',
                 ),
-                'C++20 warning scan seed MP4 must be generated with CI-installed /clang64/bin/ffmpeg',
+                'C++20 warning scan must verify four decoded and encoded frames',
                 'warning-scan-full-gate',
             ),
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    'build/cxx20-warning-scan-shared-deps-asm/x265.exe build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv',
-                    'build/cxx20-warning-scan-shared-deps-asm/x265.exe build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_seed.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.hevc',
+                    'build/cxx20-warning-scan-shared-deps-asm/x265.exe x265/.github/scripts/fixtures/warning-scan.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.mkv',
+                    'build/cxx20-warning-scan-shared-deps-asm/x265.exe x265/.github/scripts/fixtures/warning-scan.mp4 --frames 4 --bframes 0 --keyint 1 --min-keyint 1 --no-progress -o build/cxx20-warning-scan-shared-deps-asm/smoke_shared_deps_out.hevc',
                 ),
                 'C++20 warning scan shared-deps ASM smoke must exercise LAVF input through MKV output',
                 'warning-scan-full-gate',
