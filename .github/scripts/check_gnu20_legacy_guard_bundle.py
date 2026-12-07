@@ -10,7 +10,6 @@ REQUIRED_RUNNER_SNIPPETS = (
     "CHECK_CI_GUARDS_COMMAND = ('python', '.github/scripts/check_ci_guards.py')",
     "NON_EXECUTED_TESTS = {'test_check_ci_guards_fixture.py'}",
     "script_dir.glob('test_check_*.py')",
-    'if path.name not in NON_EXECUTED_TESTS',
     'run_command(repo_root, CHECK_CI_GUARDS_COMMAND)',
     'for test_script in guard_test_scripts(repo_root):',
     "commands.append(('python', test_script.relative_to(repo_root).as_posix()))",

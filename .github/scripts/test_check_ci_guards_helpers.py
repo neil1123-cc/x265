@@ -4,6 +4,7 @@ import sys
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import check_ci_guards_helpers as helpers
 
@@ -222,7 +223,12 @@ def test_yaml_helpers_and_private_caches():
         if yaml_paths != [workflow, action]:
             raise AssertionError(f'unexpected yaml file list: {yaml_paths!r}')
 
-        loaded = helpers._load_yaml_cached(str(workflow.resolve()))
+        with patch.object(helpers, 'yaml_safe_load', wraps=helpers.yaml_safe_load) as parse:
+            helpers.validate_yaml_parse(root, Path('.github/workflows'), Path('.github/actions'))
+            loaded = helpers.load_yaml(root, workflow.relative_to(root))
+            helpers.load_yaml(root, action.relative_to(root))
+        if parse.call_count != len(yaml_paths):
+            raise AssertionError(f'expected one parse per YAML file, got {parse.call_count} for {len(yaml_paths)} files')
         jobs = helpers.workflow_jobs(loaded, workflow)
         if sorted(jobs) != ['build']:
             raise AssertionError(f'unexpected workflow jobs: {jobs!r}')

@@ -7,10 +7,12 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import check_ci_guards as checker_module
 import check_ci_guards_helpers as helper_module
 import check_cli_nullptr_usage as cli_nullptr_checker
+import run_python_ci_guard_bundle as bundle_runner
 from check_ci_guards_data import build_step_requirements, build_workflow_step_requirements, pgo_step_requirements, profiling_step_requirements
 from test_check_ci_guards_fixture import case, replace_text as fixture_replace_text, write_repo
 
@@ -636,6 +638,9 @@ def replace_text(path, old, new, count=1):
 
 
 def assert_validator_coverage():
+    unknown_bash_checks = checker_module.BASH_VALIDATOR_NAMES - checker_module.VALIDATORS.keys()
+    if unknown_bash_checks:
+        raise AssertionError(f'unknown Bash validators: {", ".join(sorted(unknown_bash_checks))}')
     covered = set(BASELINE_CHECKS) | set(TARGETED_CHECKS)
     missing = sorted(set(checker_module.VALIDATOR_NAMES) - covered)
     if missing:
@@ -768,43 +773,63 @@ def assert_direct_workflow_validator_parity():
         )
 
 
-def assert_direct_workflow_validator_parity_includes_profiling_and_pgo_only_checks():
+def assert_guard_bundle_runs_each_test_once():
     repo_root = Path(__file__).resolve().parents[2]
-    runner_text = (repo_root / checker_module.PYTHON_CI_GUARD_BUNDLE).read_text(encoding='utf-8')
-    for required in (
-        "('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),",
-        "('python', '.github/scripts/test_check_profdata_metadata.py'),",
-        "('python', '.github/scripts/test_check_pgo_consume_chain.py'),",
-    ):
-        if required not in runner_text:
-            raise AssertionError(f'Python CI guard bundle missing profiling/pgo-only suite command: {required}')
+    run_by_checker = {
+        'check_dependency_patch_suffixes.py',
+        'check_profdata_metadata.py',
+        'test_check_compile_commands.py',
+        'test_check_profdata_metadata.py',
+        'test_check_pgo_consume_chain.py',
+    }
+    for suite in ('default', 'update-deps', 'profdata', 'pgo'):
+        commands = []
+        with (
+            patch.object(bundle_runner, 'run_command', side_effect=lambda root, command: commands.append(command)),
+            patch.object(bundle_runner, 'run_commands_parallel', side_effect=lambda root, rest, jobs: commands.extend(rest)),
+        ):
+            bundle_runner.run_named_suite(repo_root, suite, 1)
+        scripts = [Path(command[1]).name for command in commands]
+        if not scripts or scripts[0] != 'check_ci_guards.py' or scripts.count('check_ci_guards.py') != 1:
+            raise AssertionError(f'{suite} must start with one run of check_ci_guards.py')
+        duplicates = run_by_checker.intersection(scripts)
+        if duplicates or len(scripts) != len(set(scripts)):
+            raise AssertionError(f'{suite} schedules tests already run by the guard: {sorted(duplicates)}')
+        if 'test_check_ci_guards_fixture.py' in scripts:
+            raise AssertionError(f'{suite} schedules the fixture as a test')
+        if 'test_check_ci_guards.py' not in scripts:
+            raise AssertionError(f'{suite} is missing the aggregate guard tests')
+        if suite != 'update-deps' and 'test_check_profiling_tool_selection.py' not in scripts:
+            raise AssertionError(f'{suite} is missing the Profiling tool selection test')
 
 
 def assert_validate_yaml_parse_ruby_fallback():
     repo_root = Path(__file__).resolve().parents[2]
+    workflow_dir = checker_module.WORKFLOW_DIR
+    action_dir = checker_module.ACTION_DIR
+    paths = helper_module.yaml_files(repo_root, workflow_dir, action_dir)
     calls = []
     stdout = io.StringIO()
-    original_validate_pyyaml = helper_module.validate_yaml_parse_with_pyyaml
-    original_validate_ruby = helper_module.validate_yaml_parse_with_ruby
-    original_which = helper_module.shutil.which
+
+    def fake_parse_yaml_with_ruby(path, ruby):
+        calls.append((path, ruby))
+        return {'runs': {}} if path.name == 'action.yml' else {'jobs': {}}
+
+    helper_module.clear_runtime_caches()
     try:
-        def missing_pyyaml(_repo_root, _workflow_dir, _action_dir):
-            raise ModuleNotFoundError("No module named 'yaml'")
-
-        def fake_validate_ruby(repo_root_arg, workflow_dir_arg, action_dir_arg, ruby):
-            calls.append((repo_root_arg, workflow_dir_arg, action_dir_arg, ruby))
-
-        helper_module.validate_yaml_parse_with_pyyaml = missing_pyyaml
-        helper_module.validate_yaml_parse_with_ruby = fake_validate_ruby
-        helper_module.shutil.which = lambda executable: 'ruby' if executable == 'ruby' else None
-        with redirect_stdout(stdout):
-            helper_module.validate_yaml_parse(repo_root, checker_module.WORKFLOW_DIR, checker_module.ACTION_DIR)
+        with (
+            patch.object(helper_module, 'yaml_module', side_effect=ModuleNotFoundError),
+            patch.object(helper_module, 'parse_yaml_with_ruby', side_effect=fake_parse_yaml_with_ruby),
+            patch.object(helper_module.shutil, 'which', return_value='ruby'),
+            redirect_stdout(stdout),
+        ):
+            helper_module.validate_yaml_parse(repo_root, workflow_dir, action_dir)
+            for path in paths:
+                helper_module.load_yaml(repo_root, path.relative_to(repo_root))
     finally:
-        helper_module.validate_yaml_parse_with_pyyaml = original_validate_pyyaml
-        helper_module.validate_yaml_parse_with_ruby = original_validate_ruby
-        helper_module.shutil.which = original_which
+        helper_module.clear_runtime_caches()
 
-    if calls != [(repo_root, checker_module.WORKFLOW_DIR, checker_module.ACTION_DIR, 'ruby')]:
+    if calls != [(path, 'ruby') for path in paths]:
         raise AssertionError(f'unexpected ruby fallback calls: {calls!r}')
     if stdout.getvalue().strip() != 'YAML files parsed with ruby':
         raise AssertionError(stdout.getvalue())
@@ -928,7 +953,7 @@ def main():
     assert_validator_coverage()
     assert_direct_workflow_script_parity()
     assert_direct_workflow_validator_parity()
-    assert_direct_workflow_validator_parity_includes_profiling_and_pgo_only_checks()
+    assert_guard_bundle_runs_each_test_once()
 
     def build_workflow(repo):
         return repo / '.github' / 'workflows' / 'build.yml'
@@ -3659,7 +3684,7 @@ def main():
                 'gnu20-diagnostic-steps',
             ),
             case(lambda repo: replace_text(update_deps_workflow(repo), 'python .github/scripts/run_python_ci_guard_bundle.py --suite update-deps', 'python .github/scripts/check_dependency_patch_suffixes.py --allow-missing-cache', count=1), 'missing required update-deps guard snippet: python .github/scripts/run_python_ci_guard_bundle.py --suite update-deps', 'required-snippets'),
-            case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "('python', '.github/scripts/check_dependency_patch_suffixes.py', '--allow-missing-cache'),", "('python', '.github/scripts/check_dependency_patch_suffixes.py'),", count=1), "Python CI guard bundle runner missing detail: ('python', '.github/scripts/check_dependency_patch_suffixes.py', '--allow-missing-cache'),", 'required-snippets'),
+            case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "'update-deps': WORKFLOW_GUARD_SUITE,", "'update-deps': (),", count=1), "Python CI guard bundle runner missing detail: 'update-deps': WORKFLOW_GUARD_SUITE,", 'required-snippets'),
             case(lambda repo: replace_text(update_deps_workflow(repo), '          python .github/scripts/run_python_ci_guard_bundle.py --suite update-deps', '          python .github/scripts/run_python_ci_guard_bundle.py --suite update-deps || true', count=1), 'update-deps guard bundle must run the exact Python CI guard bundle runner with --suite update-deps without softening wrappers or extra flags', 'required-snippets'),
             case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "parser.add_argument('--suite', choices=tuple(SUITE_COMMANDS), default='default')", "parser.add_argument('--repo-root', type=Path, default=Path(__file__).resolve().parents[2])", count=1), "Python CI guard bundle runner missing detail: parser.add_argument('--suite', choices=tuple(SUITE_COMMANDS), default='default')", 'required-snippets'),
             case(lambda repo: replace_text(update_deps_workflow(repo), "      - name: Check CI guardrails\n        run: |", "      - name: Check CI guardrails\n        if: github.event_name == 'workflow_dispatch'\n        run: |", count=1), 'update-deps Check CI guardrails must not be step-gated', 'required-snippets'),
@@ -3671,7 +3696,7 @@ def main():
             case(lambda repo: replace_text(profiling_workflow(repo), '  queue: max', '  queue: single', count=1), 'Build Profiling concurrency must queue runs without canceling in-progress runs', 'required-snippets'),
             case(lambda repo: replace_text(profiling_workflow(repo), "    if: startsWith(github.ref, 'refs/tags/')", "    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')", count=1), 'Build Profiling publish-release must only run for tag refs', 'required-snippets'),
             case(lambda repo: replace_text(profiling_workflow(repo), 'python .github/scripts/run_python_ci_guard_bundle.py --suite profdata', 'python .github/scripts/run_python_ci_guard_bundle.py', count=1), 'missing required Build Profiling workflow guard snippet: python .github/scripts/run_python_ci_guard_bundle.py --suite profdata', 'required-snippets'),
-            case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),", "('python', '.github/scripts/check_profdata_metadata.py'),", count=1), "Python CI guard bundle runner missing detail: ('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),", 'required-snippets'),
+            case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "('python', '.github/scripts/test_check_profiling_tool_selection.py'),", "('python', '.github/scripts/check_profdata_metadata.py'),", count=1), "Python CI guard bundle runner missing detail: ('python', '.github/scripts/test_check_profiling_tool_selection.py'),", 'required-snippets'),
             case(lambda repo: replace_text(profiling_workflow(repo), '        path: x265', '        path: x264', count=1), 'Build Profiling build Checkout X265 must set path=x265', 'required-snippets'),
             case(
                 lambda repo: replace_text(
@@ -3777,7 +3802,7 @@ def main():
                 'required-snippets',
             ),
             case(lambda repo: replace_text(build_pgo_workflow(repo), 'python .github/scripts/run_python_ci_guard_bundle.py --suite pgo', 'python .github/scripts/check_pgo_consume_chain.py', count=1), 'missing required Build PGO workflow guard snippet: python .github/scripts/run_python_ci_guard_bundle.py --suite pgo', 'required-snippets'),
-            case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "('python', '.github/scripts/test_check_pgo_consume_chain.py'),", "('python', '.github/scripts/test_check_profdata_metadata.py'),", count=1), "Python CI guard bundle runner missing detail: ('python', '.github/scripts/test_check_pgo_consume_chain.py'),", 'required-snippets'),
+            case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), "'pgo': PROFDATA_GUARD_SUITE,", "'pgo': WORKFLOW_GUARD_SUITE,", count=1), "Python CI guard bundle runner missing detail: 'pgo': PROFDATA_GUARD_SUITE,", 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), '        python .github/scripts/run_python_ci_guard_bundle.py --suite pgo', '        python .github/scripts/run_python_ci_guard_bundle.py --suite pgo || true', count=1), 'Build PGO workflow guard bundle must run the exact Python CI guard bundle runner with --suite pgo without softening wrappers or extra flags', 'required-snippets'),
             case(lambda repo: replace_text(python_ci_guard_bundle_runner(repo), 'for command in SUITE_COMMANDS[suite]:', 'for command in guard_test_scripts(repo_root):', count=1), 'Python CI guard bundle runner missing detail: for command in SUITE_COMMANDS[suite]:', 'required-snippets'),
             case(lambda repo: replace_text(build_pgo_workflow(repo), "    - name: Check CI guardrails\n      shell: bash", "    - name: Check CI guardrails\n      if: startsWith(github.ref, 'refs/tags/')\n      shell: bash", count=1), 'Build PGO Check CI guardrails must not be step-gated', 'required-snippets'),

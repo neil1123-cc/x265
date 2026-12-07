@@ -65,7 +65,6 @@ def runner_text(**overrides):
         "NON_EXECUTED_TESTS = {'test_check_ci_guards_fixture.py'}",
     )
     glob_expr = overrides.get('glob_expr', "script_dir.glob('test_check_*.py')")
-    filter_expr = overrides.get('filter_expr', 'if path.name not in NON_EXECUTED_TESTS')
     jobs_arg = overrides.get(
         'jobs_arg',
         "parser.add_argument('--jobs', type=int, default=default_jobs())",
@@ -100,7 +99,7 @@ def guard_test_scripts(repo_root):
         sorted(
             path
             for path in {glob_expr}
-            {filter_expr}
+            if path.name not in NON_EXECUTED_TESTS
         )
     )
 

@@ -108,36 +108,22 @@ def validate_yaml_structure(parsed, path, workflow_root):
         fail('action YAML is missing a runs mapping', path)
 
 
-def validate_yaml_parse_with_pyyaml(repo_root, workflow_dir, action_dir):
-    yaml = yaml_module()
-    workflow_root = repo_root / workflow_dir
-    for path in yaml_files(repo_root, workflow_dir, action_dir):
-        try:
-            parsed = yaml_safe_load(read_text(path))
-        except yaml.YAMLError as exc:
-            line = getattr(getattr(exc, 'problem_mark', None), 'line', None)
-            fail(str(exc), path, None if line is None else line + 1)
-        validate_yaml_structure(parsed, path, workflow_root)
-
-
-def validate_yaml_parse_with_ruby(repo_root, workflow_dir, action_dir, ruby):
-    workflow_root = repo_root / workflow_dir
-    for path in yaml_files(repo_root, workflow_dir, action_dir):
-        parsed = parse_yaml_with_ruby(path, ruby)
-        validate_yaml_structure(parsed, path, workflow_root)
-
-
-def validate_yaml_parse(repo_root, workflow_dir, action_dir):
+def yaml_ruby_fallback(path=None):
     try:
-        validate_yaml_parse_with_pyyaml(repo_root, workflow_dir, action_dir)
-        print('YAML files parsed with PyYAML')
-        return
+        yaml_module()
     except ModuleNotFoundError:
         ruby = shutil.which('ruby')
         if not ruby:
-            fail('PyYAML is unavailable and ruby was not found for YAML parsing')
-        validate_yaml_parse_with_ruby(repo_root, workflow_dir, action_dir, ruby)
-        print('YAML files parsed with ruby')
+            fail('PyYAML is unavailable and ruby was not found for YAML parsing', path)
+        return ruby
+    return None
+
+
+def validate_yaml_parse(repo_root, workflow_dir, action_dir):
+    ruby = yaml_ruby_fallback()
+    for path in yaml_files(repo_root, workflow_dir, action_dir):
+        validate_yaml_structure(parse_yaml_file(path, ruby), path, repo_root / workflow_dir)
+    print(f'YAML files parsed with {"ruby" if ruby else "PyYAML"}')
 
 
 def validate_yaml_text(repo_root, workflow_dir, action_dir):
@@ -154,26 +140,27 @@ def validate_yaml_text(repo_root, workflow_dir, action_dir):
 
 def load_yaml(repo_root, relative_path):
     path = repo_root / relative_path
-    try:
-        yaml = yaml_module()
-    except ModuleNotFoundError:
-        ruby = shutil.which('ruby')
-        if not ruby:
-            fail('PyYAML is unavailable and ruby was not found for YAML parsing', path)
-        parsed = parse_yaml_with_ruby(path, ruby)
-    else:
-        try:
-            parsed = _load_yaml_cached(*file_cache_key(path))
-        except yaml.YAMLError as exc:
-            line = getattr(getattr(exc, 'problem_mark', None), 'line', None)
-            fail(str(exc), path, None if line is None else line + 1)
+    parsed = parse_yaml_file(path, yaml_ruby_fallback(path))
     if not isinstance(parsed, dict):
         fail('YAML file did not parse to a mapping', path)
     return parsed
 
 
+def parse_yaml_file(path, ruby):
+    key = file_cache_key(path)
+    if ruby:
+        return _load_yaml_cached(*key, ruby)
+    try:
+        return _load_yaml_cached(*key)
+    except yaml_module().YAMLError as exc:
+        line = getattr(getattr(exc, 'problem_mark', None), 'line', None)
+        fail(str(exc), path, None if line is None else line + 1)
+
+
 @lru_cache(maxsize=None)
-def _load_yaml_cached(path_str, mtime_ns=None, size=None):
+def _load_yaml_cached(path_str, mtime_ns=None, size=None, ruby=None):
+    if ruby:
+        return parse_yaml_with_ruby(Path(path_str), ruby)
     return yaml_safe_load(_read_text_cached(path_str, mtime_ns, size))
 
 

@@ -11,6 +11,12 @@ from pathlib import Path
 
 CHECK_CI_GUARDS_COMMAND = ('python', '.github/scripts/check_ci_guards.py')
 NON_EXECUTED_TESTS = {'test_check_ci_guards_fixture.py'}
+# The aggregate checker already runs these tests before discovery.
+CHECK_CI_GUARDS_TESTS = {
+    'test_check_compile_commands.py',
+    'test_check_profdata_metadata.py',
+    'test_check_pgo_consume_chain.py',
+}
 WORKFLOW_GUARD_SUITE = (
     CHECK_CI_GUARDS_COMMAND,
     ('python', '.github/scripts/test_check_ci_archive_runtime.py'),
@@ -30,18 +36,12 @@ WORKFLOW_GUARD_SUITE = (
 )
 PROFDATA_GUARD_SUITE = WORKFLOW_GUARD_SUITE + (
     ('python', '.github/scripts/test_check_profiling_tool_selection.py'),
-    ('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),
-    ('python', '.github/scripts/test_check_profdata_metadata.py'),
 )
 SUITE_COMMANDS = {
     'default': (),
-    'update-deps': WORKFLOW_GUARD_SUITE + (
-        ('python', '.github/scripts/check_dependency_patch_suffixes.py', '--allow-missing-cache'),
-    ),
+    'update-deps': WORKFLOW_GUARD_SUITE,
     'profdata': PROFDATA_GUARD_SUITE,
-    'pgo': PROFDATA_GUARD_SUITE + (
-        ('python', '.github/scripts/test_check_pgo_consume_chain.py'),
-    ),
+    'pgo': PROFDATA_GUARD_SUITE,
 }
 
 
@@ -121,11 +121,12 @@ def run_commands_parallel(repo_root, commands, jobs):
 
 def guard_test_scripts(repo_root):
     script_dir = repo_root / '.github' / 'scripts'
+    excluded = NON_EXECUTED_TESTS | CHECK_CI_GUARDS_TESTS
     return tuple(
         sorted(
             path
             for path in script_dir.glob('test_check_*.py')
-            if path.name not in NON_EXECUTED_TESTS
+            if path.name not in excluded
         )
     )
 
