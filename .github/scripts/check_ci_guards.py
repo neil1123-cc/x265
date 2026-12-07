@@ -5185,6 +5185,8 @@ def validate_required_snippets(repo_root, bash):
             "CHECK_CI_GUARDS_COMMAND = ('python', '.github/scripts/check_ci_guards.py')",
             "NON_EXECUTED_TESTS = {'test_check_ci_guards_fixture.py'}",
             'WORKFLOW_GUARD_SUITE = (',
+            "('python', '.github/scripts/test_check_build_scope.py'),",
+            "('python', '.github/scripts/test_check_workflow_concurrency.py'),",
             'PROFDATA_GUARD_SUITE = WORKFLOW_GUARD_SUITE + (',
             "('python', '.github/scripts/check_dependency_patch_suffixes.py', '--allow-missing-cache'),",
             "('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),",
@@ -5835,31 +5837,22 @@ def validate_build_pr_fast_gate(repo_root):
     root_gate = '${{ !(' + BUILD_SKIP_PUSH_EVENT + ') }}'
     if preparation.get('if') != root_gate or preparation.get('needs') is not None:
         fail('validate-deps-cache-suffix must be a root job that skips tag updates and deletions', build_path)
+    if preparation.get('permissions') != {'contents': 'read', 'actions': 'read'}:
+        fail('validate-deps-cache-suffix must have read-only checkout and Build baseline permissions', build_path)
 
-    for job_name in PR_SKIPPED_BUILD_JOBS:
+    compile_jobs = {*PR_SKIPPED_BUILD_JOBS, 'cxx20-gcc-compile-commands',
+                    'cxx20-linux-gcc-compile-commands', 'linux-clang-sanitizers'}
+    compile_gate = "needs.validate-deps-cache-suffix.outputs.summary-only != 'true'"
+    for job_name in sorted(compile_jobs):
         job = jobs.get(job_name)
         if not isinstance(job, dict):
             fail(f'missing workflow job: {job_name}', build_path)
-        if job.get('if') != "github.event_name != 'pull_request'":
+        if job_name in PR_SKIPPED_BUILD_JOBS and job.get('if') != f"github.event_name != 'pull_request' && {compile_gate}":
             fail(f'Build workflow job {job_name} must be skipped for pull_request fast gate', build_path)
+        if job_name not in PR_SKIPPED_BUILD_JOBS and job.get('if') != compile_gate:
+            fail(f'Build workflow job {job_name} must run for pull_request fast gate except in Summary-only scope', build_path)
         if job.get('needs') != 'validate-deps-cache-suffix':
             fail(f'Build workflow job {job_name} must need validate-deps-cache-suffix', build_path)
-
-    linux_gcc = jobs.get('cxx20-linux-gcc-compile-commands')
-    if not isinstance(linux_gcc, dict):
-        fail('missing workflow job: cxx20-linux-gcc-compile-commands', build_path)
-    if linux_gcc.get('if') is not None:
-        fail('Build workflow job cxx20-linux-gcc-compile-commands must run for pull_request fast gate', build_path)
-    if linux_gcc.get('needs') != 'validate-deps-cache-suffix':
-        fail('cxx20-linux-gcc-compile-commands must need validate-deps-cache-suffix', build_path)
-
-    windows_gcc = jobs.get('cxx20-gcc-compile-commands')
-    if not isinstance(windows_gcc, dict):
-        fail('missing workflow job: cxx20-gcc-compile-commands', build_path)
-    if windows_gcc.get('if') is not None:
-        fail('Build workflow job cxx20-gcc-compile-commands must run for pull_request fast gate', build_path)
-    if windows_gcc.get('needs') != 'validate-deps-cache-suffix':
-        fail('cxx20-gcc-compile-commands must need validate-deps-cache-suffix', build_path)
 
     if preparation.get('runs-on') != 'ubuntu-latest':
         fail('validate-deps-cache-suffix must run on ubuntu-latest', build_path)
@@ -5871,6 +5864,16 @@ def validate_build_pr_fast_gate(repo_root):
         fail('validate-deps-cache-suffix must expose latest_tag from Get Latest Tag output', build_path)
     if metadata_outputs.get('ci_version') != '${{ steps.ci_version.outputs.version }}':
         fail('validate-deps-cache-suffix must expose ci_version from Get CI Version output', build_path)
+    if metadata_outputs.get('summary-only') != '${{ steps.scope.outputs.summary-only }}':
+        fail('validate-deps-cache-suffix must expose the Build scope', build_path)
+    scope = workflow_step(parsed, build_path, 'validate-deps-cache-suffix', 'Plan Build scope')
+    if (scope.get('id') != 'scope' or scope.get('if') is not None
+            or scope.get('run') != 'python -B .github/scripts/plan_build_scope.py plan'
+            or scope.get('env', {}).get('GH_TOKEN') != '${{ github.token }}'):
+        fail('Plan Build scope must classify the checked-out change for every allowed event', build_path)
+    for name in ('plan_build_scope.py', 'test_check_build_scope.py'):
+        if not (repo_root / '.github' / 'scripts' / name).is_file():
+            fail(f'Build scope requires {name}', build_path)
 
     ci_guardrails = jobs.get('validate-ci-guardrails')
     if not isinstance(ci_guardrails, dict):
@@ -5882,13 +5885,7 @@ def validate_build_pr_fast_gate(repo_root):
     if ci_guardrails.get('runs-on') != 'ubuntu-latest':
         fail('validate-ci-guardrails must run on ubuntu-latest', build_path)
 
-    sanitizer = jobs.get('linux-clang-sanitizers')
-    if not isinstance(sanitizer, dict):
-        fail('Build workflow must include linux-clang-sanitizers PR fast gate job', build_path)
-    if sanitizer.get('if') is not None:
-        fail('linux-clang-sanitizers must run for pull_request and non-PR events', build_path)
-    if sanitizer.get('needs') != 'validate-deps-cache-suffix':
-        fail('linux-clang-sanitizers must need validate-deps-cache-suffix', build_path)
+    sanitizer = jobs['linux-clang-sanitizers']
     if sanitizer.get('runs-on') != 'ubuntu-latest':
         fail('linux-clang-sanitizers must run on ubuntu-latest', build_path)
 
@@ -5913,6 +5910,18 @@ def validate_build_pr_fast_gate(repo_root):
         if not any(required in line for line in active_lines):
             fail(message, build_path)
 
+    acceptance = jobs.get('build-acceptance', {})
+    build_needs = compile_jobs | {'validate-ci-guardrails', 'validate-deps-cache-suffix'}
+    if set(acceptance.get('needs', [])) != build_needs:
+        fail('build-acceptance must depend on all Build checks before publication', build_path)
+    if acceptance.get('if') != '${{ always() && !(' + BUILD_SKIP_PUSH_EVENT + ') }}' or acceptance.get('continue-on-error'):
+        fail('build-acceptance must run after failed or skipped Build checks and surface failures', build_path)
+    verify = workflow_step(parsed, build_path, 'build-acceptance', 'Verify Build scope')
+    if (verify.get('run') != 'python -B .github/scripts/plan_build_scope.py verify'
+            or verify.get('env', {}).get('BUILD_NEEDS_JSON') != '${{ toJSON(needs) }}'
+            or verify.get('if') is not None or verify.get('continue-on-error')):
+        fail('build-acceptance must verify all Build results against the plan', build_path)
+
     publish = jobs.get('publish-release')
     if not isinstance(publish, dict):
         fail('missing workflow job: publish-release', build_path)
@@ -5927,7 +5936,7 @@ def validate_build_pr_fast_gate(repo_root):
         'Release artifacts require a numeric version tag',
     ):
         require_active_line_contains(validate_release_tag_lines, required, build_path, f'publish-release Validate Release Tag must include: {required}')
-    for required in ('validate-ci-guardrails', 'cxx20-warning-scan', 'cxx20-gcc-compile-commands', 'cxx20-linux-gcc-compile-commands', 'linux-clang-sanitizers', 'validate-deps-cache-suffix', 'build'):
+    for required in sorted(build_needs | {'build-acceptance'}):
         if required not in needs:
             fail(f'publish-release must depend on full-gate job: {required}', build_path)
     validate_release_peer_gate(parsed, build_path, 'build-profiling.yml', 'Verify Profiling before release', 'Release Artifacts')
@@ -6186,8 +6195,9 @@ def validate_metadata_history_scope(repo_root, bash):
 
     for step_name, step_id in (('Get Latest Tag', 'tag'), ('Get CI Version', 'ci_version')):
         step = workflow_step(parsed, path, 'validate-deps-cache-suffix', step_name)
-        if step.get('id') != step_id or step.get('if') != "github.event_name != 'pull_request'":
-            fail(f'validate-deps-cache-suffix {step_name} must use id {step_id} and run for non-PR events', path)
+        if (step.get('id') != step_id
+                or step.get('if') != "github.event_name != 'pull_request' && steps.scope.outputs.summary-only != 'true'"):
+            fail(f'validate-deps-cache-suffix {step_name} must use id {step_id} and run for non-PR compilation', path)
 
     latest_tag_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'validate-deps-cache-suffix', 'Get Latest Tag'))
     for required in (

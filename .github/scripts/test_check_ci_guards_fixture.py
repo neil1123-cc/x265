@@ -916,6 +916,9 @@ def write_repo(repo, script_file):
         'check_lookahead_flush.py',
         'mp4_smoke_suite.sh',
         'run_python_ci_guard_bundle.py',
+        'plan_build_scope.py',
+        'test_check_build_scope.py',
+        'test_check_workflow_concurrency.py',
         'write_workflow_summary.py',
     )
     assert_script_copies_cover_script_family(

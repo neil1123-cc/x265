@@ -66,9 +66,13 @@ jobs:
     if: ${{ !(github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     outputs:
       latest_tag: ${{ steps.tag.outputs.version }}
       ci_version: ${{ steps.ci_version.outputs.version }}
+      summary-only: ${{ steps.scope.outputs.summary-only }}
     steps:
       - name: Checkout X265
         uses: actions/checkout@v6
@@ -108,9 +112,15 @@ jobs:
 
           python .github/scripts/check_dependency_patch_suffixes.py --before "$before" --after "$after"
 
+      - name: Plan Build scope
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B .github/scripts/plan_build_scope.py plan
+
       - name: Get Latest Tag
         id: tag
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.scope.outputs.summary-only != 'true'
         shell: bash
         run: |
           source .github/scripts/ci_version_helpers.sh
@@ -119,7 +129,7 @@ jobs:
 
       - name: Get CI Version
         id: ci_version
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.scope.outputs.summary-only != 'true'
         shell: bash
         run: |
           source .github/scripts/ci_version_helpers.sh
@@ -128,7 +138,7 @@ jobs:
 
   cxx20-warning-scan:
     needs: validate-deps-cache-suffix
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:
@@ -644,6 +654,7 @@ jobs:
 
   cxx20-gcc-compile-commands:
     needs: validate-deps-cache-suffix
+    if: needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -775,6 +786,7 @@ jobs:
 
   cxx20-linux-gcc-compile-commands:
     needs: validate-deps-cache-suffix
+    if: needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -867,6 +879,7 @@ jobs:
 
   linux-clang-sanitizers:
     needs: validate-deps-cache-suffix
+    if: needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -971,7 +984,7 @@ jobs:
 
   build:
     needs: validate-deps-cache-suffix
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: windows-latest
     timeout-minutes: 240
     defaults:
@@ -1801,6 +1814,24 @@ jobs:
           path: x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z
           compression-level: 0
 
+  build-acceptance:
+    if: ${{ always() && !(github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))) }}
+    needs: [validate-ci-guardrails, validate-deps-cache-suffix, cxx20-warning-scan, cxx20-gcc-compile-commands, cxx20-linux-gcc-compile-commands, linux-clang-sanitizers, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/plan_build_scope.py
+          sparse-checkout-cone-mode: false
+      - name: Verify Build scope
+        env:
+          BUILD_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python -B .github/scripts/plan_build_scope.py verify
+
   publish-release:
     needs:
       - validate-ci-guardrails
@@ -1810,6 +1841,7 @@ jobs:
       - linux-clang-sanitizers
       - validate-deps-cache-suffix
       - build
+      - build-acceptance
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -1869,7 +1901,7 @@ jobs:
 
   summary-report:
     if: always()
-    needs: [validate-ci-guardrails, validate-deps-cache-suffix, cxx20-warning-scan, cxx20-gcc-compile-commands, cxx20-linux-gcc-compile-commands, linux-clang-sanitizers, build, publish-release]
+    needs: [validate-ci-guardrails, validate-deps-cache-suffix, cxx20-warning-scan, cxx20-gcc-compile-commands, cxx20-linux-gcc-compile-commands, linux-clang-sanitizers, build, build-acceptance, publish-release]
     permissions:
       contents: read
       actions: read

@@ -63,6 +63,14 @@ class ReleasePeerTest(unittest.TestCase):
                 wait_for_peer(api.get, PROFILING, TAG, SHA)
                 self.assertEqual(api.requested_runs, [5])
 
+    def test_build_acceptance_must_succeed_before_peer_publication(self):
+        build_jobs = jobs(BUILD)
+        acceptance = next(job for job in build_jobs if job['name'] == 'build-acceptance')
+        acceptance['conclusion'] = 'skipped'
+        api = FixtureAPI([run(5)], {5: build_jobs})
+        with self.assertRaisesRegex(RuntimeError, 'build-acceptance ended with skipped'):
+            wait_for_peer(api.get, BUILD, TAG, SHA)
+
     def test_current_tag_attempt_passes_without_peer_publisher(self):
         peers = [
             run(5, attempt=2), run(6, head_sha='c' * 40), run(7, event='workflow_dispatch'),

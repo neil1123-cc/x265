@@ -17,6 +17,7 @@ BUILD_NEEDS = '''
       - linux-clang-sanitizers
       - validate-deps-cache-suffix
       - build
+      - build-acceptance
     if: startsWith(github.ref, 'refs/tags/')
 '''
 
@@ -71,6 +72,8 @@ def main():
         expect_fail(run(build), 'publish-release missing needs: cxx20-linux-gcc-compile-commands')
         write_workflow(build, BUILD_NEEDS.replace('      - linux-clang-sanitizers\n', ''))
         expect_fail(run(build), 'publish-release missing needs: linux-clang-sanitizers')
+        write_workflow(build, BUILD_NEEDS.replace('      - build-acceptance\n', ''))
+        expect_fail(run(build), 'publish-release missing needs: build-acceptance')
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

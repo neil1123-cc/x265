@@ -12,6 +12,7 @@ REQUIRED_RELEASE_NEEDS = {
         'linux-clang-sanitizers',
         'validate-deps-cache-suffix',
         'build',
+        'build-acceptance',
     ),
     'build-profiling.yml': ('build', 'validate-guardrails'),
 }
