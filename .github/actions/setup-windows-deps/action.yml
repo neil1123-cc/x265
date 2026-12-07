@@ -268,20 +268,6 @@ runs:
           mingw-w64-clang-x86_64-llvm \
           mingw-w64-clang-x86_64-libc++ \
           mingw-w64-clang-x86_64-compiler-rt
-        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          {
-            echo "### Windows dependency provenance"
-            echo
-            echo "| dependency | ref | cache | suffix | patch | enabled |"
-            echo "| --- | --- | --- | --- | --- | --- |"
-            echo "| FFmpeg | ${{ inputs.ffmpeg-ref }} | ffmpeg-${{ inputs.ffmpeg-ref }}-${{ inputs.ffmpeg-cache-suffix }} | ${{ inputs.ffmpeg-cache-suffix }} | n/a | ${{ inputs.use-ffmpeg }} |"
-            echo "| mimalloc | ${{ inputs.mimalloc-ref }} | n/a | n/a | n/a | ${{ inputs.use-mimalloc }} |"
-            echo "| obuparse | ${{ inputs.obuparse-ref }} | obuparse-${{ inputs.obuparse-ref }}-${{ inputs.obuparse-cache-suffix }} | ${{ inputs.obuparse-cache-suffix }} | n/a | ${{ inputs.use-obuparse }} |"
-            echo "| L-SMASH | ${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} | ${{ steps.cache-lsmash.outputs.cache-primary-key }} | ${{ inputs.lsmash-cache-suffix }} | ${{ inputs.lsmash-patch-path }} | ${{ inputs.use-lsmash }} |"
-            echo "| GOP muxer | ${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} | ${{ steps.cache-gop-muxer.outputs.cache-primary-key }} | ${{ inputs.gop-muxer-cache-suffix }} | ${{ inputs.gop-muxer-patch-path }} | ${{ inputs.use-gop-muxer }} |"
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
-        fi
 
     - name: Compile FFmpeg
       if: inputs.use-ffmpeg == 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'

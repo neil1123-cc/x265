@@ -54,6 +54,15 @@ class FixtureAPI:
 
 
 class ReleasePeerTest(unittest.TestCase):
+    def test_final_summary_does_not_block_peer_publication(self):
+        for status, conclusion in (('queued', None), ('completed', 'failure')):
+            with self.subTest(status=status):
+                reports = [dict(name='summary-report / CI Summary', status=status,
+                                conclusion=conclusion, run_attempt=1)]
+                api = FixtureAPI([run(5)], {5: [*jobs(PROFILING), *reports]})
+                wait_for_peer(api.get, PROFILING, TAG, SHA)
+                self.assertEqual(api.requested_runs, [5])
+
     def test_current_tag_attempt_passes_without_peer_publisher(self):
         peers = [
             run(5, attempt=2), run(6, head_sha='c' * 40), run(7, event='workflow_dispatch'),

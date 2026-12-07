@@ -78,7 +78,8 @@ def pending_jobs(get, workflow, run):
             return {'current attempt metadata'}
         if name == 'publish-release' and job_attempt == attempt:
             publisher = job
-        if name in ('publish-release', 'build'):
+        # Reporting waits for publication and must not become a publication prerequisite.
+        if name in ('publish-release', 'build', 'summary-report') or name.startswith('summary-report / '):
             continue
         if name not in latest or job_attempt > latest[name]['run_attempt']:
             latest[name] = job

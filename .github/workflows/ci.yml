@@ -19,12 +19,6 @@ defaults:
   run:
     shell: bash
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Shared helper written inline in every test job's "Write step summary" step.
-# Parses /tmp/summary.log (format: "  Label | encoded N frames in Xs (F fps), B kb/s, Avg QP:Q")
-# and produces a Markdown table appended to GITHUB_STEP_SUMMARY.
-# ─────────────────────────────────────────────────────────────────────────────
-
 jobs:
   build-8bit:
     name: "Build 8-bit"
@@ -446,15 +440,16 @@ jobs:
 
   # ───────────────────────────────────────────────────────────────────────────
   # Functional tests run in parallel after their builds.
-  # Functional test jobs each write a per-job Markdown table to GITHUB_STEP_SUMMARY
-  # so results are visible immediately on the individual job page.
+  # Each suite reports its result and encoding details on its job page.
   # ───────────────────────────────────────────────────────────────────────────
 
-  test-cli-presets:
-    name: "Test CLI - All Presets & Tune Modes"
+  test-8bit-short-suites:
+    name: "Test 8-bit - Presets, Rate Control, Analysis, Threading"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: build-8bit
+    env:
+      X265: ${{ github.workspace }}/dist/x265
     steps:
       - name: Download 8-bit binary
         uses: actions/download-artifact@v8
@@ -472,7 +467,12 @@ jobs:
         run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
       - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg
+        run: |
+          if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
+              ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libnuma1 ffmpeg
+          fi
 
       - name: Prepare apt cache
         if: always()
@@ -480,157 +480,170 @@ jobs:
           mkdir -p /home/runner/apt-archives
           cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
 
-      - name: Run tests
+      - name: Prepare test fixtures
+        id: prepare-test-fixtures
         run: |
-          chmod +x dist/x265
-          X265=$(pwd)/dist/x265
-          mkdir -p testdata
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=416x240:rate=30 -pix_fmt yuv420p testdata/test_420_416x240.yuv
+          chmod +x "$X265"
+          mkdir -p testdata/{cli-presets,rate-control,analysis-save-load,threading}
+          # The longer clips also supply the frames used by the shorter suites.
+          ffmpeg -y -f lavfi -i testsrc=duration=4:size=416x240:rate=30 -pix_fmt yuv420p testdata/test_420_416x240.yuv
+          ffmpeg -y -f lavfi -i testsrc=duration=3:size=832x480:rate=30 -pix_fmt yuv420p testdata/test_420_832x480.yuv
+          ffmpeg -y -f lavfi -i testsrc=duration=1:size=1280x720:rate=30 -pix_fmt yuv420p testdata/test_420_1280x720.yuv
+
+      - name: CLI presets and tunes
+        id: cli-presets
+        if: ${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}
+        working-directory: testdata/cli-presets
+        run: |
           PASS=0; FAIL=0; TOTAL=0
           run_x265() {
             local label="$1"; shift
             echo "=== $label ==="
-            "$@" 2>&1 | tee /tmp/x265_last.log
+            "$@" 2>&1 | tee x265_last.log
             local rc=${PIPESTATUS[0]}
-            local summary=$(grep "encoded" /tmp/x265_last.log | tail -1)
-            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> /tmp/summary.log
+            local summary=$(grep "encoded" x265_last.log | tail -1)
+            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> summary.log
             return $rc
           }
-          echo "" > /tmp/summary.log
+          echo "" > summary.log
           for preset in ultrafast superfast veryfast faster fast medium slow slower veryslow; do
             TOTAL=$((TOTAL + 1))
-            if run_x265 "Preset $preset" $X265 --preset $preset --crf 28 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out_${preset}.hevc testdata/test_420_416x240.yuv; then
+            if run_x265 "Preset $preset" "$X265" --preset $preset --crf 28 --input-res 416x240 --fps 30 --frames 30 -o out_${preset}.hevc ../test_420_416x240.yuv; then
               PASS=$((PASS + 1))
             else
               FAIL=$((FAIL + 1))
             fi
-            rm -f /tmp/out_${preset}.hevc
+            rm -f out_${preset}.hevc
           done
           for tune in psnr ssim grain fastdecode zerolatency; do
             TOTAL=$((TOTAL + 1))
-            if run_x265 "Tune $tune" $X265 --preset medium --tune $tune --crf 28 --input-res 416x240 --fps 30 --frames 30 -o /tmp/out_tune_${tune}.hevc testdata/test_420_416x240.yuv; then
+            if run_x265 "Tune $tune" "$X265" --preset medium --tune $tune --crf 28 --input-res 416x240 --fps 30 --frames 30 -o out_tune_${tune}.hevc ../test_420_416x240.yuv; then
               PASS=$((PASS + 1))
             else
               FAIL=$((FAIL + 1))
             fi
-            rm -f /tmp/out_tune_${tune}.hevc
+            rm -f out_tune_${tune}.hevc
           done
           echo ""
           echo "==================== ENCODING SUMMARY ===================="
-          cat /tmp/summary.log 2>/dev/null || true
+          cat summary.log 2>/dev/null || true
           echo "=========================================================="
           echo "=== Preset/Tune Results $PASS/$TOTAL passed, $FAIL failed ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/cli-presets.log 2>/dev/null || true
           test $FAIL -eq 0
 
-      - name: Write step summary
-        if: always()
+      - name: Rate control
+        id: rate-control
+        if: ${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}
+        working-directory: testdata/rate-control
         run: |
-          {
-            echo "## CLI Presets & Tune Modes"
-            echo ""
-            echo "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
-            echo "|------|-------:|----:|---------------:|-------:|"
-            if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
-              while IFS= read -r line; do
-                [ -z "${line//[[:space:]]/}" ] && continue
-                label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-                rest=$(echo "$line" | cut -d'|' -f2-)
-                frames=$(echo "$rest" | grep -oP 'encoded \K\d+' || true)
-                fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-                bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-                qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
-                echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-              done < /tmp/summary.log
-            else
-              echo "| _no data_ | | | | |"
-            fi
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-cli-presets
-          path: summaries/*.log
-          retention-days: 3
-
-  test-rate-control:
-    name: "Test Rate Control Modes"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    needs: build-8bit
-    steps:
-      - name: Download 8-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-8bit
-          path: dist
-
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Run tests
-        run: |
-          chmod +x dist/x265
-          X265=$(pwd)/dist/x265
-          mkdir -p testdata
-          ffmpeg -y -f lavfi -i testsrc=duration=3:size=832x480:rate=30 -pix_fmt yuv420p testdata/test_420_832x480.yuv
           FAIL=0
           run_x265() {
             local label="$1"; shift
             echo "=== $label ==="
-            "$@" 2>&1 | tee /tmp/x265_last.log
+            "$@" 2>&1 | tee x265_last.log
             local rc=${PIPESTATUS[0]}
-            local summary=$(grep "encoded" /tmp/x265_last.log | tail -1)
-            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> /tmp/summary.log
+            local summary=$(grep "encoded" x265_last.log | tail -1)
+            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> summary.log
             return $rc
           }
-          echo "" > /tmp/summary.log
-          run_x265 "CRF Mode"                   $X265 --preset medium --crf 22 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_crf.hevc testdata/test_420_832x480.yuv             || FAIL=$((FAIL+1))
-          run_x265 "CQP Mode"                   $X265 --preset medium --qp 28 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_cqp.hevc testdata/test_420_832x480.yuv              || FAIL=$((FAIL+1))
-          run_x265 "ABR Mode"                   $X265 --preset medium --bitrate 1000 -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_abr.hevc testdata/test_420_832x480.yuv   || FAIL=$((FAIL+1))
-          run_x265 "VBV Constrained"            $X265 --preset medium --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_vbv.hevc testdata/test_420_832x480.yuv    || FAIL=$((FAIL+1))
-          run_x265 "Strict CBR"                 $X265 --preset medium --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 --strict-cbr -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_cbr.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "CRF + VBV"                  $X265 --preset medium --crf 22 --vbv-maxrate 2000 --vbv-bufsize 3000 --crf-max 32 --crf-min 18 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_crf_vbv.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Two-pass ABR pass1"         $X265 --preset medium --bitrate 1000 --pass 1 -F4 --input-res 832x480 --fps 30 --frames 60 -o /dev/null testdata/test_420_832x480.yuv                || FAIL=$((FAIL+1))
-          run_x265 "Two-pass ABR pass2"         $X265 --preset medium --bitrate 1000 --pass 2 -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_2pass.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Multi-pass Opt Analysis p1" $X265 --preset medium --bitrate 1000 --pass 1 --multi-pass-opt-analysis --input-res 832x480 --fps 30 --frames 60 -o /dev/null testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "Multi-pass Opt Analysis p2" $X265 --preset medium --bitrate 1000 --pass 2 --multi-pass-opt-analysis --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o /tmp/out_mp_opt.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out_*.hevc x265_2pass.log x265_2pass.log.cutree
+          echo "" > summary.log
+          run_x265 "CRF Mode"                   "$X265" --preset medium --crf 22 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_crf.hevc ../test_420_832x480.yuv             || FAIL=$((FAIL+1))
+          run_x265 "CQP Mode"                   "$X265" --preset medium --qp 28 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_cqp.hevc ../test_420_832x480.yuv              || FAIL=$((FAIL+1))
+          run_x265 "ABR Mode"                   "$X265" --preset medium --bitrate 1000 -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_abr.hevc ../test_420_832x480.yuv   || FAIL=$((FAIL+1))
+          run_x265 "VBV Constrained"            "$X265" --preset medium --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_vbv.hevc ../test_420_832x480.yuv    || FAIL=$((FAIL+1))
+          run_x265 "Strict CBR"                 "$X265" --preset medium --bitrate 1000 --vbv-maxrate 1000 --vbv-bufsize 1000 --strict-cbr -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_cbr.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "CRF + VBV"                  "$X265" --preset medium --crf 22 --vbv-maxrate 2000 --vbv-bufsize 3000 --crf-max 32 --crf-min 18 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_crf_vbv.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Two-pass ABR pass1"         "$X265" --preset medium --bitrate 1000 --pass 1 -F4 --input-res 832x480 --fps 30 --frames 60 -o /dev/null ../test_420_832x480.yuv                || FAIL=$((FAIL+1))
+          run_x265 "Two-pass ABR pass2"         "$X265" --preset medium --bitrate 1000 --pass 2 -F4 --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_2pass.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Multi-pass Opt Analysis p1" "$X265" --preset medium --bitrate 1000 --pass 1 --multi-pass-opt-analysis --input-res 832x480 --fps 30 --frames 60 -o /dev/null ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "Multi-pass Opt Analysis p2" "$X265" --preset medium --bitrate 1000 --pass 2 --multi-pass-opt-analysis --ssim --psnr --input-res 832x480 --fps 30 --frames 60 -o out_mp_opt.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          rm -f out_*.hevc x265_2pass.log x265_2pass.log.cutree
           echo ""
           echo "==================== ENCODING SUMMARY ===================="
-          cat /tmp/summary.log 2>/dev/null || true
+          cat summary.log 2>/dev/null || true
           echo "=========================================================="
           echo "=== Rate Control Results FAIL=$FAIL ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/rate-control.log 2>/dev/null || true
           test $FAIL -eq 0
 
-      - name: Write step summary
+      - name: Analysis save/load
+        id: analysis-save-load
+        if: ${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}
+        working-directory: testdata/analysis-save-load
+        run: |
+          FAIL=0
+          run_x265() {
+            local label="$1"; shift
+            echo "=== $label ==="
+            "$@" 2>&1 | tee x265_last.log
+            local rc=${PIPESTATUS[0]}
+            local summary=$(grep "encoded" x265_last.log | tail -1)
+            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> summary.log
+            return $rc
+          }
+          echo "" > summary.log
+          run_x265 "Analysis Save (level 2)"  "$X265" --preset medium --analysis-save x265_analysis.dat    --analysis-save-reuse-level 2  --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o out_save.hevc  ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Analysis Load (level 2)"  "$X265" --preset medium --analysis-load x265_analysis.dat    --analysis-load-reuse-level 2  --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o out_load.hevc  ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Analysis Save (level 10)" "$X265" --preset slow   --analysis-save x265_analysis_10.dat --analysis-save-reuse-level 10 --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o out_save10.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          run_x265 "Analysis Load (level 10)" "$X265" --preset slow   --analysis-load x265_analysis_10.dat --analysis-load-reuse-level 10 --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o out_load10.hevc ../test_420_416x240.yuv || FAIL=$((FAIL+1))
+          rm -f out_save.hevc out_load.hevc out_save10.hevc out_load10.hevc x265_analysis*.dat
+          echo ""
+          echo "==================== ENCODING SUMMARY ===================="
+          cat summary.log 2>/dev/null || true
+          echo "=========================================================="
+          echo "=== Analysis Save/Load Results FAIL=$FAIL ==="
+          test $FAIL -eq 0
+
+      - name: Threading and parallelism
+        id: threading
+        if: ${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}
+        working-directory: testdata/threading
+        run: |
+          FAIL=0
+          run_x265() {
+            local label="$1"; shift
+            echo "=== $label ==="
+            "$@" 2>&1 | tee x265_last.log
+            local rc=${PIPESTATUS[0]}
+            local summary=$(grep "encoded" x265_last.log | tail -1)
+            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> summary.log
+            return $rc
+          }
+          echo "" > summary.log
+          run_x265 "WPP enabled"            "$X265" --preset medium --wpp    --crf 28 --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          run_x265 "WPP disabled"           "$X265" --preset medium --no-wpp --crf 28 --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          for ft in 1 2 4; do
+            run_x265 "Frame threads $ft"    "$X265" --preset medium --frame-threads $ft   --crf 28 --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          done
+          for ls in 0 2 4; do
+            run_x265 "Lookahead slices $ls" "$X265" --preset medium --lookahead-slices $ls --crf 28 --input-res 1280x720 --fps 30 --frames 30 -o out.hevc ../test_420_1280x720.yuv || FAIL=$((FAIL+1))
+          done
+          run_x265 "Pools=none"             "$X265" --preset ultrafast --pools none --crf 28 --input-res 832x480 --fps 30 --frames 30 -o out.hevc ../test_420_832x480.yuv || FAIL=$((FAIL+1))
+          rm -f out.hevc
+          echo ""
+          echo "==================== ENCODING SUMMARY ===================="
+          cat summary.log 2>/dev/null || true
+          echo "=========================================================="
+          echo "=== Threading Results FAIL=$FAIL ==="
+          test $FAIL -eq 0
+
+      - name: Write short suite summaries
         if: always()
         run: |
-          {
-            echo "## Rate Control Modes"
+          write_suite_summary() {
+            local summary_log="testdata/$3/summary.log" test_result
+            case "$2" in
+              success) test_result='通过' ;;
+              failure) test_result='失败' ;;
+              cancelled) test_result='已取消' ;;
+              skipped) test_result='已跳过' ;;
+              *) test_result='未知' ;;
+            esac
+            echo '<details>'
+            echo "<summary>$1 · $test_result</summary>"
             echo ""
-            echo "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
+            echo "| 测试项 | 帧数 | 帧率（帧/秒） | 码率（kb/s） | 平均 QP |"
             echo "|------|-------:|----:|---------------:|-------:|"
-            if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
+            if [ -f "$summary_log" ] && grep -qv '^[[:space:]]*$' "$summary_log" 2>/dev/null; then
               while IFS= read -r line; do
                 [ -z "${line//[[:space:]]/}" ] && continue
                 label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
@@ -640,20 +653,20 @@ jobs:
                 bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
                 qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
                 echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-              done < /tmp/summary.log
+              done < "$summary_log"
             else
-              echo "| _no data_ | | | | |"
+              echo "| _无编码数据_ | | | | |"
             fi
             echo ""
+            echo '</details>'
+            echo ""
+          }
+          {
+            write_suite_summary 'CLI 预设与调优模式' '${{ steps.cli-presets.outcome }}' 'cli-presets'
+            write_suite_summary '码率控制模式' '${{ steps.rate-control.outcome }}' 'rate-control'
+            write_suite_summary '分析信息保存与加载' '${{ steps.analysis-save-load.outcome }}' 'analysis-save-load'
+            write_suite_summary '线程与并行' '${{ steps.threading.outcome }}' 'threading'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-rate-control
-          path: summaries/*.log
-          retention-days: 3
 
   test-encoding-features:
     name: "Test Encoding Features"
@@ -677,7 +690,12 @@ jobs:
         run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
       - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg
+        run: |
+          if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
+              ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libnuma1 ffmpeg
+          fi
 
       - name: Prepare apt cache
         if: always()
@@ -686,6 +704,7 @@ jobs:
           cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
 
       - name: Run tests
+        id: run-tests
         run: |
           chmod +x dist/x265
           X265=$(pwd)/dist/x265
@@ -776,16 +795,23 @@ jobs:
           cat /tmp/summary.log 2>/dev/null || true
           echo "=========================================================="
           echo "=== Encoding Features Results FAIL=$FAIL ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/encoding-features.log 2>/dev/null || true
           test $FAIL -eq 0
 
       - name: Write step summary
         if: always()
         run: |
+          case '${{ steps.run-tests.outcome }}' in
+            success) test_result='通过' ;;
+            failure) test_result='失败' ;;
+            cancelled) test_result='已取消' ;;
+            skipped) test_result='已跳过' ;;
+            *) test_result='未知' ;;
+          esac
           {
-            echo "## Encoding Features"
+            echo '<details>'
+            echo "<summary>编码功能 · $test_result</summary>"
             echo ""
-            echo "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
+            echo "| 测试项 | 帧数 | 帧率（帧/秒） | 码率（kb/s） | 平均 QP |"
             echo "|------|-------:|----:|---------------:|-------:|"
             if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
               while IFS= read -r line; do
@@ -799,111 +825,11 @@ jobs:
                 echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
               done < /tmp/summary.log
             else
-              echo "| _no data_ | | | | |"
+              echo "| _无编码数据_ | | | | |"
             fi
             echo ""
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-encoding-features
-          path: summaries/*.log
-          retention-days: 3
-
-  test-analysis-save-load:
-    name: "Test Analysis Save/Load"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    needs: build-8bit
-    steps:
-      - name: Download 8-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-8bit
-          path: dist
-
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Run tests
-        run: |
-          chmod +x dist/x265
-          X265=$(pwd)/dist/x265
-          mkdir -p testdata
-          ffmpeg -y -f lavfi -i testsrc=duration=4:size=416x240:rate=30 -pix_fmt yuv420p testdata/test_420_416x240.yuv
-          FAIL=0
-          run_x265() {
-            local label="$1"; shift
-            echo "=== $label ==="
-            "$@" 2>&1 | tee /tmp/x265_last.log
-            local rc=${PIPESTATUS[0]}
-            local summary=$(grep "encoded" /tmp/x265_last.log | tail -1)
-            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> /tmp/summary.log
-            return $rc
-          }
-          echo "" > /tmp/summary.log
-          run_x265 "Analysis Save (level 2)"  $X265 --preset medium --analysis-save x265_analysis.dat    --analysis-save-reuse-level 2  --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o /tmp/out_save.hevc  testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Analysis Load (level 2)"  $X265 --preset medium --analysis-load x265_analysis.dat    --analysis-load-reuse-level 2  --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o /tmp/out_load.hevc  testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Analysis Save (level 10)" $X265 --preset slow   --analysis-save x265_analysis_10.dat --analysis-save-reuse-level 10 --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o /tmp/out_save10.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          run_x265 "Analysis Load (level 10)" $X265 --preset slow   --analysis-load x265_analysis_10.dat --analysis-load-reuse-level 10 --bitrate 500 --input-res 416x240 --fps 30 --frames 60 -o /tmp/out_load10.hevc testdata/test_420_416x240.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out_save.hevc /tmp/out_load.hevc /tmp/out_save10.hevc /tmp/out_load10.hevc x265_analysis*.dat
-          echo ""
-          echo "==================== ENCODING SUMMARY ===================="
-          cat /tmp/summary.log 2>/dev/null || true
-          echo "=========================================================="
-          echo "=== Analysis Save/Load Results FAIL=$FAIL ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/analysis-save-load.log 2>/dev/null || true
-          test $FAIL -eq 0
-
-      - name: Write step summary
-        if: always()
-        run: |
-          {
-            echo "## Analysis Save/Load"
-            echo ""
-            echo "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
-            echo "|------|-------:|----:|---------------:|-------:|"
-            if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
-              while IFS= read -r line; do
-                [ -z "${line//[[:space:]]/}" ] && continue
-                label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-                rest=$(echo "$line" | cut -d'|' -f2-)
-                frames=$(echo "$rest" | grep -oP 'encoded \K\d+' || true)
-                fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-                bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-                qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
-                echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-              done < /tmp/summary.log
-            else
-              echo "| _no data_ | | | | |"
-            fi
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-analysis-save-load
-          path: summaries/*.log
-          retention-days: 3
 
   test-video-and-validation:
     name: "Test Real-World Video & Bitstream Validation"
@@ -927,7 +853,14 @@ jobs:
         run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
       - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg wget
+        run: |
+          if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
+              ! command -v ffmpeg >/dev/null ||
+              ! command -v ffprobe >/dev/null ||
+              ! command -v wget >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libnuma1 ffmpeg wget
+          fi
 
       - name: Prepare apt cache
         if: always()
@@ -950,6 +883,7 @@ jobs:
           wget -q --tries=3 --timeout=60 -O testdata/akiyo_cif.y4m https://media.xiph.org/video/derf/y4m/akiyo_cif.y4m
 
       - name: Run tests
+        id: run-tests
         run: |
           chmod +x dist/x265
           X265=$(pwd)/dist/x265
@@ -1022,16 +956,23 @@ jobs:
           cat /tmp/summary.log 2>/dev/null || true
           echo "=========================================================="
           echo "=== Video & Validation Results FAIL=$FAIL ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/video-and-validation.log 2>/dev/null || true
           test $FAIL -eq 0
 
       - name: Write step summary
         if: always()
         run: |
+          case '${{ steps.run-tests.outcome }}' in
+            success) test_result='通过' ;;
+            failure) test_result='失败' ;;
+            cancelled) test_result='已取消' ;;
+            skipped) test_result='已跳过' ;;
+            *) test_result='未知' ;;
+          esac
           {
-            echo "## Real-World Video & Bitstream Validation"
+            echo '<details>'
+            echo "<summary>真实视频与码流验证 · $test_result</summary>"
             echo ""
-            echo "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
+            echo "| 测试项 | 帧数 | 帧率（帧/秒） | 码率（kb/s） | 平均 QP |"
             echo "|------|-------:|----:|---------------:|-------:|"
             if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
               while IFS= read -r line; do
@@ -1045,9 +986,10 @@ jobs:
                 echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
               done < /tmp/summary.log
             else
-              echo "| _no data_ | | | | |"
+              echo "| _无编码数据_ | | | | |"
             fi
             echo ""
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload HEVC artifacts
@@ -1058,113 +1000,6 @@ jobs:
           path: artifacts/*.hevc
           retention-days: 3
 
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-video-and-validation
-          path: summaries/*.log
-          retention-days: 3
-
-
-  test-threading:
-    name: "Test Threading & Parallelism"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    needs: build-8bit
-    steps:
-      - name: Download 8-bit binary
-        uses: actions/download-artifact@v8
-        with:
-          name: x265-8bit
-          path: dist
-
-      - name: Cache apt packages
-        uses: actions/cache@v5
-        with:
-          path: /home/runner/apt-archives
-          key: apt-test-ubuntu-24.04-v2
-          restore-keys: apt-test-ubuntu-24.04-v2
-      - name: Pre-populate apt cache
-        run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
-
-      - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg
-
-      - name: Prepare apt cache
-        if: always()
-        run: |
-          mkdir -p /home/runner/apt-archives
-          cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
-
-      - name: Run tests
-        run: |
-          chmod +x dist/x265
-          X265=$(pwd)/dist/x265
-          mkdir -p testdata
-          ffmpeg -y -f lavfi -i testsrc=duration=2:size=832x480:rate=30 -pix_fmt yuv420p testdata/test_420_832x480.yuv
-          FAIL=0
-          run_x265() {
-            local label="$1"; shift
-            echo "=== $label ==="
-            "$@" 2>&1 | tee /tmp/x265_last.log
-            local rc=${PIPESTATUS[0]}
-            local summary=$(grep "encoded" /tmp/x265_last.log | tail -1)
-            [ -n "$summary" ] && printf "  %-45s | %s\n" "$label" "$summary" >> /tmp/summary.log
-            return $rc
-          }
-          echo "" > /tmp/summary.log
-          run_x265 "WPP enabled"            $X265 --preset medium --wpp    --crf 28 --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          run_x265 "WPP disabled"           $X265 --preset medium --no-wpp --crf 28 --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          for ft in 1 2 4; do
-            run_x265 "Frame threads $ft"    $X265 --preset medium --frame-threads $ft   --crf 28 --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          done
-          ffmpeg -y -f lavfi -i testsrc=duration=1:size=1280x720:rate=30 -pix_fmt yuv420p testdata/test_420_1280x720.yuv
-          for ls in 0 2 4; do
-            run_x265 "Lookahead slices $ls" $X265 --preset medium --lookahead-slices $ls --crf 28 --input-res 1280x720 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_1280x720.yuv || FAIL=$((FAIL+1))
-          done
-          run_x265 "Pools=none"             $X265 --preset ultrafast --pools none --crf 28 --input-res 832x480 --fps 30 --frames 30 -o /tmp/out.hevc testdata/test_420_832x480.yuv || FAIL=$((FAIL+1))
-          rm -f /tmp/out.hevc
-          echo ""
-          echo "==================== ENCODING SUMMARY ===================="
-          cat /tmp/summary.log 2>/dev/null || true
-          echo "=========================================================="
-          echo "=== Threading Results FAIL=$FAIL ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/threading.log 2>/dev/null || true
-          test $FAIL -eq 0
-
-      - name: Write step summary
-        if: always()
-        run: |
-          {
-            echo "## Threading & Parallelism"
-            echo ""
-            echo "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
-            echo "|------|-------:|----:|---------------:|-------:|"
-            if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
-              while IFS= read -r line; do
-                [ -z "${line//[[:space:]]/}" ] && continue
-                label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-                rest=$(echo "$line" | cut -d'|' -f2-)
-                frames=$(echo "$rest" | grep -oP 'encoded \K\d+' || true)
-                fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-                bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-                qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
-                echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-              done < /tmp/summary.log
-            else
-              echo "| _no data_ | | | | |"
-            fi
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-threading
-          path: summaries/*.log
-          retention-days: 3
 
   test-10bit-12bit-encoding:
     name: "Test 10-bit & 12-bit Encoding"
@@ -1194,7 +1029,12 @@ jobs:
         run: sudo cp /home/runner/apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
       - name: Install runtime dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnuma1 ffmpeg
+        run: |
+          if ! dpkg-query -W -f='${db:Status-Status}' libnuma1 2>/dev/null | grep -qx installed ||
+              ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libnuma1 ffmpeg
+          fi
 
       - name: Prepare apt cache
         if: always()
@@ -1203,6 +1043,7 @@ jobs:
           cp -n /var/cache/apt/archives/*.deb /home/runner/apt-archives/ 2>/dev/null || true
 
       - name: Run tests
+        id: run-tests
         run: |
           chmod +x dist/10bit/x265 dist/12bit/x265
           X265_10=$(pwd)/dist/10bit/x265
@@ -1243,16 +1084,23 @@ jobs:
           cat /tmp/summary.log 2>/dev/null || true
           echo "=========================================================="
           echo "=== 10-bit/12-bit Encoding Results FAIL=$FAIL ==="
-          mkdir -p summaries && cp /tmp/summary.log summaries/10bit-12bit-encoding.log 2>/dev/null || true
           test $FAIL -eq 0
 
       - name: Write step summary
         if: always()
         run: |
+          case '${{ steps.run-tests.outcome }}' in
+            success) test_result='通过' ;;
+            failure) test_result='失败' ;;
+            cancelled) test_result='已取消' ;;
+            skipped) test_result='已跳过' ;;
+            *) test_result='未知' ;;
+          esac
           {
-            echo "## 10-bit & 12-bit Encoding"
+            echo '<details>'
+            echo "<summary>10 位与 12 位编码 · $test_result</summary>"
             echo ""
-            echo "| Test | Depth | Frames | FPS | Bitrate (kb/s) | Avg QP |"
+            echo "| 测试项 | 位深 | 帧数 | 帧率（帧/秒） | 码率（kb/s） | 平均 QP |"
             echo "|------|:-----:|-------:|----:|---------------:|-------:|"
             if [ -f /tmp/summary.log ] && grep -qv '^[[:space:]]*$' /tmp/summary.log 2>/dev/null; then
               while IFS= read -r line; do
@@ -1267,163 +1115,27 @@ jobs:
                 echo "| \`${label:-?}\` | ${depth} | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
               done < /tmp/summary.log
             else
-              echo "| _no data_ | | | | | |"
+              echo "| _无编码数据_ | | | | | |"
             fi
             echo ""
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload summaries
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: summaries-10bit-12bit-encoding
-          path: summaries/*.log
-          retention-days: 3
-
   summary-report:
-    name: "Pipeline Summary Report"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
     if: always()
     needs:
+      - build-8bit
+      - build-10bit
+      - build-12bit
+      - build-multilib-component
       - build-multilib
-      - test-cli-presets
-      - test-rate-control
+      - test-8bit-short-suites
       - test-encoding-features
-      - test-analysis-save-load
       - test-video-and-validation
-      - test-threading
       - test-10bit-12bit-encoding
-    steps:
-      - name: Download all summaries
-        uses: actions/download-artifact@v8
-        with:
-          pattern: summaries-*
-          merge-multiple: true
-          path: summaries
-
-      - name: Install bc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bc
-
-      - name: Generate report
-        run: |
-          # Helper: write to both stdout and GITHUB_STEP_SUMMARY
-          w() { echo "$@" | tee -a "$GITHUB_STEP_SUMMARY"; }
-
-          parse_log() {
-            local f="$1"
-            while IFS= read -r line; do
-              [ -z "${line//[[:space:]]/}" ] && continue
-              local label rest frames fps bitrate qp
-              label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-              rest=$(echo "$line" | cut -d'|' -f2-)
-              frames=$(echo "$rest" | grep -oP 'encoded \K\d+' || true)
-              fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-              bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-              qp=$(echo "$rest" | grep -oP 'Avg QP:\K[\d.]+' || true)
-              echo "| \`${label:-?}\` | ${frames:--} | ${fps:--} | ${bitrate:--} | ${qp:--} |"
-            done < "$f"
-          }
-
-          # ── Aggregate pass: collect totals, best/worst FPS, highest bitrate ──
-          suite_count=0
-          total_encodes=0
-          total_fps_sum=0
-          fps_count=0
-          best_fps=0; best_fps_label=""
-          worst_fps=999999; worst_fps_label=""
-          highest_bitrate=0; highest_br_label=""
-
-          for f in summaries/*.log; do
-            [ -f "$f" ] || continue
-            suite_count=$((suite_count + 1))
-            while IFS= read -r line; do
-              [ -z "${line//[[:space:]]/}" ] && continue
-              label=$(echo "$line" | sed 's/^ *//' | cut -d'|' -f1 | sed 's/ *$//')
-              rest=$(echo "$line" | cut -d'|' -f2-)
-              fps=$(echo "$rest" | grep -oP '\(\K[\d.]+(?= fps\))' || true)
-              bitrate=$(echo "$rest" | grep -oP '[\d.]+(?= kb/s)' || true)
-              if [ -n "$fps" ]; then
-                total_encodes=$((total_encodes + 1))
-                total_fps_sum=$(echo "$total_fps_sum + $fps" | bc 2>/dev/null || echo "$total_fps_sum")
-                fps_count=$((fps_count + 1))
-                if [ "$(echo "$fps > $best_fps" | bc 2>/dev/null)" = "1" ]; then
-                  best_fps=$fps; best_fps_label=$label
-                fi
-                if [ "$(echo "$fps < $worst_fps" | bc 2>/dev/null)" = "1" ]; then
-                  worst_fps=$fps; worst_fps_label=$label
-                fi
-              fi
-              if [ -n "$bitrate" ]; then
-                if [ "$(echo "$bitrate > $highest_bitrate" | bc 2>/dev/null)" = "1" ]; then
-                  highest_bitrate=$bitrate; highest_br_label=$label
-                fi
-              fi
-            done < "$f"
-          done
-
-          avg_fps="N/A"
-          [ "$fps_count" -gt 0 ] && avg_fps=$(echo "scale=2; $total_fps_sum / $fps_count" | bc 2>/dev/null || echo "N/A")
-
-          # ── Header ──
-          w "# x265 CI — Encoding Performance Report"
-          w ""
-          w "> Commit \`$GITHUB_SHA\` · Ref \`$GITHUB_REF_NAME\`"
-          w ""
-
-          # ── Aggregate statistics table ──
-          w "## Aggregate Statistics"
-          w ""
-          w "| Metric | Value |"
-          w "|--------|-------|"
-          w "| Test suites | $suite_count |"
-          w "| Total encodes | $total_encodes |"
-          w "| Average FPS | $avg_fps |"
-          if [ -n "$best_fps_label" ]; then
-            w "| Fastest encode | \`$best_fps_label\` — **${best_fps} fps** |"
-          fi
-          if [ "$fps_count" -gt 0 ] && [ -n "$worst_fps_label" ] && [ "$worst_fps" != "999999" ]; then
-            w "| Slowest encode | \`$worst_fps_label\` — **${worst_fps} fps** |"
-          fi
-          if [ -n "$highest_br_label" ]; then
-            w "| Highest bitrate | \`$highest_br_label\` — **${highest_bitrate} kb/s** |"
-          fi
-          w ""
-
-          # ── Per-suite tables ──
-          w "---"
-          w ""
-
-          declare -A SUITE_TITLES
-          SUITE_TITLES["cli-presets"]="CLI Presets & Tune Modes"
-          SUITE_TITLES["rate-control"]="Rate Control Modes"
-          SUITE_TITLES["encoding-features"]="Encoding Features (incl. Quality Metrics, MCSTF/SBRC/Interlace)"
-          SUITE_TITLES["analysis-save-load"]="Analysis Save/Load"
-          SUITE_TITLES["video-and-validation"]="Real-World Video & Bitstream Validation"
-          SUITE_TITLES["threading"]="Threading & Parallelism"
-          SUITE_TITLES["10bit-12bit-encoding"]="10-bit & 12-bit Encoding"
-
-          # Fixed display order
-          for suite in cli-presets rate-control encoding-features analysis-save-load \
-                       video-and-validation threading 10bit-12bit-encoding; do
-            f="summaries/${suite}.log"
-            [ -f "$f" ] || continue
-            title="${SUITE_TITLES[$suite]:-$suite}"
-            count=$(grep -c '[^[:space:]]' "$f" || true)
-            w "### $title ($count encodes)"
-            w ""
-            w "| Test | Frames | FPS | Bitrate (kb/s) | Avg QP |"
-            w "|------|-------:|----:|---------------:|-------:|"
-            parse_log "$f" | tee -a "$GITHUB_STEP_SUMMARY"
-            w ""
-          done
-
-          # ── Console-only plain-text summary ──
-          echo ""
-          echo "================================================================"
-          echo "  TOTALS : $total_encodes encodes | AVG FPS: $avg_fps"
-          if [ "$fps_count" -gt 0 ]; then
-            echo "  FASTEST: $best_fps_label @ ${best_fps} fps"
-            echo "  SLOWEST: $worst_fps_label @ ${worst_fps} fps"
-          fi
-          echo "================================================================"
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summary.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

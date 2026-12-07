@@ -20,8 +20,11 @@ WORKFLOW_GUARD_SUITE = (
     ('python', '.github/scripts/test_check_ci_guards_data.py'),
     ('python', '.github/scripts/test_check_release_peer.py'),
     ('python', '.github/scripts/test_check_linux_ci_graph.py'),
+    ('python', '.github/scripts/test_check_windows_cache_modes.py'),
+    ('python', '.github/scripts/test_check_workflow_summary.py'),
 )
 PROFDATA_GUARD_SUITE = WORKFLOW_GUARD_SUITE + (
+    ('python', '.github/scripts/test_check_profiling_tool_selection.py'),
     ('python', '.github/scripts/check_profdata_metadata.py', '--self-test'),
     ('python', '.github/scripts/test_check_profdata_metadata.py'),
 )

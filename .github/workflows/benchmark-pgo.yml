@@ -25,6 +25,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  summary-report:
+    if: always()
+    needs: [isolated, concurrent]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summary.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}
+
   isolated:
     runs-on: windows-latest
     timeout-minutes: 40

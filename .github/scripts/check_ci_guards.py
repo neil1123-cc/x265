@@ -204,12 +204,12 @@ def validate_profiling_smoke_helper(repo_root, bash):
             'case "$target_cpu:${PROFILING_CPU_UNSUPPORTED:-0}" in',
             'runtime_smoke_enabled=1',
             'if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 0 ]; then',
-            'summary_title=',
             'profile_smoke_output=',
             'dist_exe=',
-            './profdata-dist/llvm-profdata.exe merge -o "$profdata" "$LLVM_PROFILE_FILE"',
-            './profdata-dist/llvm-profdata.exe show "$profdata" >/dev/null',
+            '"$llvm_profdata" merge -o "$profdata" "$LLVM_PROFILE_FILE"',
+            '"$llvm_profdata" show "$profdata" >/dev/null',
             'cp "${build_dir}/x265-profiling.exe" "$dist_exe"',
+            'test -s "$dist_exe"',
         ),
         required_message='profiling smoke helper missing detail',
     )
@@ -5486,7 +5486,8 @@ def validate_required_snippets(repo_root, bash):
         fail('Build PGO may publish only when inputs.publish is true', build_pgo_path)
     if build_pgo.get('permissions') != {'contents': 'read'} or pgo_publish.get('permissions') != {'contents': 'write'}:
         fail('Build PGO must grant contents write permission only to the publish job', build_pgo_path)
-    if any('permissions' in job for name, job in pgo_jobs.items() if name != 'publish'):
+    if any(job.get('permissions') != ({'contents': 'read', 'actions': 'read'} if name == 'summary-report' else None)
+           for name, job in pgo_jobs.items() if name != 'publish'):
         fail('Build PGO must grant contents write permission only to the publish job', build_pgo_path)
     if build_pgo.get('concurrency') != {
         'group': "${{ github.workflow }}-${{ github.ref }}-x86-64-${{ inputs.profile_target || 'all' }}",
@@ -5809,6 +5810,11 @@ def validate_build_pr_fast_gate(repo_root):
     build_path = repo_root / BUILD_WORKFLOW
     parsed = load_yaml(repo_root, BUILD_WORKFLOW)
     on_block = workflow_on(parsed, build_path)
+    push = on_block.get('push', {})
+    if push.get('paths-ignore') != ['readme.md', 'CONTRIBUTING.md', 'SECURITY.md', 'doc/reST/**'] or 'paths' in push:
+        fail('Build push filter must ignore only the explicit documentation paths', build_path)
+    if push.get('branches') != ['**'] or push.get('tags') != ['**'] or 'workflow_dispatch' not in on_block:
+        fail('Build must retain branch, tag, and manual triggers', build_path)
     pull_request = on_block.get('pull_request')
     if not isinstance(pull_request, dict):
         fail('Build workflow must define pull_request trigger for pre-merge CI', build_path)
@@ -6025,12 +6031,15 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
 
 
 def validate_job_timeouts(repo_root):
-    for relative_path in (BUILD_WORKFLOW, BUILD_PROFILING_WORKFLOW, BUILD_PGO_WORKFLOW, UPDATE_DEPS_WORKFLOW):
+    for relative_path in (BUILD_WORKFLOW, BUILD_PROFILING_WORKFLOW, BUILD_PGO_WORKFLOW, UPDATE_DEPS_WORKFLOW,
+                          '.github/workflows/summary.yml'):
         path = repo_root / relative_path
         jobs = workflow_jobs(load_yaml(repo_root, relative_path), path)
         for job_name, job in jobs.items():
             if not isinstance(job, dict):
                 fail(f'workflow job {job_name} must map to a job definition', path)
+            if job.get('uses') == './.github/workflows/summary.yml':
+                continue
             timeout = job.get('timeout-minutes')
             if not isinstance(timeout, int) or timeout <= 0:
                 fail(f'{path.name} job {job_name} must declare a positive timeout-minutes', path)
@@ -6206,7 +6215,7 @@ def validate_pgo_fetch_scope(repo_root):
         'echo "PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"',
         'echo "::warning::PGO profdata fetch failed: target=${target} branch=${branch} status=${fetch_status}"',
         'echo "PGO profdata fetch failed: target=${target} branch=${branch} status=${fetch_status}"',
-        'summary_note="fetch failed with status ${fetch_status}"',
+        'summary_note="拉取失败，退出码 ${fetch_status}"',
         'echo "::warning::PGO profdata unavailable: target=${target} branch=${branch}"',
         'echo "PGO profdata unavailable: target=${target} branch=${branch}"',
         'if ! metadata_check_output=$(python .github/scripts/check_profdata_metadata.py "$metadata_path" "${metadata_check_args[@]}" 2>&1); then',
@@ -6233,7 +6242,7 @@ def validate_pgo_fetch_scope(repo_root):
         'metadata_check_args+=(--require-target-cpu)',
         'metadata_check_args+=(--current-toolchain="$current_toolchain")',
         'echo "::warning::PGO profdata metadata missing: target=${target} branch=${branch}"',
-        'summary_note="metadata missing"',
+        'summary_note="缺少元数据"',
         'rm -f "$metadata_path"',
         'rm -rf ../build/profiles',
         'profdata_branch_for() {',
@@ -6254,7 +6263,7 @@ def validate_pgo_fetch_scope(repo_root):
     if any('8b-lib' in line or '12b-lib' in line for line in active_lines):
         fail('Build workflow Fetch PGO Profdata must only fetch all-target profdata', path)
     for index, line in enumerate(active_lines):
-        if 'summary_note="metadata missing"' in line:
+        if 'summary_note="缺少元数据"' in line:
             tail = active_lines[index + 1:index + 10]
             if not any(line == 'append_pgo_status "$target" unavailable "$branch" "$summary_note"' for line in tail):
                 fail('Build workflow Fetch PGO Profdata must record missing metadata before returning', path)
@@ -6692,8 +6701,8 @@ def validate_package_scope(repo_root, bash):
         ('strip -s "$dll"', 'Build Profiling workflow Package LLVM Profdata Tool must strip packaged DLL dependencies'),
         ('packaged_dll_count=$((packaged_dll_count + 1))', 'Build Profiling workflow Package LLVM Profdata Tool must count packaged DLLs'),
         ('if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then', 'Build Profiling workflow Package LLVM Profdata Tool must write a package summary only when GITHUB_STEP_SUMMARY is available'),
-        ('echo "### LLVM profdata package"', 'Build Profiling workflow Package LLVM Profdata Tool must title the step summary for llvm-profdata packaging'),
-        ('echo "| tool | version | packaged_dlls |"', 'Build Profiling workflow Package LLVM Profdata Tool must write the package summary table header'),
+        ('echo "### LLVM profdata 工具包"', 'Build Profiling workflow Package LLVM Profdata Tool must title the step summary for llvm-profdata packaging'),
+        ('echo "| 工具 | 版本 | 打包 DLL 数量 |"', 'Build Profiling workflow Package LLVM Profdata Tool must write the package summary table header'),
         ('echo "| $llvm_profdata | $version | $packaged_dll_count |"', 'Build Profiling workflow Package LLVM Profdata Tool must record tool path, version, and packaged DLL count in the step summary'),
     ):
         require_active_line_contains(active_lines, required, profiling_path, message)

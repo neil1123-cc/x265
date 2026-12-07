@@ -135,11 +135,14 @@ jobs:
     - name: Prepare Artifact Directories
       run: |
         rm -rf dist profdata-dist
-        mkdir -p dist profdata-dist
+        mkdir -p dist
 
     - name: Package LLVM Profdata Tool
       id: llvm_profdata
+      env:
+        TARGET_CPU: ${{ matrix.target_cpu }}
       run: |
+        set -eo pipefail
         llvm_profdata=$(command -v llvm-profdata.exe || command -v llvm-profdata)
         test -n "$llvm_profdata"
         [ -f "$llvm_profdata" ] || llvm_profdata="${llvm_profdata}.exe"
@@ -151,6 +154,14 @@ jobs:
         version=$("$llvm_profdata" --version | sed -nE 's/.*LLVM version ([0-9]+(\.[0-9]+)+).*/\1/p' | head -1)
         test -n "$version"
         echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "LLVM profdata $version from $llvm_profdata"
+
+        if [ "$TARGET_CPU" != x86-64 ]; then
+          echo "PROFILING_LLVM_PROFDATA=$llvm_profdata" >> "$GITHUB_ENV"
+          exit 0
+        fi
+
+        mkdir -p profdata-dist
         cp "$llvm_profdata" profdata-dist/
 
         declare -A seen
@@ -207,12 +218,16 @@ jobs:
         done
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           {
-            echo "### LLVM profdata package"
+            echo '<details>'
+            echo "<summary>LLVM profdata 工具包 · $TARGET_CPU</summary>"
             echo
-            echo "| tool | version | packaged_dlls |"
+            echo "### LLVM profdata 工具包"
+            echo
+            echo "| 工具 | 版本 | 打包 DLL 数量 |"
             echo "| --- | --- | --- |"
             echo "| $llvm_profdata | $version | $packaged_dll_count |"
             echo
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
         fi
 
@@ -232,6 +247,7 @@ jobs:
         enable-lsmash: 'ON'
 
     - name: Smoke, Package, and Verify 8b-lib
+      id: smoke_8b
       run: |
         TARGET_CPU="${{ matrix.target_cpu }}" bash x265/.github/scripts/profiling_smoke_package_verify.sh 8b-lib
 
@@ -244,6 +260,7 @@ jobs:
         enable-lsmash: 'ON'
 
     - name: Smoke, Package, and Verify 12b-lib
+      id: smoke_12b
       run: |
         TARGET_CPU="${{ matrix.target_cpu }}" bash x265/.github/scripts/profiling_smoke_package_verify.sh 12b-lib
 
@@ -256,8 +273,30 @@ jobs:
         enable-lsmash: 'ON'
 
     - name: Smoke, Package, and Verify All
+      id: smoke_all
       run: |
         TARGET_CPU="${{ matrix.target_cpu }}" bash x265/.github/scripts/profiling_smoke_package_verify.sh all
+
+    - name: Report Profiling Smoke Results
+      if: ${{ always() && (steps.smoke_8b.outputs.row != '' || steps.smoke_12b.outputs.row != '' || steps.smoke_all.outputs.row != '') }}
+      shell: bash
+      env:
+        SMOKE_8B_ROW: ${{ steps.smoke_8b.outputs.row }}
+        SMOKE_12B_ROW: ${{ steps.smoke_12b.outputs.row }}
+        SMOKE_ALL_ROW: ${{ steps.smoke_all.outputs.row }}
+      run: |
+        {
+          echo '<details>'
+          echo '<summary>插桩构建冒烟测试 · ${{ matrix.target_cpu }}</summary>'
+          echo
+          echo '### 插桩构建冒烟测试与已暂存的可执行文件'
+          echo
+          echo '| 配置 | MP4 往返帧数 | 8 位链接验证 | 12 位链接验证 | profraw | profdata |'
+          echo '| --- | --- | --- | --- | --- | --- |'
+          printf '%s\n' "$SMOKE_8B_ROW" "$SMOKE_12B_ROW" "$SMOKE_ALL_ROW" | sed '/^$/d'
+          echo
+          echo '</details>'
+        } >> "$GITHUB_STEP_SUMMARY"
 
     - name: Compiler cache statistics
       if: always() && env.CCACHE_DIR != ''
@@ -369,3 +408,13 @@ jobs:
         generate_release_notes: false
         prerelease: false
         make_latest: false
+
+  summary-report:
+    needs: [validate-guardrails, build, publish-release]
+    if: ${{ always() }}
+    uses: ./.github/workflows/summary.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      needs-json: ${{ toJSON(needs) }}

@@ -6,6 +6,11 @@ on:
       - '**'
     tags:
       - '**'
+    paths-ignore:
+      - 'readme.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'doc/reST/**'
   pull_request:
     branches:
       - '**'
@@ -1071,6 +1076,10 @@ jobs:
             local status="$2"
             local branch="$3"
             local note="$4"
+            case "$status" in
+              hit) status='已命中' ;;
+              unavailable) status='不可用' ;;
+            esac
             note=$(printf '%s' "$note" | tr '\n|' ';/' | cut -c1-180)
             printf '| %s | %s | %s | %s | %s |\n' "${{ matrix.target_cpu }}" "$profile_target" "$status" "$branch" "$note" >> ../build/pgo-status.md
           }
@@ -1082,7 +1091,7 @@ jobs:
             local source_path="$4"
             local report_unavailable="${5:-true}"
             local destination="../build/x265-${target}.profdata"
-            local summary_note="branch unavailable"
+            local summary_note="分支不可用"
 
             local fetch_output fetch_status
             set +e
@@ -1092,23 +1101,23 @@ jobs:
             if [ "$fetch_status" -ne 0 ]; then
               if printf '%s\n' "$fetch_output" | grep -qi "couldn't find remote ref"; then
                 echo "PGO profdata branch missing: $branch"
-                summary_note="missing branch ${branch}"
+                summary_note="缺少分支 ${branch}"
               elif [ "$fetch_status" -eq 124 ]; then
                 if [ "$report_unavailable" = true ]; then
                   echo "::warning::PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"
                 else
                   echo "PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"
                 fi
-                summary_note="fetch timed out after 180s"
+                summary_note="拉取超时（180 秒）"
               else
                 if [ "$report_unavailable" = true ] && [ "${CI_FULL_EVENT}" != 'true' ]; then
                   echo "::warning::PGO profdata fetch failed: target=${target} branch=${branch} status=${fetch_status}"
                   printf '%s\n' "$fetch_output"
-                  summary_note="fetch failed with status ${fetch_status}"
+                  summary_note="拉取失败，退出码 ${fetch_status}"
                 else
                   echo "PGO profdata fetch failed: target=${target} branch=${branch} status=${fetch_status}"
                   printf '%s\n' "$fetch_output"
-                  summary_note="fetch failed with status ${fetch_status}"
+                  summary_note="拉取失败，退出码 ${fetch_status}"
                 fi
               fi
               rm -f "$destination"
@@ -1164,15 +1173,18 @@ jobs:
                 if [ "$report_unavailable" = true ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
                   {
                     echo
-                    echo "#### Rejected PGO metadata"
+                    echo '<details>'
+                    echo "<summary>PGO 元数据校验未通过 · ${{ matrix.target_cpu }} · $target</summary>"
                     echo
-                    echo "- target_cpu: ${{ matrix.target_cpu }}"
-                    echo "- profile_target: ${target}"
-                    echo "- branch: ${branch}"
+                    echo "- 目标 CPU：${{ matrix.target_cpu }}"
+                    echo "- 配置目标：${target}"
+                    echo "- 分支：${branch}"
                     echo
                     echo '```text'
                     printf '%s\n' "$metadata_check_output" | head -20
                     echo '```'
+                    echo
+                    echo '</details>'
                   } >> "$GITHUB_STEP_SUMMARY"
                 fi
                 if [ "$report_unavailable" = true ]; then
@@ -1184,7 +1196,7 @@ jobs:
                     [ -n "$line" ] && echo "PGO profdata metadata rejected during fallback probe: target=${target} branch=${branch}: $line"
                   done <<< "$metadata_check_output"
                 fi
-                summary_note="metadata rejected: $(printf '%s' "$metadata_check_output" | tr '\n' ';' | cut -c1-180)"
+                summary_note="元数据校验未通过：$(printf '%s' "$metadata_check_output" | tr '\n' ';' | cut -c1-180)"
                 rm -f "$metadata_path"
                 rm -rf ../build/profiles
                 rm -f "$destination"
@@ -1194,7 +1206,7 @@ jobs:
                 return 1
               fi
               printf '%s\n' "$metadata_check_output"
-              summary_note="metadata validated"
+              summary_note="元数据校验通过"
               rm -rf ../build/profiles
             else
               if [ "$report_unavailable" = true ]; then
@@ -1202,7 +1214,7 @@ jobs:
               else
                 echo "PGO profdata metadata missing: target=${target} branch=${branch}"
               fi
-              summary_note="metadata missing"
+              summary_note="缺少元数据"
               rm -f "$metadata_path"
               rm -rf ../build/profiles
               rm -f "$destination"
@@ -1219,7 +1231,7 @@ jobs:
                 echo "PGO profdata file missing: target=${target} branch=${branch} path=${source_path}"
               fi
               rm -f "$destination"
-              summary_note="profdata file missing at ${source_path}"
+              summary_note="缺少 profdata 文件：${source_path}"
               if [ "$report_unavailable" = true ]; then
                 append_pgo_status "$target" unavailable "$branch" "$summary_note"
               fi
@@ -1261,15 +1273,21 @@ jobs:
           }
 
           {
-            echo "### PGO profdata status"
+            echo "### PGO 数据状态"
             echo
-            echo "| target_cpu | profile_target | status | branch | notes |"
+            echo "| 目标 CPU | 配置目标 | 状态 | 分支 | 说明 |"
             echo "| --- | --- | --- | --- | --- |"
           } > ../build/pgo-status.md
 
           fetch_profdata_with_fallback all x265.profdata || true
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            cat ../build/pgo-status.md >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo '<details><summary>PGO 数据选择 — ${{ matrix.target_cpu }}</summary>'
+              echo
+              cat ../build/pgo-status.md
+              echo
+              echo '</details>'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Smoke Test L-SMASH
@@ -1690,20 +1708,6 @@ jobs:
           path: .nasm-cache
           key: ${{ steps.compiler-cache.outputs.nasm-key }}
 
-      - name: Runtime Smoke Boundary Summary
-        run: |
-          {
-            echo "### Runtime smoke boundary"
-            echo
-            echo "| target_cpu | build | runtime_smoke | reason |"
-            echo "| --- | --- | --- | --- |"
-            if [ "${{ matrix.target_cpu }}" = "x86-64" ]; then
-              echo "| ${{ matrix.target_cpu }} | yes | yes | baseline runner ISA |"
-            else
-              echo "| ${{ matrix.target_cpu }} | yes | no | GitHub runner host may not support target-specific instructions |"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Runtime Smokes (All CLI)
         if: matrix.target_cpu == 'x86-64'
         run: bash x265/.github/scripts/runtime_smoke_suite.sh all
@@ -1862,3 +1866,13 @@ jobs:
         generate_release_notes: false
         prerelease: false
         make_latest: false
+
+  summary-report:
+    if: always()
+    needs: [validate-ci-guardrails, validate-deps-cache-suffix, cxx20-warning-scan, cxx20-gcc-compile-commands, cxx20-linux-gcc-compile-commands, linux-clang-sanitizers, build, publish-release]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summary.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}

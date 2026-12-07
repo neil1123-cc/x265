@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 profile_class="${1:-}"
 target_cpu="${TARGET_CPU:-}"
 
@@ -43,12 +42,10 @@ profile_smoke_output="profile_smoke_${smoke_suffix}.hevc"
 profraw="profile-smoke-${smoke_suffix}.profraw"
 profdata="profile-smoke-${smoke_suffix}.profdata"
 dist_exe="dist/x265-profiling-win64-${target_cpu}-${profile_class}.exe"
-summary_title="${profile_class} profiling smoke"
-summary_roundtrip_label="$profile_class"
 
 runtime_smoke_enabled=0
-linked_8b_smoke_status=n/a
-linked_12b_smoke_status=n/a
+linked_8b_smoke_status=不适用
+linked_12b_smoke_status=不适用
 
 linked_8b_smoke_input=profile_smoke_input_all_8b.y4m
 linked_8b_smoke_output=profile_smoke_all_8b.hevc
@@ -82,52 +79,51 @@ if [ "$runtime_smoke_enabled" -eq 1 ]; then
   ffmpeg -hide_banner -loglevel error -i "$runtime_output" -c:v rawvideo -pix_fmt "$roundtrip_pix_fmt" -strict -1 "$roundtrip_output"
   test -s "$roundtrip_output"
   frame_count=$(grep -aob 'FRAME' "$roundtrip_output" | wc -l || true)
-  echo "${summary_roundtrip_label} roundtrip FRAME tokens: ${frame_count:-missing}"
+  echo "${profile_class} roundtrip FRAME tokens: ${frame_count:-missing}"
   test "$frame_count" = "12"
 else
-  frame_count=skipped
+  frame_count=已跳过
   echo "Skipping runtime smoke for target CPU $target_cpu; GitHub runner host may not support the emitted instructions"
 fi
 
-./profdata-dist/llvm-profdata.exe --version
+if [ "$target_cpu" = x86-64 ]; then
+  llvm_profdata=./profdata-dist/llvm-profdata.exe
+else
+  llvm_profdata="${PROFILING_LLVM_PROFDATA:?missing validated llvm-profdata for profiling smoke}"
+fi
+
 rm -f "$profraw" "$profdata"
 if [ "${PROFILING_CPU_UNSUPPORTED:-0}" -eq 0 ]; then
   export LLVM_PROFILE_FILE="$PWD/$profraw"
   run_profile_smoke "$output_depth" "$roundtrip_pix_fmt" "$profile_smoke_input" "$profile_smoke_output"
   test -s "$LLVM_PROFILE_FILE"
-  ./profdata-dist/llvm-profdata.exe merge -o "$profdata" "$LLVM_PROFILE_FILE"
+  "$llvm_profdata" merge -o "$profdata" "$LLVM_PROFILE_FILE"
   test -s "$profdata"
-  ./profdata-dist/llvm-profdata.exe show "$profdata" >/dev/null
+  "$llvm_profdata" show "$profdata" >/dev/null
 
   if [ "$profile_class" = all ]; then
     run_profile_smoke 8 yuv420p "$linked_8b_smoke_input" "$linked_8b_smoke_output"
-    linked_8b_smoke_status=ok
+    linked_8b_smoke_status=通过
 
     run_profile_smoke 12 yuv420p12le "$linked_12b_smoke_input" "$linked_12b_smoke_output"
-    linked_12b_smoke_status=ok
+    linked_12b_smoke_status=通过
   fi
 else
   echo "Skipping profile generation smoke for $target_cpu; the runner lacks required CPU features"
-  profraw=skipped
-  profdata=skipped
+  profraw=已跳过
+  profdata=已跳过
   if [ "$profile_class" = all ]; then
-    linked_8b_smoke_status=skipped
-    linked_12b_smoke_status=skipped
+    linked_8b_smoke_status=已跳过
+    linked_12b_smoke_status=已跳过
   fi
-fi
-
-if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-  {
-    echo "### $summary_title"
-    echo "- target_cpu: $target_cpu"
-    echo "- standard: gnu++20"
-    echo "- mp4_roundtrip_frames: $frame_count"
-    echo "- linked_8b_smoke: $linked_8b_smoke_status"
-    echo "- linked_12b_smoke: $linked_12b_smoke_status"
-    echo "- profraw: $profraw"
-    echo "- profdata: $profdata"
-  } >> "$GITHUB_STEP_SUMMARY"
 fi
 
 strip -s "${build_dir}/x265-profiling.exe"
 cp "${build_dir}/x265-profiling.exe" "$dist_exe"
+test -s "$dist_exe"
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'row=| %s | %s | %s | %s | %s | %s |\n' \
+    "$profile_class" "$frame_count" "$linked_8b_smoke_status" "$linked_12b_smoke_status" \
+    "$profraw" "$profdata" >> "$GITHUB_OUTPUT"
+fi

@@ -22,6 +22,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  summary-report:
+    if: always()
+    needs: update-deps
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summary.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}
+
   update-deps:
     runs-on: ubuntu-latest
     timeout-minutes: 30

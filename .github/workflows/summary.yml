@@ -1,0 +1,28 @@
+name: CI 汇总
+
+on:
+  workflow_call:
+    inputs:
+      needs-json:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  summary:
+    name: CI 汇总
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: 生成工作流汇总
+        env:
+          NEEDS_JSON: ${{ inputs.needs-json }}
+          GH_TOKEN: ${{ github.token }}
+        run: python -B .github/scripts/write_workflow_summary.py

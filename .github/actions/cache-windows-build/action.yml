@@ -34,13 +34,27 @@ runs:
       shell: msys2 {0}
       env:
         CACHE_COMPILER: ${{ inputs.compiler }}
-        NASM_INPUTS_HASH: ${{ hashFiles('x265/source/common/x86/**', 'x265/source/CMakeLists.txt', 'x265/source/common/CMakeLists.txt', 'x265/source/cmake/*ASM*', 'x265/.github/scripts/cache_nasm.py', 'x265/.github/scripts/nasm_ci_rules.cmake', 'x265/.github/scripts/build_x265_profiling.sh', 'x265/.github/actions/cache-windows-build/action.yml', 'x265/.github/actions/build-x265-profiling/action.yml', 'x265/.github/workflows/build*.yml') }}
+        CACHE_KIND: ${{ inputs.kind }}
+        CACHE_CPU: ${{ inputs.target-cpu }}
+        NASM_INPUTS_HASH: ${{ hashFiles('x265/source/common/x86/**', 'x265/source/CMakeLists.txt', 'x265/source/common/CMakeLists.txt', 'x265/source/cmake/*ASM*', 'x265/.github/scripts/cache_nasm.py', 'x265/.github/scripts/nasm_ci_rules.cmake', 'x265/.github/scripts/build_x265_profiling.sh', 'x265/.github/actions/cache-windows-build/action.yml', 'x265/.github/actions/build-x265-profiling/action.yml') }}
       run: |
         set -euo pipefail
         cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.ccache")"
         link_cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.thinlto-cache")"
         launcher="$(cygpath -am "$(command -v ccache)")"
         toolchain="$("$CACHE_COMPILER" -dumpversion)-$(ccache --version | head -1 | awk '{print $3}')"
+        cache_prefix="x265-build-v1-$RUNNER_OS-$toolchain-$CACHE_KIND-$CACHE_CPU-"
+        cache_mode="$GITHUB_EVENT_NAME"
+        if [[ "$CACHE_KIND" == release || "$CACHE_KIND" == diagnostics-clang ]]; then
+          # Tag pushes and manual builds compile the same full configuration.
+          cache_mode=daily
+          if [[ "${CI_FULL_EVENT:-false}" == true ]]; then
+            cache_mode=full
+          fi
+        else
+          echo "legacy-restore-prefix=$cache_prefix" >> "$GITHUB_OUTPUT"
+        fi
+        echo "compiler-cache-prefix=$cache_prefix$cache_mode-" >> "$GITHUB_OUTPUT"
         {
           echo "CCACHE_DIR=$cache_dir"
           echo "CCACHE_COMPILERCHECK=content"
@@ -49,7 +63,6 @@ runs:
           echo "CMAKE_CXX_COMPILER_LAUNCHER=$launcher"
           echo "X265_THINLTO_FLAGS=-Wl,--thinlto-cache-dir=\"$link_cache_dir\" -Wl,--thinlto-cache-policy=cache_size_bytes=256m"
         } >> "$GITHUB_ENV"
-        echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
         if nasm=$(command -v nasm.exe); then
           nasm_path=$(cygpath -am "$nasm")
           nasm_hash=$(sha256sum "$nasm" | cut -d ' ' -f 1)
@@ -73,10 +86,10 @@ runs:
         path: |
           .ccache
           .thinlto-cache
-        key: x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-${{ github.event_name }}-${{ github.sha }}
+        key: ${{ steps.config.outputs.compiler-cache-prefix }}${{ github.sha }}
         restore-keys: |
-          x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-${{ github.event_name }}-
-          x265-build-v1-${{ runner.os }}-${{ steps.config.outputs.toolchain }}-${{ inputs.kind }}-${{ inputs.target-cpu }}-
+          ${{ steps.config.outputs.compiler-cache-prefix }}
+          ${{ steps.config.outputs.legacy-restore-prefix }}
 
     # Exact input generations bound the cache; only x86-64 publishes it.
     - name: Restore shared NASM cache

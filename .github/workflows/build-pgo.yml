@@ -29,6 +29,16 @@ env:
   PROFILE_TARGET: ${{ inputs.profile_target || 'all' }}
 
 jobs:
+  summary-report:
+    if: always()
+    needs: [validate-guardrails, generate, train, merge, publish]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summary.yml
+    with:
+      needs-json: ${{ toJSON(needs) }}
+
   validate-guardrails:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -34,6 +34,7 @@ def write_repo(repo, script_file):
         'build-profiling.yml',
         'build-pgo.yml',
         'update-deps.yml',
+        'summary.yml',
     )
     for name in workflow_files:
         (workflows / name).write_text((github_dir / 'workflows' / name).read_text())
@@ -915,6 +916,7 @@ def write_repo(repo, script_file):
         'check_lookahead_flush.py',
         'mp4_smoke_suite.sh',
         'run_python_ci_guard_bundle.py',
+        'write_workflow_summary.py',
     )
     assert_script_copies_cover_script_family(
         script_path.parent,

@@ -54,8 +54,49 @@ def main():
     for archive in ('libx265.a', 'libx265_main10.a', 'libx265_main12.a'):
         assert f'ADDLIB {archive}' in static_check['run'].splitlines(), f'The standalone archive is missing {archive}'
     assert 'if' not in final_upload, 'The final artifact must only upload after a successful link and smoke check'
-    assert 'build-multilib' in jobs['summary-report']['needs']
-    print('Linux Multi-lib component and TestBench dependencies verified')
+    summary_name = 'summary-report'
+    summary = jobs[summary_name]
+    assert set(summary['needs']) == jobs.keys() - {summary_name}, 'Summary must report every upstream job'
+    assert summary['if'] == 'always()', 'Summary must run after failures and skips'
+    assert summary['uses'] == './.github/workflows/summary.yml'
+    assert summary['with']['needs-json'] == '${{ toJSON(needs) }}'
+
+    short_job_id = 'test-8bit-short-suites'
+    short_job = jobs[short_job_id]
+    assert short_job['needs'] == 'build-8bit'
+    assert not short_job.get('continue-on-error'), 'Short 8-bit suite failures must fail the job'
+    short_steps = short_job['steps']
+    short_downloads = [
+        step['with']['name'] for step in short_steps
+        if step.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert short_downloads == ['x265-8bit'], 'Short 8-bit suites must share one CLI download'
+    assert sum(step.get('name') == 'Install runtime dependencies' for step in short_steps) == 1
+    fixtures = next(step for step in short_steps if step.get('id') == 'prepare-test-fixtures')
+    report = next(step for step in short_steps if step.get('name') == 'Write short suite summaries')
+    assert report['if'] == 'always()', 'The short 8-bit reports must run after suite failures or skips'
+    for suite in ('cli-presets', 'rate-control', 'analysis-save-load', 'threading'):
+        assert f'test-{suite}' not in jobs, f'{suite} must use the shared runner'
+        suite_step = next(step for step in short_steps if step.get('id') == suite)
+        assert short_steps.index(fixtures) < short_steps.index(suite_step) < short_steps.index(report)
+        assert suite_step['if'] == "${{ !cancelled() && steps.prepare-test-fixtures.outcome == 'success' }}", (
+            f'{suite} must run after setup even if an earlier suite failed'
+        )
+        assert not suite_step.get('continue-on-error'), f'{suite} failure must fail the job'
+        assert suite_step['working-directory'] == f'testdata/{suite}', f'{suite} needs isolated outputs and logs'
+        outcome = '${{ steps.' + suite + '.outcome }}'
+        assert f"'{outcome}' '{suite}'" in report['run'], f'The report must show the {suite} outcome'
+
+    for job_id, job in jobs.items():
+        if not job_id.startswith('test-') or job_id == short_job_id:
+            continue
+        steps = job['steps']
+        tests = next(step for step in steps if step.get('id') == 'run-tests')
+        report = next(step for step in steps if step.get('name') == 'Write step summary')
+        assert steps.index(tests) < steps.index(report) and report['if'] == 'always()'
+        assert 'steps.run-tests.outcome' in report['run'], f'{job_id} must report the test step outcome'
+        assert not any(step.get('with', {}).get('name', '').startswith('summaries-') for step in steps)
+    print('Linux Multi-lib, TestBench, short 8-bit suites, and Summary dependencies verified')
 
 
 if __name__ == '__main__':
