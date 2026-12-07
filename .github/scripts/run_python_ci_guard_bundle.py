@@ -22,6 +22,7 @@ WORKFLOW_GUARD_SUITE = (
     ('python', '.github/scripts/test_check_linux_ci_graph.py'),
     ('python', '.github/scripts/test_check_build_scope.py'),
     ('python', '.github/scripts/test_check_windows_cache_modes.py'),
+    ('python', '.github/scripts/test_check_windows_cpu_grouping.py'),
     ('python', '.github/scripts/test_check_windows_deps_cache_keys.py'),
     ('python', '.github/scripts/test_check_workflow_concurrency.py'),
     ('python', '.github/scripts/test_check_workflow_summary.py'),
