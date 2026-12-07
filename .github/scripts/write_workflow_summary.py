@@ -158,13 +158,16 @@ def render(needs, jobs, artifacts, run_url, sha, event, attempt, workflow="", re
 
     context = [markdown(workflow)]
     if workflow == "Build":
-        if event == "workflow_dispatch" or ref.startswith("refs/tags/"):
+        plan = needs.get("validate-deps-cache-suffix", {}).get("outputs", {})
+        if ref.startswith("refs/tags/") or (event == "workflow_dispatch" and plan.get("build-mode", "full") == "full"):
             context.append("全量构建")
-        elif needs.get("validate-deps-cache-suffix", {}).get("outputs", {}).get("summary-only") == "true":
+        elif plan.get("summary-only") == "true":
             context.append("仅汇总校验")
         elif event == "pull_request":
             context.append("拉取请求检查")
-        elif event == "push":
+        elif plan.get("build-mode") == "daily-grouped":
+            context.append("日常构建（CPU 合并对照）")
+        elif event in {"push", "workflow_dispatch"}:
             context.append("日常构建")
     context += [markdown(ref.removeprefix('refs/heads/').removeprefix('refs/tags/')),
                 markdown(EVENT_LABELS.get(event, event)), f"第 {attempt} 次运行"]

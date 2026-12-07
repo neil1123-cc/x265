@@ -11,6 +11,9 @@ inputs:
   compiler:
     description: Compiler used for the cache identity
     default: clang
+  isolate-compiler-cache:
+    description: Store compiler and linker caches in CPU-specific directories
+    default: 'false'
 
 outputs:
   key:
@@ -19,6 +22,9 @@ outputs:
   cache-hit:
     description: Whether the exact revision cache was restored
     value: ${{ steps.restore.outputs.cache-hit }}
+  compiler-paths:
+    description: Workspace-relative compiler and linker directories restored for this CPU
+    value: ${{ steps.config.outputs.compiler-paths }}
   nasm-key:
     description: Shared assembler cache key for the baseline CPU save step
     value: ${{ steps.restore-nasm.outputs.cache-primary-key }}
@@ -36,25 +42,40 @@ runs:
         CACHE_COMPILER: ${{ inputs.compiler }}
         CACHE_KIND: ${{ inputs.kind }}
         CACHE_CPU: ${{ inputs.target-cpu }}
+        ISOLATE_COMPILER_CACHE: ${{ inputs.isolate-compiler-cache }}
         NASM_INPUTS_HASH: ${{ hashFiles('x265/source/common/x86/**', 'x265/source/CMakeLists.txt', 'x265/source/common/CMakeLists.txt', 'x265/source/cmake/*ASM*', 'x265/.github/scripts/cache_nasm.py', 'x265/.github/scripts/nasm_ci_rules.cmake', 'x265/.github/scripts/build_x265_profiling.sh', 'x265/.github/actions/cache-windows-build/action.yml', 'x265/.github/actions/build-x265-profiling/action.yml') }}
       run: |
         set -euo pipefail
-        cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.ccache")"
-        link_cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/.thinlto-cache")"
+        compiler_cache_path=.ccache
+        link_cache_path=.thinlto-cache
+        if [[ "${ISOLATE_COMPILER_CACHE:-false}" == true ]]; then
+          compiler_cache_path="$compiler_cache_path/$CACHE_CPU"
+          link_cache_path="$link_cache_path/$CACHE_CPU"
+        fi
+        cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/$compiler_cache_path")"
+        link_cache_dir="$(cygpath -am "$GITHUB_WORKSPACE/$link_cache_path")"
         launcher="$(cygpath -am "$(command -v ccache)")"
         toolchain="$("$CACHE_COMPILER" -dumpversion)-$(ccache --version | head -1 | awk '{print $3}')"
         cache_prefix="x265-build-v1-$RUNNER_OS-$toolchain-$CACHE_KIND-$CACHE_CPU-"
         cache_mode="$GITHUB_EVENT_NAME"
+        nasm_mode=push
         if [[ "$CACHE_KIND" == release || "$CACHE_KIND" == diagnostics-clang ]]; then
-          # Tag pushes and manual builds compile the same full configuration.
           cache_mode=daily
           if [[ "${CI_FULL_EVENT:-false}" == true ]]; then
             cache_mode=full
+            nasm_mode=full
           fi
         else
           echo "legacy-restore-prefix=$cache_prefix" >> "$GITHUB_OUTPUT"
+          if [[ "$CACHE_KIND" == profiling || "$GITHUB_EVENT_NAME" == workflow_dispatch || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            nasm_mode=full
+          fi
         fi
-        echo "compiler-cache-prefix=$cache_prefix$cache_mode-" >> "$GITHUB_OUTPUT"
+        {
+          echo "compiler-cache-prefix=$cache_prefix$cache_mode-"
+          echo "nasm-mode=$nasm_mode"
+          printf 'compiler-paths<<EOF\n%s\n%s\nEOF\n' "$compiler_cache_path" "$link_cache_path"
+        } >> "$GITHUB_OUTPUT"
         {
           echo "CCACHE_DIR=$cache_dir"
           echo "CCACHE_COMPILERCHECK=content"
@@ -66,7 +87,9 @@ runs:
         if nasm=$(command -v nasm.exe); then
           nasm_path=$(cygpath -am "$nasm")
           nasm_hash=$(sha256sum "$nasm" | cut -d ' ' -f 1)
-          nasm_location=$(printf '%s\n' "$nasm_path" "$cache_dir" | sha256sum | cut -d ' ' -f 1)
+          # All CPUs restore the shared NASM cache published by the baseline leg.
+          shared_cache_location="$(cygpath -am "$GITHUB_WORKSPACE/.ccache")"
+          nasm_location=$(printf '%s\n' "$nasm_path" "$shared_cache_location" | sha256sum | cut -d ' ' -f 1)
           nasm_rules="$(cygpath -am "$GITHUB_ACTION_PATH/../../scripts/nasm_ci_rules.cmake")"
           {
             echo "X265_NASM_CACHE_DIR=$(cygpath -am "$GITHUB_WORKSPACE/.nasm-cache")"
@@ -83,9 +106,7 @@ runs:
       id: restore
       uses: actions/cache/restore@v5
       with:
-        path: |
-          .ccache
-          .thinlto-cache
+        path: ${{ steps.config.outputs.compiler-paths }}
         key: ${{ steps.config.outputs.compiler-cache-prefix }}${{ github.sha }}
         restore-keys: |
           ${{ steps.config.outputs.compiler-cache-prefix }}
@@ -98,7 +119,7 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: .nasm-cache
-        key: x265-nasm-v1-${{ runner.os }}-${{ steps.config.outputs.nasm }}-${{ steps.config.outputs.nasm-location }}-${{ inputs.kind }}-${{ (inputs.kind == 'profiling' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'full' || 'push' }}-${{ steps.config.outputs.nasm-inputs }}-objects
+        key: x265-nasm-v1-${{ runner.os }}-${{ steps.config.outputs.nasm }}-${{ steps.config.outputs.nasm-location }}-${{ inputs.kind }}-${{ steps.config.outputs.nasm-mode }}-${{ steps.config.outputs.nasm-inputs }}-objects
 
     - name: Reset compiler cache statistics
       shell: msys2 {0}

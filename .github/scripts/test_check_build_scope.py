@@ -41,6 +41,45 @@ def api_jobs(names):
 
 
 class BuildScopeTests(unittest.TestCase):
+    def test_manual_modes_and_release_matrix(self):
+        full = ['x86-64', 'haswell', 'skylake', 'alderlake', 'raptorlake', 'arrowlake', 'znver2', 'znver3', 'znver4', 'znver5']
+        daily = ['x86-64', 'haswell', 'alderlake', 'znver4']
+        for event, ref, requested, mode, cpus in (
+            ('workflow_dispatch', PUSH_REF, '', 'full', full),
+            ('workflow_dispatch', PUSH_REF, 'full', 'full', full),
+            ('workflow_dispatch', PUSH_REF, 'daily', 'daily', daily),
+            ('workflow_dispatch', PUSH_REF, 'daily-grouped', 'daily-grouped', daily[:-1]),
+            ('workflow_dispatch', 'refs/tags/4.3', 'daily-grouped', 'full', full),
+            ('push', 'refs/tags/4.3', '', 'full', full),
+            ('push', PUSH_REF, 'daily-grouped', 'daily', daily),
+            ('pull_request', PR_REF, 'full', 'daily', daily),
+        ):
+            with self.subTest(event=event, ref=ref, requested=requested):
+                self.assertEqual(scope.build_configuration(event, ref, requested), {
+                    'build-mode': mode, 'full': str(mode == 'full').lower(),
+                    'target-cpus': json.dumps(cpus, separators=(',', ':')),
+                })
+        with self.assertRaisesRegex(SystemExit, 'Unknown Build mode'):
+            scope.build_configuration('workflow_dispatch', PUSH_REF, 'unknown')
+
+    def test_acceptance_rejects_missing_or_inconsistent_matrix_outputs(self):
+        config = scope.build_configuration('workflow_dispatch', PUSH_REF, 'daily-grouped')
+        needs = {name: {'result': 'success'} for name in scope.COMPILE_JOBS | scope.BASELINE_JOBS}
+        needs[scope.PREPARATION]['outputs'] = {'summary-only': 'false'} | config
+        scope.check_results(needs, 'workflow_dispatch', PUSH_REF, 'daily-grouped')
+        for requested in ('full', 'daily', ''):
+            with self.assertRaisesRegex(SystemExit, 'valid scope'):
+                scope.check_results(needs, 'workflow_dispatch', PUSH_REF, requested)
+        for key, value in (('build-mode', 'daily'), ('full', 'true'), ('target-cpus', '[]')):
+            with self.subTest(key=key):
+                wrong = needs | {scope.PREPARATION: {'result': 'success', 'outputs':
+                    needs[scope.PREPARATION]['outputs'] | {key: value}}}
+                with self.assertRaisesRegex(SystemExit, 'valid scope'):
+                    scope.check_results(wrong, 'workflow_dispatch', PUSH_REF, 'daily-grouped')
+        for event, ref in (('push', PUSH_REF), ('push', 'refs/tags/4.3')):
+            with self.assertRaisesRegex(SystemExit, 'valid scope'):
+                scope.check_results(needs, event, ref)
+
     def test_push_uses_exact_commit_pair_and_accepts_only_modified_summary_files(self):
         cases = (
             (SUMMARY_DIFF, True),
@@ -153,7 +192,7 @@ class BuildScopeTests(unittest.TestCase):
             with self.subTest(event=event, declared=declared):
                 needs = {job: {'result': 'skipped' if job in skips else 'success'}
                          for job in scope.COMPILE_JOBS | {'validate-ci-guardrails', scope.PREPARATION}}
-                needs[scope.PREPARATION]['outputs'] = {'summary-only': declared}
+                needs[scope.PREPARATION]['outputs'] = {'summary-only': declared} | scope.build_configuration(event, ref)
                 scope.check_results(needs, event, ref)
                 for job, result in ((scope.PREPARATION, 'failure'), ('validate-ci-guardrails', 'cancelled'),
                                     ('linux-clang-sanitizers', 'success' if skips == scope.COMPILE_JOBS else 'skipped')):

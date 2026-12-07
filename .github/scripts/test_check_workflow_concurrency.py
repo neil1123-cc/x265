@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[2]
 MASTER = 'refs/heads/master'
 TAG = 'refs/tags/4.3'
 EXPRESSION = re.compile(r'\$\{\{\s*(.*?)\s*\}\}')
-TOKEN = re.compile(r"\s+|github\.[a-z_.]+|'[a-z_/]+'|startsWith|==|&&|\|\||[!,()]")
+TOKEN = re.compile(r"\s+|(?:github|env|matrix|needs|steps)\.[a-zA-Z_.-]+|'[a-z0-9_/{\}-]+'|startsWith|format|cancelled\(\)|==|&&|\|\||[!,()]")
 OPERATORS = {'&&': ' and ', '||': ' or ', '!': ' not '}
 
 
@@ -20,10 +20,10 @@ def evaluate(expression, context):
     if ''.join(tokens) != expression:
         raise ValueError(f'Unsupported workflow expression: {expression}')
     translated = ''.join(
-        repr(context[token]) if token.startswith('github.') else OPERATORS.get(token, token)
+        repr(context[token]) if token in context else OPERATORS.get(token, token)
         for token in tokens
     )
-    return eval(translated.strip(), {'__builtins__': {}, 'startsWith': str.startswith})
+    return eval(translated.strip(), {'__builtins__': {}, 'startsWith': str.startswith, 'format': str.format})
 
 
 class WorkflowConcurrencyTest(unittest.TestCase):

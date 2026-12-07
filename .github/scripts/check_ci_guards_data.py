@@ -8,6 +8,8 @@ ENSURE_CMAKE4_HELPER = Path('.github/scripts/ensure_cmake4.sh')
 ENSURE_LINUX_SANITIZER_TOOLCHAIN_HELPER = Path('.github/scripts/ensure_linux_sanitizer_toolchain.sh')
 MP4_SMOKE_HELPER = Path('.github/scripts/mp4_smoke_helpers.sh')
 BUILD_PROFILING_HELPER = Path('.github/scripts/build_x265_profiling.sh')
+BUILD_WINDOWS_HELPER = Path('.github/scripts/build_x265_windows.sh')
+FETCH_WINDOWS_PGO_HELPER = Path('.github/scripts/fetch_windows_pgo.sh')
 PROFILING_SMOKE_HELPER = Path('.github/scripts/profiling_smoke_package_verify.sh')
 VERIFY_CI_ARCHIVE_HELPER = Path('.github/scripts/verify_ci_archive.sh')
 CI_7Z_HELPER = Path('.github/scripts/ci_7z.sh')
@@ -89,6 +91,7 @@ BUILD_WORKFLOW = Path('.github/workflows/build.yml')
 BUILD_PROFILING_WORKFLOW = Path('.github/workflows/build-profiling.yml')
 BUILD_PGO_WORKFLOW = Path('.github/workflows/build-pgo.yml')
 BUILD_PROFILING_ACTION = Path('.github/actions/build-x265-profiling/action.yml')
+BUILD_WINDOWS_ACTION = Path('.github/actions/build-x265-windows/action.yml')
 
 UPDATE_DEPS_ANCHORS = (
     'ffmpeg-ref',
@@ -1395,12 +1398,6 @@ def build_step_requirements():
             'source .github/scripts/ci_version_helpers.sh',
             'version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")',
         )),
-        ('build', 'Compile X265', (
-            'check_cxx20_commands_pgo_consume "$build_dir" "$pgo_flag" --min-cpp-commands="$min_cpp_commands"',
-            'check_pgo_consume_commands build/all-8b-lib "$PGO_ALL_FLAG" 50',
-            'check_pgo_consume_commands build/all-12b-lib "$PGO_ALL_FLAG" 50',
-            'check_pgo_consume_commands build/all "$PGO_ALL_FLAG" 60',
-        )),
         ('build', 'Runtime Smokes (All CLI)', (
             'bash x265/.github/scripts/runtime_smoke_suite.sh all',
         )),
@@ -1413,7 +1410,7 @@ def build_step_requirements():
         )),
         ('build', 'Set Package Version', (
             'source x265/.github/scripts/ci_version_helpers.sh',
-            'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}")',
+            'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}" "$CI_FULL_EVENT")',
         )),
         ('cxx20-linux-gcc-compile-commands', 'Run Linux GCC C++20 compile command diagnostics', (
             'check_cxx20_commands_gcc build/cxx20-linux-gcc-compile-commands',

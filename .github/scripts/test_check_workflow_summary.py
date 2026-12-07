@@ -203,6 +203,16 @@ class WorkflowSummaryTests(unittest.TestCase):
                 text = summary.render(needs, jobs, [], RUN_URL, SHA, event, 2, "Build", ref)
                 self.assertIn("仅汇总校验", text.splitlines()[2])
 
+    def test_manual_daily_modes_follow_the_build_plan(self):
+        for mode, label in (("full", "全量构建"), ("daily", "日常构建"),
+                            ("daily-grouped", "日常构建（CPU 合并对照）")):
+            needs = {"validate-deps-cache-suffix": {"result": "success", "outputs": {"build-mode": mode}}}
+            for ref in ("refs/heads/master", "refs/tags/4.3"):
+                with self.subTest(mode=mode, ref=ref):
+                    text = summary.render(needs, [job("build")], [], RUN_URL, SHA, "workflow_dispatch", 2, "Build", ref)
+                    self.assertEqual(text.splitlines()[2].split(" · ")[1],
+                                     "全量构建" if ref.startswith("refs/tags/") else label)
+
     def test_missing_or_in_progress_job_data_cannot_show_passed(self):
         pending = job("build", None) | {"status": "in_progress", "completed_at": None}
         for jobs in (None, [], [pending], [job("build") | {"run_attempt": None}]):

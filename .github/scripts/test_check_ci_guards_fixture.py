@@ -18,11 +18,13 @@ def write_repo(repo, script_file):
     workflows = repo / '.github' / 'workflows'
     setup_action = repo / '.github' / 'actions' / 'setup-windows-deps'
     profiling_action = repo / '.github' / 'actions' / 'build-x265-profiling'
+    windows_build_action = repo / '.github' / 'actions' / 'build-x265-windows'
     scripts = repo / '.github' / 'scripts'
     patches = repo / '.github' / 'patches'
     workflows.mkdir(parents=True)
     setup_action.mkdir(parents=True)
     profiling_action.mkdir(parents=True)
+    windows_build_action.mkdir(parents=True)
     scripts.mkdir(parents=True)
     patches.mkdir(parents=True)
 
@@ -907,6 +909,8 @@ def write_repo(repo, script_file):
         'ci_7z.sh',
         'ci_version_helpers.sh',
         'build_x265_profiling.sh',
+        'build_x265_windows.sh',
+        'fetch_windows_pgo.sh',
         'cxx20_scan_helpers.sh',
         'ensure_cmake4.sh',
         'ensure_linux_sanitizer_toolchain.sh',
@@ -940,6 +944,7 @@ def write_repo(repo, script_file):
 
     (setup_action / 'action.yml').write_text((github_dir / 'actions' / 'setup-windows-deps' / 'action.yml').read_text())
     (profiling_action / 'action.yml').write_text((github_dir / 'actions' / 'build-x265-profiling' / 'action.yml').read_text())
+    (windows_build_action / 'action.yml').write_text((github_dir / 'actions' / 'build-x265-windows' / 'action.yml').read_text())
 
     (repo / '.github' / 'deps-cache.json').write_text('''{
   "lsmash": "04e39f1fb232c332d4b04a1043c02c7c2d282d00",

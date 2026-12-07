@@ -92,13 +92,20 @@ x265_ci_version_from_latest_tag() {
 x265_package_version_for_event() {
   local release_version="${1:-}"
   local ci_version="${2:-}"
+  local full_event="${3:-}"
   local version
 
-  if [ "${GITHUB_EVENT_NAME:-}" = 'workflow_dispatch' ] || [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-    version="$release_version"
-  else
-    version="$ci_version"
+  if [ -z "$full_event" ]; then
+    full_event=false
+    if [ "${GITHUB_EVENT_NAME:-}" = 'workflow_dispatch' ] || [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+      full_event=true
+    fi
   fi
+  case "$full_event" in
+    true) version="$release_version" ;;
+    false) version="$ci_version" ;;
+    *) printf 'Invalid full build flag: %s\n' "$full_event" >&2; return 1 ;;
+  esac
 
   test -n "$version"
   printf '%s\n' "$version"

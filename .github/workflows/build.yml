@@ -24,6 +24,14 @@ on:
       - 'x265Version.txt'
   workflow_dispatch:
     inputs:
+      build_mode:
+        description: 'Windows build and CPU grouping mode'
+        type: choice
+        default: full
+        options:
+          - full
+          - daily
+          - daily-grouped
       release_version:
         description: 'Version to rebuild on its Release_<version> branch'
         type: string
@@ -33,7 +41,6 @@ permissions:
   contents: write
 
 env:
-  CI_FULL_EVENT: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'true' || 'false' }}
   X265_RELEASE_VERSION: ${{ inputs.release_version }}
 
 concurrency:
@@ -73,6 +80,9 @@ jobs:
       latest_tag: ${{ steps.tag.outputs.version }}
       ci_version: ${{ steps.ci_version.outputs.version }}
       summary-only: ${{ steps.scope.outputs.summary-only }}
+      build-mode: ${{ steps.scope.outputs.build-mode }}
+      full: ${{ steps.scope.outputs.full }}
+      target-cpus: ${{ steps.scope.outputs.target-cpus }}
     steps:
       - name: Checkout X265
         uses: actions/checkout@v6
@@ -116,6 +126,7 @@ jobs:
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_MODE_INPUT: ${{ inputs.build_mode }}
         run: python -B .github/scripts/plan_build_scope.py plan
 
       - name: Get Latest Tag
@@ -141,6 +152,8 @@ jobs:
     if: github.event_name != 'pull_request' && needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      CI_FULL_EVENT: ${{ needs.validate-deps-cache-suffix.outputs.full }}
     defaults:
       run:
         shell: msys2 {0}
@@ -987,6 +1000,8 @@ jobs:
     if: github.event_name != 'pull_request' && needs.validate-deps-cache-suffix.outputs.summary-only != 'true'
     runs-on: windows-latest
     timeout-minutes: 240
+    env:
+      CI_FULL_EVENT: ${{ needs.validate-deps-cache-suffix.outputs.full }}
     defaults:
       run:
         shell: msys2 {0}
@@ -995,7 +1010,7 @@ jobs:
       # representative/full dependency coverage legs that validate the chain.
       fail-fast: false
       matrix:
-        target_cpu: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && '["x86-64","haswell","skylake","alderlake","raptorlake","arrowlake","znver2","znver3","znver4","znver5"]' || '["x86-64","haswell","alderlake","znver4"]') }}
+        target_cpu: ${{ fromJSON(needs.validate-deps-cache-suffix.outputs.target-cpus) }}
 
     steps:
       - name: Checkout X265
@@ -1033,6 +1048,7 @@ jobs:
           extra-msys2-packages: ''
 
       - name: Setup Shared Dependencies (Build Only)
+        id: build-only-deps
         if: matrix.target_cpu != 'x86-64'
         uses: ./x265/.github/actions/setup-windows-deps
         with:
@@ -1051,257 +1067,6 @@ jobs:
           use-lsmash: ${{ env.CI_FULL_EVENT }}
           use-gop-muxer: 'false'
           extra-msys2-packages: ''
-
-      - name: Fetch PGO Profdata
-        shell: bash
-        run: |
-          mkdir -p build
-          cd x265
-
-          action_default() {
-            local action_file="$1"
-            local input_name="$2"
-            awk -v input="  ${input_name}:" '
-              $0 == input { in_input = 1; next }
-              in_input && /^  [^[:space:]].*:$/ { exit }
-              in_input && /^[[:space:]]+default:/ { print $2; exit }
-            ' "$action_file"
-          }
-
-          setup_deps_action=".github/actions/setup-windows-deps/action.yml"
-          obuparse_cache_suffix=$(action_default "$setup_deps_action" obuparse-cache-suffix)
-          lsmash_cache_suffix=$(action_default "$setup_deps_action" lsmash-cache-suffix)
-          gop_muxer_cache_suffix=$(action_default "$setup_deps_action" gop-muxer-cache-suffix)
-          test -n "$obuparse_cache_suffix"
-          test -n "$lsmash_cache_suffix"
-          test -n "$gop_muxer_cache_suffix"
-          llvm_profdata_version=$(llvm-profdata --version | sed -nE 's/.*LLVM version ([0-9]+\.[0-9]+).*/\1/p' | head -1 || true)
-          current_toolchain=""
-          if [ -n "$llvm_profdata_version" ]; then
-            current_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"
-            echo "Resolved local llvm-profdata toolchain: ${current_toolchain}"
-          else
-            echo "::warning::Unable to resolve local llvm-profdata toolchain for PGO metadata diagnostics"
-          fi
-
-          append_pgo_status() {
-            local profile_target="$1"
-            local status="$2"
-            local branch="$3"
-            local note="$4"
-            case "$status" in
-              hit) status='已命中' ;;
-              unavailable) status='不可用' ;;
-            esac
-            note=$(printf '%s' "$note" | tr '\n|' ';/' | cut -c1-180)
-            printf '| %s | %s | %s | %s | %s |\n' "${{ matrix.target_cpu }}" "$profile_target" "$status" "$branch" "$note" >> ../build/pgo-status.md
-          }
-
-          fetch_profdata() {
-            local target="$1"
-            local expected_cpu="$2"
-            local branch="$3"
-            local source_path="$4"
-            local report_unavailable="${5:-true}"
-            local destination="../build/x265-${target}.profdata"
-            local summary_note="分支不可用"
-
-            local fetch_output fetch_status
-            set +e
-            fetch_output=$(timeout 180s git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 fetch --quiet origin "$branch" --depth=1 2>&1)
-            fetch_status=$?
-            set -e
-            if [ "$fetch_status" -ne 0 ]; then
-              if printf '%s\n' "$fetch_output" | grep -qi "couldn't find remote ref"; then
-                echo "PGO profdata branch missing: $branch"
-                summary_note="缺少分支 ${branch}"
-              elif [ "$fetch_status" -eq 124 ]; then
-                if [ "$report_unavailable" = true ]; then
-                  echo "::warning::PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"
-                else
-                  echo "PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"
-                fi
-                summary_note="拉取超时（180 秒）"
-              else
-                if [ "$report_unavailable" = true ] && [ "${CI_FULL_EVENT}" != 'true' ]; then
-                  echo "::warning::PGO profdata fetch failed: target=${target} branch=${branch} status=${fetch_status}"
-                  printf '%s\n' "$fetch_output"
-                  summary_note="拉取失败，退出码 ${fetch_status}"
-                else
-                  echo "PGO profdata fetch failed: target=${target} branch=${branch} status=${fetch_status}"
-                  printf '%s\n' "$fetch_output"
-                  summary_note="拉取失败，退出码 ${fetch_status}"
-                fi
-              fi
-              rm -f "$destination"
-              if [ "$report_unavailable" = true ]; then
-                echo "::warning::PGO profdata unavailable: target=${target} branch=${branch}"
-                append_pgo_status "$target" unavailable "$branch" "$summary_note"
-              else
-                echo "PGO profdata unavailable: target=${target} branch=${branch}"
-              fi
-              return 1
-            fi
-
-            echo "=== Fetching PGO profdata for ${target} from ${branch}:${source_path} ==="
-
-            local metadata_path="../build/x265-${target}.profdata.metadata.json"
-            rm -f "$metadata_path"
-            if git show "FETCH_HEAD:metadata.json" > "$metadata_path" 2>/dev/null; then
-              local is_cpu_specific_profdata=false
-              local required_ffmpeg_cache_suffix=pgo-v1-clang
-              if [ "$expected_cpu" != x86-64 ]; then
-                is_cpu_specific_profdata=true
-                required_ffmpeg_cache_suffix=profiling-v1-clang
-              fi
-              rm -rf ../build/profiles
-              mkdir -p ../build/profiles
-              if ! git show "FETCH_HEAD:profiles/0.profdata" > ../build/profiles/0.profdata 2>/dev/null; then
-                rm -f ../build/profiles/0.profdata
-              fi
-              metadata_check_args=(
-                --expected-cpu="$expected_cpu"
-                --expected-target="$target"
-                --expected-branch="$branch"
-                --current-commit="${{ github.sha }}"
-                --required-ffmpeg-cache-suffix="$required_ffmpeg_cache_suffix"
-                --required-obuparse-cache-suffix="$obuparse_cache_suffix"
-                --required-lsmash-cache-suffix="$lsmash_cache_suffix"
-                --required-gop-muxer-cache-suffix="$gop_muxer_cache_suffix"
-                --require-dependency-fields
-                --require-fresh-slot
-              )
-              if [ "$is_cpu_specific_profdata" = true ]; then
-                metadata_check_args+=(--require-target-cpu)
-              fi
-              if [ -n "$current_toolchain" ]; then
-                metadata_check_args+=(--current-toolchain="$current_toolchain")
-              fi
-              if ! metadata_check_output=$(python .github/scripts/check_profdata_metadata.py "$metadata_path" "${metadata_check_args[@]}" 2>&1); then
-                if [ "$report_unavailable" = true ]; then
-                  printf '%s\n' "$metadata_check_output"
-                else
-                  printf '%s\n' "$metadata_check_output" | sed 's/^::warning::/PGO fallback probe warning: /'
-                fi
-                if [ "$report_unavailable" = true ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                  {
-                    echo
-                    echo '<details>'
-                    echo "<summary>PGO 元数据校验未通过 · ${{ matrix.target_cpu }} · $target</summary>"
-                    echo
-                    echo "- 目标 CPU：${{ matrix.target_cpu }}"
-                    echo "- 配置目标：${target}"
-                    echo "- 分支：${branch}"
-                    echo
-                    echo '```text'
-                    printf '%s\n' "$metadata_check_output" | head -20
-                    echo '```'
-                    echo
-                    echo '</details>'
-                  } >> "$GITHUB_STEP_SUMMARY"
-                fi
-                if [ "$report_unavailable" = true ]; then
-                  while IFS= read -r line; do
-                    [ -n "$line" ] && echo "::warning::PGO profdata metadata rejected: target=${target} branch=${branch}: $line"
-                  done <<< "$metadata_check_output"
-                else
-                  while IFS= read -r line; do
-                    [ -n "$line" ] && echo "PGO profdata metadata rejected during fallback probe: target=${target} branch=${branch}: $line"
-                  done <<< "$metadata_check_output"
-                fi
-                summary_note="元数据校验未通过：$(printf '%s' "$metadata_check_output" | tr '\n' ';' | cut -c1-180)"
-                rm -f "$metadata_path"
-                rm -rf ../build/profiles
-                rm -f "$destination"
-                if [ "$report_unavailable" = true ]; then
-                  append_pgo_status "$target" unavailable "$branch" "$summary_note"
-                fi
-                return 1
-              fi
-              printf '%s\n' "$metadata_check_output"
-              summary_note="元数据校验通过"
-              rm -rf ../build/profiles
-            else
-              if [ "$report_unavailable" = true ]; then
-                echo "::warning::PGO profdata metadata missing: target=${target} branch=${branch}"
-              else
-                echo "PGO profdata metadata missing: target=${target} branch=${branch}"
-              fi
-              summary_note="缺少元数据"
-              rm -f "$metadata_path"
-              rm -rf ../build/profiles
-              rm -f "$destination"
-              if [ "$report_unavailable" = true ]; then
-                append_pgo_status "$target" unavailable "$branch" "$summary_note"
-              fi
-              return 1
-            fi
-
-            if ! git show "FETCH_HEAD:${source_path}" > "$destination" 2>/dev/null; then
-              if [ "$report_unavailable" = true ]; then
-                echo "::warning::PGO profdata file missing: target=${target} branch=${branch} path=${source_path}"
-              else
-                echo "PGO profdata file missing: target=${target} branch=${branch} path=${source_path}"
-              fi
-              rm -f "$destination"
-              summary_note="缺少 profdata 文件：${source_path}"
-              if [ "$report_unavailable" = true ]; then
-                append_pgo_status "$target" unavailable "$branch" "$summary_note"
-              fi
-              return 1
-            fi
-
-            echo "PGO profdata hit: target=${target} branch=${branch}"
-            echo "PGO profdata path: source=${source_path} destination=${destination}"
-            append_pgo_status "$target" hit "$branch" "$summary_note"
-            return 0
-          }
-
-          profdata_branch_for() {
-            local target_cpu="$1"
-            local profile_target="$2"
-            printf 'profdata-%s-%s\n' "$target_cpu" "$profile_target"
-          }
-
-          fetch_profdata_with_fallback() {
-            local target="$1"
-            local source_path="$2"
-            local target_cpu="${{ matrix.target_cpu }}"
-            local target_branch baseline_branch
-
-            target_branch=$(profdata_branch_for "$target_cpu" "$target")
-            baseline_branch=$(profdata_branch_for x86-64 "$target")
-
-            if [ "$target_branch" = "$baseline_branch" ]; then
-              fetch_profdata "$target" "$target_cpu" "$target_branch" "$source_path"
-              return
-            fi
-
-            if fetch_profdata "$target" "$target_cpu" "$target_branch" "$source_path" false; then
-              return 0
-            fi
-
-            echo "Falling back to x86-64 PGO profdata: target=${target} branch=${baseline_branch}"
-            fetch_profdata "$target" x86-64 "$baseline_branch" "$source_path"
-          }
-
-          {
-            echo "### PGO 数据状态"
-            echo
-            echo "| 目标 CPU | 配置目标 | 状态 | 分支 | 说明 |"
-            echo "| --- | --- | --- | --- | --- |"
-          } > ../build/pgo-status.md
-
-          fetch_profdata_with_fallback all x265.profdata || true
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            {
-              echo '<details><summary>PGO 数据选择 — ${{ matrix.target_cpu }}</summary>'
-              echo
-              cat ../build/pgo-status.md
-              echo
-              echo '</details>'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
 
       - name: Smoke Test L-SMASH
         if: matrix.target_cpu == 'x86-64'
@@ -1426,300 +1191,36 @@ jobs:
           test -s smoke.mp4
           echo "L-SMASH smoke: PASS"
 
-      - name: Cache Windows compilation
-        id: compiler-cache
-        uses: ./x265/.github/actions/cache-windows-build
+      - name: Build ${{ matrix.target_cpu }}
+        id: primary-cpu
+        uses: ./x265/.github/actions/build-x265-windows
         with:
           target-cpu: ${{ matrix.target_cpu }}
-          kind: release
+          build-root: ${{ env.CI_FULL_EVENT == 'false' && (matrix.target_cpu == 'haswell' || matrix.target_cpu == 'znver4') && format('build/{0}', matrix.target_cpu) || 'build' }}
+          isolate-compiler-cache: ${{ env.CI_FULL_EVENT == 'false' && (matrix.target_cpu == 'haswell' || matrix.target_cpu == 'znver4') }}
 
-      # === Build x265 ===
-      - name: Setup Build Dirs
-        run: mkdir -p build/8b build/10b build/12b build/all-8b-lib build/all-12b-lib build/all
+      - name: Build znver4
+        id: secondary-cpu
+        if: ${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' && matrix.target_cpu == 'haswell' && steps.build-only-deps.outcome == 'success' }}
+        uses: ./x265/.github/actions/build-x265-windows
+        with:
+          target-cpu: znver4
+          build-root: build/znver4
+          isolate-compiler-cache: 'true'
 
-      - name: Compile X265
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
+      - name: Verify both grouped CPU builds
+        if: ${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' && matrix.target_cpu == 'haswell' && steps.build-only-deps.outcome == 'success' }}
         run: |
           set -euo pipefail
-
-          CPU=${{matrix.target_cpu}}
-          FULL_COMPILE=false
-          if [ "${CI_FULL_EVENT}" = 'true' ]; then
-            FULL_COMPILE=true
-            echo "Building full compile matrix"
-          else
-            echo "Building representative compile smoke only"
-          fi
-
-          ENABLE_LSMASH=OFF
-          USE_MIMALLOC=OFF
-          ALL_BUILD_EXTRA_ARGS=()
-          if [ "$CPU" = "x86-64" ] || [ "${CI_FULL_EVENT}" = 'true' ]; then
-            ENABLE_LSMASH=ON
-            USE_MIMALLOC=ON
-            ALL_BUILD_EXTRA_ARGS=(-DOBUPARSE_LIBRARY=/usr/local/lib/libobuparse.a)
-            echo "Enabling full Windows dependency features"
-          else
-            echo "Disabling Windows dependency features not installed in build-only push path"
-          fi
-
-          print_thinlto_cache() {
-            local dir="$1"
-            local cache="$dir/CMakeCache.txt"
-
-            echo "=== ThinLTO cache: $dir ==="
-            if [ ! -f "$cache" ]; then
-              echo "Missing CMakeCache.txt: $cache"
-              return 1
-            fi
-
-            for key in CMAKE_CXX_COMPILER CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_INTERPROCEDURAL_OPTIMIZATION CMAKE_AR CMAKE_RANLIB; do
-              grep -E "^${key}:" "$cache" || echo "${key}:UNSET=<unset>"
-            done
-          }
-
-          run_ninja_retry_verbose() {
-            local label="$1"
-            local dir="$2"
-            local jobs="${3:-}"
-            local -a ninja_args=(-C "$dir")
-            local log="build/logs/${label}.log"
-            local status
-
-            if [ -n "$jobs" ]; then
-              ninja_args+=(-j "$jobs")
-            fi
-            ninja_args+=("${@:4}")
-
-            set +e
-            ninja "${ninja_args[@]}"
-            status=$?
-            set -e
-            if [ "$status" -eq 0 ]; then
-              return 0
-            fi
-
-            mkdir -p build/logs
-            echo "=== Ninja failed, rerunning verbose diagnostics: $dir -> $log ==="
-            (
-              set -o pipefail
-              ninja "${ninja_args[@]}" -v 2>&1 | tee "$log"
-            ) || true
-            return "$status"
-          }
-
-          wait_for_jobs() {
-            local status=0
-            local pid
-
-            for pid in "$@"; do
-              if ! wait "$pid"; then
-                status=1
-              fi
-            done
-
-            return "$status"
-          }
-
-          NPROC=$(nproc)
-          NINJA_JOBS_PAIR=$(( (NPROC + 1) / 2 ))
-          NINJA_JOBS_TRIPLE=$(( (NPROC + 2) / 3 ))
-          echo "Ninja job limits: single=${NPROC}, pair=${NINJA_JOBS_PAIR}, triple=${NINJA_JOBS_TRIPLE}"
-
-          BASE_CXX_FLAGS="-O3 -flto=thin -fmerge-all-constants -I/usr/local/include"
-          resolve_cpu_march_flag() {
-            case "$1" in
-              x86-64)
-                return 0
-                ;;
-              haswell|skylake|alderlake|raptorlake|arrowlake|znver2|znver3|znver4|znver5)
-                printf -- '-march=%s\n' "$1"
-                ;;
-              *)
-                echo "Unsupported target CPU for -march: $1" >&2
-                return 2
-                ;;
-            esac
-          }
-
-          CPU_CXX_FLAG=$(resolve_cpu_march_flag "$CPU")
-          if [ -n "$CPU_CXX_FLAG" ]; then
-            BASE_CXX_FLAGS="${BASE_CXX_FLAGS} ${CPU_CXX_FLAG}"
-          fi
-          cmake_common_args=(
-            -GNinja x265/source
-            -DCMAKE_PREFIX_PATH=/usr/local
-            -DENABLE_LAVF=ON
-            -DENABLE_STATIC_LAVF=ON
-            -DENABLE_MKV=ON
-            -DENABLE_LSMASH="${ENABLE_LSMASH}"
-            -DTARGET_CPU="$CPU"
-            -DENABLE_AVISYNTH=OFF
-            -DENABLE_VPYSYNTH=OFF
-            -DUSE_MIMALLOC="${USE_MIMALLOC}"
-            -DENABLE_UNITY_BUILD=OFF
-            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-            -DCMAKE_ASM_NASM_FLAGS=-w-macro-params-legacy
-          )
-          if [ -n "${X265_NASM_RULES:-}" ]; then
-            cmake_common_args+=("-DCMAKE_USER_MAKE_RULES_OVERRIDE_ASM=$X265_NASM_RULES")
-          fi
-
-          configure_x265() {
-            local build_dir="$1"
-            shift
-            cmake "${cmake_common_args[@]}" -B "$build_dir" "$@"
-          }
-
-          PGO_ALL_FLAG=""
-          if [ -f build/x265-all.profdata ]; then
-            PGO_ALL_FLAG="-fprofile-instr-use=$GITHUB_WORKSPACE/build/x265-all.profdata"
-            echo "Using all-target PGO profdata"
-          else
-            echo "Building all target without PGO"
-          fi
-
-          CXX_FLAGS="${BASE_CXX_FLAGS}"
-          CXX_FLAGS_ALL="${BASE_CXX_FLAGS} ${PGO_ALL_FLAG}"
-
-          source x265/.github/scripts/cxx20_scan_helpers.sh
-
-          check_pgo_consume_commands() {
-            local build_dir="$1"
-            local pgo_flag="$2"
-            local min_cpp_commands="$3"
-            [ -n "$pgo_flag" ] || return 0
-            check_cxx20_commands_pgo_consume "$build_dir" "$pgo_flag" --min-cpp-commands="$min_cpp_commands"
-          }
-
-          build_10bit_cli() {
-            local cxx_flags="$1"
-            local jobs="$2"
-            local pgo_flag="$3"
-            local enable_tests=OFF
-            local -a targets=()
-            if [ "$CPU" = "x86-64" ]; then
-              enable_tests=ON
-              targets=(cli Mp4Test OutputStagingTest TestBench)
-            fi
-
-            configure_x265 build/10b \
-              -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF -DENABLE_TESTS="$enable_tests" \
-              -DCMAKE_CXX_FLAGS="$cxx_flags" \
-              -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
-            print_thinlto_cache build/10b
-            check_pgo_consume_commands build/10b "$pgo_flag" 60
-            run_ninja_retry_verbose 10b build/10b "$jobs" "${targets[@]}"
-          }
-
-          build_representative_compile_smoke() {
-            echo "=== Building representative 10bit CLI smoke ==="
-            build_10bit_cli "$CXX_FLAGS_ALL" "$NPROC" "$PGO_ALL_FLAG"
-            cp build/10b/x265.exe build/all/x265.exe
-            echo "=== Representative 10bit CLI smoke complete ==="
-          }
-
-          build_full_compile_matrix() {
-            # === Configure and build 8bit CLI ===
-            echo "=== Building 8bit CLI ==="
-            configure_x265 build/8b \
-              -DENABLE_SHARED=OFF \
-              -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
-              -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
-            print_thinlto_cache build/8b
-            run_ninja_retry_verbose 8b build/8b "$NINJA_JOBS_TRIPLE" &
-            ninja_8b_pid=$!
-
-            # === Configure and build 10bit CLI ===
-            echo "=== Building 10bit CLI ==="
-            build_10bit_cli "$CXX_FLAGS" "$NINJA_JOBS_TRIPLE" "" &
-            ninja_10b_pid=$!
-
-            # === Configure and build 12bit CLI ===
-            echo "=== Building 12bit CLI ==="
-            configure_x265 build/12b \
-              -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DENABLE_SHARED=OFF \
-              -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
-              -DCMAKE_EXE_LINKER_FLAGS="-flto=thin ${X265_THINLTO_FLAGS:-}"
-            print_thinlto_cache build/12b
-            run_ninja_retry_verbose 12b build/12b "$NINJA_JOBS_TRIPLE" &
-            ninja_12b_pid=$!
-            wait_for_jobs "$ninja_8b_pid" "$ninja_10b_pid" "$ninja_12b_pid"
-            echo "=== Full CLI builds complete ==="
-
-            # === Build all-bit-depth version ===
-            echo "=== Building all-bit-depth version ==="
-
-            echo "=== Building all-specific 8bit helper lib ==="
-            configure_x265 build/all-8b-lib \
-              -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=OFF \
-              -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
-              -DCMAKE_EXE_LINKER_FLAGS="${X265_THINLTO_FLAGS:-}"
-            print_thinlto_cache build/all-8b-lib
-            check_pgo_consume_commands build/all-8b-lib "$PGO_ALL_FLAG" 50
-            run_ninja_retry_verbose all-8b-lib build/all-8b-lib "$NINJA_JOBS_PAIR" &
-            ninja_all_8b_lib_pid=$!
-
-            echo "=== Building all-specific 12bit helper lib ==="
-            configure_x265 build/all-12b-lib \
-              -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DEXPORT_C_API=OFF \
-              -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
-              -DCMAKE_EXE_LINKER_FLAGS="${X265_THINLTO_FLAGS:-}"
-            print_thinlto_cache build/all-12b-lib
-            check_pgo_consume_commands build/all-12b-lib "$PGO_ALL_FLAG" 50
-            run_ninja_retry_verbose all-12b-lib build/all-12b-lib "$NINJA_JOBS_PAIR" &
-            ninja_all_12b_lib_pid=$!
-            wait_for_jobs "$ninja_all_8b_lib_pid" "$ninja_all_12b_lib_pid"
-
-            cp build/all-8b-lib/libx265.a build/all/libx265_8b.a
-            cp build/all-12b-lib/libx265.a build/all/libx265_12b.a
-
-            configure_x265 build/all \
-              -DEXTRA_LIB="x265_8b.a;x265_12b.a" -DEXTRA_LINK_FLAGS=-L. \
-              -DLINKED_8BIT=ON -DLINKED_12BIT=ON -DENABLE_HDR10_PLUS=ON \
-              -DHIGH_BIT_DEPTH=ON -DENABLE_SHARED=OFF \
-              -DCMAKE_CXX_FLAGS="$CXX_FLAGS_ALL" \
-              "${ALL_BUILD_EXTRA_ARGS[@]}" \
-              -DCMAKE_EXE_LINKER_FLAGS="${X265_THINLTO_FLAGS:-}"
-            check_pgo_consume_commands build/all "$PGO_ALL_FLAG" 60
-            echo "=== All builds complete ==="
-            run_ninja_retry_verbose all build/all
-            echo "=== All builds complete ==="
-          }
-
-          if [ "$FULL_COMPILE" = true ]; then
-            if [ -z "$PGO_ALL_FLAG" ]; then
-              echo "::error::Missing required PGO profdata for all" >&2
-              exit 1
-            fi
-            build_full_compile_matrix
-          else
-            build_representative_compile_smoke
-          fi
-
-          echo "Keeping built executables unstripped until packaging"
-
-      - name: Compiler cache statistics
-        if: always() && env.CCACHE_DIR != ''
-        run: ccache --show-stats --verbose
-
-      - name: Save compiler cache
-        if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            .ccache
-            .thinlto-cache
-          key: ${{ steps.compiler-cache.outputs.key }}
+          test -s build/haswell/all/x265.exe
+          test -s build/znver4/all/x265.exe
 
       - name: Save shared NASM cache
-        if: success() && matrix.target_cpu == 'x86-64' && steps.compiler-cache.outputs.nasm-key != '' && steps.compiler-cache.outputs.nasm-cache-hit != 'true'
+        if: success() && matrix.target_cpu == 'x86-64' && steps.primary-cpu.outputs.nasm-key != '' && steps.primary-cpu.outputs.nasm-cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: .nasm-cache
-          key: ${{ steps.compiler-cache.outputs.nasm-key }}
+          key: ${{ steps.primary-cpu.outputs.nasm-key }}
 
       - name: Runtime Smokes (All CLI)
         if: matrix.target_cpu == 'x86-64'
@@ -1788,7 +1289,7 @@ jobs:
         shell: bash
         run: |
           source x265/.github/scripts/ci_version_helpers.sh
-          version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}")
+          version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}" "$CI_FULL_EVENT")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Compress Package
@@ -1830,6 +1331,7 @@ jobs:
       - name: Verify Build scope
         env:
           BUILD_NEEDS_JSON: ${{ toJSON(needs) }}
+          BUILD_MODE_INPUT: ${{ inputs.build_mode }}
         run: python -B .github/scripts/plan_build_scope.py verify
 
   publish-release:

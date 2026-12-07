@@ -1,0 +1,59 @@
+name: Build one Windows CPU target
+description: Select PGO data, restore caches and compile one x265 CPU target
+
+inputs:
+  target-cpu:
+    description: CPU target for PGO selection and compilation
+    required: true
+  build-root:
+    description: Workspace-relative directory for PGO data and build outputs
+    required: true
+  isolate-compiler-cache:
+    description: Store compiler and linker caches in CPU-specific directories
+    default: 'false'
+
+outputs:
+  nasm-key:
+    description: Shared assembler cache key for the baseline CPU save step
+    value: ${{ steps.compiler-cache.outputs.nasm-key }}
+  nasm-cache-hit:
+    description: Whether the assembler inputs already have a complete cache
+    value: ${{ steps.compiler-cache.outputs.nasm-cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch PGO Profdata
+      shell: bash
+      env:
+        TARGET_CPU: ${{ inputs.target-cpu }}
+        BUILD_ROOT: ${{ inputs.build-root }}
+      run: bash x265/.github/scripts/fetch_windows_pgo.sh "$TARGET_CPU" "$BUILD_ROOT"
+
+    - name: Cache Windows compilation
+      id: compiler-cache
+      uses: ./x265/.github/actions/cache-windows-build
+      with:
+        target-cpu: ${{ inputs.target-cpu }}
+        kind: release
+        isolate-compiler-cache: ${{ inputs.isolate-compiler-cache }}
+
+    - name: Compile X265
+      shell: msys2 {0}
+      env:
+        TARGET_CPU: ${{ inputs.target-cpu }}
+        BUILD_ROOT: ${{ inputs.build-root }}
+        PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:/clang64/lib/pkgconfig
+      run: bash x265/.github/scripts/build_x265_windows.sh "$TARGET_CPU" "$BUILD_ROOT"
+
+    - name: Compiler cache statistics
+      if: '!cancelled() && steps.compiler-cache.outcome == ''success'''
+      shell: msys2 {0}
+      run: ccache --show-stats --verbose
+
+    - name: Save compiler cache
+      if: success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ steps.compiler-cache.outputs.compiler-paths }}
+        key: ${{ steps.compiler-cache.outputs.key }}

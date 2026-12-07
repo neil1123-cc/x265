@@ -10,6 +10,9 @@ from check_ci_guards_data import (
     BUILD_PGO_WORKFLOW,
     BUILD_PROFILING_ACTION,
     BUILD_PROFILING_HELPER,
+    BUILD_WINDOWS_ACTION,
+    BUILD_WINDOWS_HELPER,
+    FETCH_WINDOWS_PGO_HELPER,
     CI_VERSION_HELPER,
     BUILD_PROFILING_WORKFLOW,
     BUILD_WORKFLOW,
@@ -3614,14 +3617,13 @@ def validate_windows_deps_checkout_scope(repo_root):
 
 
 def validate_pgo_consume_helper(repo_root):
-    build = repo_root / BUILD_WORKFLOW
-    blocks = [block for path, line, block in collect_run_blocks(build) if 'check_pgo_consume_commands()' in block]
-    if len(blocks) != 1:
-        fail(f'expected exactly one PGO consume helper run block, found {len(blocks)}', build)
-    active_lines = shell_active_lines(blocks[0])
+    path = repo_root / BUILD_WINDOWS_HELPER
+    active_lines = smoke_suite_function_lines(
+        repo_root, BUILD_WINDOWS_HELPER, 'check_pgo_consume_commands', 'missing Windows build helper',
+    )
     required = 'check_cxx20_commands_pgo_consume "$build_dir" "$pgo_flag" --min-cpp-commands="$min_cpp_commands"'
     if required not in active_lines:
-        fail(f'PGO consume helper must actively run: {required}', build)
+        fail(f'PGO consume helper must actively run: {required}', path)
     print('PGO consume helper guard validated')
 
 
@@ -4751,7 +4753,7 @@ def validate_warning_scan_runtime_smokes(repo_root):
     print('warning-scan runtime smoke guards validated')
 
 
-FULL_EVENT_ENV_VALUE = "${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 'true' || 'false' }}"
+FULL_EVENT_ENV_VALUE = '${{ needs.validate-deps-cache-suffix.outputs.full }}'
 BUILD_SKIP_PUSH_EVENT = "github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))"
 PROFILING_SKIP_PUSH_EVENT = "github.event_name == 'push' && (github.event.deleted || !github.event.created)"
 FULL_WARNING_SCAN_SHELL_CONDITION = '[ "${CI_FULL_EVENT}" = \'true\' ]'
@@ -5177,6 +5179,8 @@ def validate_gnu20_diagnostic_steps(repo_root):
 
 def validate_required_snippets(repo_root, bash):
     build = validate_required_workflow_steps(repo_root, BUILD_WORKFLOW, 'Build workflow guard', build_workflow_step_requirements())
+    for helper in (BUILD_WINDOWS_HELPER, FETCH_WINDOWS_PGO_HELPER):
+        validate_bash_file(repo_root, bash, helper, f'missing Windows build helper: {helper.name}')
     validate_python_file(
         repo_root,
         PYTHON_CI_GUARD_BUNDLE,
@@ -5866,11 +5870,16 @@ def validate_build_pr_fast_gate(repo_root):
         fail('validate-deps-cache-suffix must expose ci_version from Get CI Version output', build_path)
     if metadata_outputs.get('summary-only') != '${{ steps.scope.outputs.summary-only }}':
         fail('validate-deps-cache-suffix must expose the Build scope', build_path)
+    for output in ('build-mode', 'full', 'target-cpus'):
+        if metadata_outputs.get(output) != '${{ steps.scope.outputs.' + output + ' }}':
+            fail(f'validate-deps-cache-suffix must expose the planned {output}', build_path)
     scope = workflow_step(parsed, build_path, 'validate-deps-cache-suffix', 'Plan Build scope')
     if (scope.get('id') != 'scope' or scope.get('if') is not None
             or scope.get('run') != 'python -B .github/scripts/plan_build_scope.py plan'
             or scope.get('env', {}).get('GH_TOKEN') != '${{ github.token }}'):
         fail('Plan Build scope must classify the checked-out change for every allowed event', build_path)
+    if scope.get('env', {}).get('BUILD_MODE_INPUT') != '${{ inputs.build_mode }}':
+        fail('Plan Build scope must use the original build_mode input', build_path)
     for name in ('plan_build_scope.py', 'test_check_build_scope.py'):
         if not (repo_root / '.github' / 'scripts' / name).is_file():
             fail(f'Build scope requires {name}', build_path)
@@ -5921,6 +5930,8 @@ def validate_build_pr_fast_gate(repo_root):
             or verify.get('env', {}).get('BUILD_NEEDS_JSON') != '${{ toJSON(needs) }}'
             or verify.get('if') is not None or verify.get('continue-on-error')):
         fail('build-acceptance must verify all Build results against the plan', build_path)
+    if verify.get('env', {}).get('BUILD_MODE_INPUT') != '${{ inputs.build_mode }}':
+        fail('Verify Build scope must use the original build_mode input', build_path)
 
     publish = jobs.get('publish-release')
     if not isinstance(publish, dict):
@@ -6086,8 +6097,12 @@ def validate_build_workflow_concurrency(repo_root):
     workflow_env = parsed.get('env')
     if not isinstance(workflow_env, dict):
         fail('Build workflow must declare top-level env', path)
-    if workflow_env.get('CI_FULL_EVENT') != FULL_EVENT_ENV_VALUE:
-        fail('Build workflow env must define CI_FULL_EVENT for workflow_dispatch/tag full builds', path)
+    if 'CI_FULL_EVENT' in workflow_env:
+        fail('Build workflow must use the planned CI_FULL_EVENT in Windows jobs', path)
+    jobs = workflow_jobs(parsed, path)
+    for name in ('build', 'cxx20-warning-scan'):
+        if jobs.get(name, {}).get('env', {}).get('CI_FULL_EVENT') != FULL_EVENT_ENV_VALUE:
+            fail(f'Build workflow job {name} must use the planned CI_FULL_EVENT', path)
     print('Build workflow concurrency validated')
 
 
@@ -6109,10 +6124,102 @@ def validate_build_matrix_scope(repo_root):
         fail('Build workflow job build must define a strategy.matrix mapping', path)
 
     target_cpu = matrix.get('target_cpu')
-    expected = "${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && '[\"x86-64\",\"haswell\",\"skylake\",\"alderlake\",\"raptorlake\",\"arrowlake\",\"znver2\",\"znver3\",\"znver4\",\"znver5\"]' || '[\"x86-64\",\"haswell\",\"alderlake\",\"znver4\"]') }}"
+    expected = '${{ fromJSON(needs.validate-deps-cache-suffix.outputs.target-cpus) }}'
     if target_cpu != expected:
         fail('Build workflow job build must use representative push CPU matrix and full tag/workflow_dispatch matrix', path)
+
+    dependencies = workflow_step(parsed, path, 'build', 'Setup Shared Dependencies (Build Only)')
+    if dependencies.get('id') != 'build-only-deps':
+        fail('Build-only dependencies must expose their outcome to the grouped CPU builds', path)
+    primary = workflow_step(parsed, path, 'build', 'Build ${{ matrix.target_cpu }}')
+    secondary = workflow_step(parsed, path, 'build', 'Build znver4')
+    verify = workflow_step(parsed, path, 'build', 'Verify both grouped CPU builds')
+    grouped_gate = (
+        "${{ !cancelled() && needs.validate-deps-cache-suffix.outputs.build-mode == 'daily-grouped' "
+        "&& matrix.target_cpu == 'haswell' && steps.build-only-deps.outcome == 'success' }}"
+    )
+    isolated = "env.CI_FULL_EVENT == 'false' && (matrix.target_cpu == 'haswell' || matrix.target_cpu == 'znver4')"
+    primary_root = "${{ " + isolated + " && format('build/{0}', matrix.target_cpu) || 'build' }}"
+    for step, step_id, condition, inputs in (
+        (primary, 'primary-cpu', None, {
+            'target-cpu': '${{ matrix.target_cpu }}',
+            'build-root': primary_root,
+            'isolate-compiler-cache': '${{ ' + isolated + ' }}',
+        }),
+        (secondary, 'secondary-cpu', grouped_gate, {
+            'target-cpu': 'znver4',
+            'build-root': 'build/znver4',
+            'isolate-compiler-cache': 'true',
+        }),
+    ):
+        if (step.get('id') != step_id or step.get('uses') != './x265/.github/actions/build-x265-windows'
+                or step.get('if') != condition or step.get('continue-on-error')):
+            fail(f'Build workflow {step_id} must run the shared build action under its planned condition', path)
+        if step.get('with') != inputs:
+            fail(f'Build workflow {step_id} must pass its CPU and isolated build and cache paths', path)
+
+    positions = [build_job['steps'].index(step) for step in (dependencies, primary, secondary, verify)]
+    if positions != sorted(set(positions)):
+        fail('Build workflow must prepare dependencies and run both CPU builds before verification', path)
+    if (verify.get('if') != grouped_gate or verify.get('continue-on-error')
+            or shell_active_logical_lines(verify.get('run', '')) != [
+                'set -euo pipefail', 'test -s build/haswell/all/x265.exe', 'test -s build/znver4/all/x265.exe',
+            ]):
+        fail('Build workflow must require both grouped CPU executables', path)
+
+    save_nasm = workflow_step(parsed, path, 'build', 'Save shared NASM cache')
+    expected_nasm_if = (
+        "success() && matrix.target_cpu == 'x86-64' && steps.primary-cpu.outputs.nasm-key != '' "
+        "&& steps.primary-cpu.outputs.nasm-cache-hit != 'true'"
+    )
+    if (save_nasm.get('if') != expected_nasm_if or save_nasm.get('uses') != 'actions/cache/save@v5'
+            or save_nasm.get('with') != {'path': '.nasm-cache', 'key': '${{ steps.primary-cpu.outputs.nasm-key }}'}):
+        fail('Build workflow must save the shared NASM cache from the baseline CPU only', path)
+
+    validate_windows_cpu_build_action(repo_root)
     print('Build matrix scope validated')
+
+
+def validate_windows_cpu_build_action(repo_root):
+    path = repo_root / BUILD_WINDOWS_ACTION
+    action = load_yaml(repo_root, BUILD_WINDOWS_ACTION)
+    runs = action.get('runs', {})
+    steps = {step.get('name'): step for step in runs.get('steps', [])}
+    inputs = {'TARGET_CPU': '${{ inputs.target-cpu }}', 'BUILD_ROOT': '${{ inputs.build-root }}'}
+    for name, helper, shell in (
+        ('Fetch PGO Profdata', FETCH_WINDOWS_PGO_HELPER, 'bash'),
+        ('Compile X265', BUILD_WINDOWS_HELPER, 'msys2 {0}'),
+    ):
+        step = steps.get(name, {})
+        if (step.get('shell') != shell or step.get('if') is not None or step.get('continue-on-error')
+                or any(step.get('env', {}).get(key) != value for key, value in inputs.items())
+                or step.get('run', '').strip() != f'bash x265/{helper.as_posix()} "$TARGET_CPU" "$BUILD_ROOT"'):
+            fail(f'Windows CPU action {name} must use the target CPU and build root', path)
+
+    cache = steps.get('Cache Windows compilation', {})
+    if (cache.get('id') != 'compiler-cache' or cache.get('if') is not None
+            or cache.get('uses') != './x265/.github/actions/cache-windows-build'
+            or cache.get('with') != {
+                'target-cpu': '${{ inputs.target-cpu }}', 'kind': 'release',
+                'isolate-compiler-cache': '${{ inputs.isolate-compiler-cache }}',
+            }):
+        fail('Windows CPU action must restore the compiler cache for its CPU and scope', path)
+
+    save = steps.get('Save compiler cache', {})
+    if (save.get('uses') != 'actions/cache/save@v5'
+            or save.get('if') != "success() && steps.compiler-cache.outputs.key != '' && steps.compiler-cache.outputs.cache-hit != 'true'"
+            or save.get('with') != {
+                'path': '${{ steps.compiler-cache.outputs.compiler-paths }}', 'key': '${{ steps.compiler-cache.outputs.key }}',
+            }):
+        fail('Windows CPU action must save only its successful compiler cache paths', path)
+
+    order = list(steps)
+    positions = [order.index(name) for name in ('Fetch PGO Profdata', 'Cache Windows compilation', 'Compile X265', 'Save compiler cache')]
+    if positions != sorted(positions):
+        fail('Windows CPU action must fetch PGO data and restore caches before compiling', path)
+    for output in ('nasm-key', 'nasm-cache-hit'):
+        if action.get('outputs', {}).get(output, {}).get('value') != '${{ steps.compiler-cache.outputs.' + output + ' }}':
+            fail(f'Windows CPU action must forward the {output} assembler cache output', path)
 
 
 def validate_checkout_scope(repo_root):
@@ -6218,10 +6325,13 @@ def validate_metadata_history_scope(repo_root, bash):
 
 
 def validate_pgo_fetch_scope(repo_root):
-    path = repo_root / BUILD_WORKFLOW
-    parsed = load_yaml(repo_root, BUILD_WORKFLOW)
-    active_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'build', 'Fetch PGO Profdata'))
+    path = repo_root / FETCH_WINDOWS_PGO_HELPER
+    active_lines = shell_active_logical_lines(read_text(path))
     required_lines = (
+        'cpu="$1"',
+        'build_root="$PWD/$2"',
+        'local destination="$build_root/x265-${target}.profdata"',
+        'local metadata_path="$build_root/x265-${target}.profdata.metadata.json"',
         'current_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"',
         'fetch_output=$(timeout 180s git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 fetch --quiet origin "$branch" --depth=1 2>&1)',
         'echo "::warning::PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"',
@@ -6237,7 +6347,7 @@ def validate_pgo_fetch_scope(repo_root):
         '--expected-cpu="$expected_cpu"',
         '--expected-target="$target"',
         '--expected-branch="$branch"',
-        '--current-commit="${{ github.sha }}"',
+        '--current-commit="$GITHUB_SHA"',
         'local is_cpu_specific_profdata=false',
         'is_cpu_specific_profdata=true',
         'local required_ffmpeg_cache_suffix=pgo-v1-clang',
@@ -6257,11 +6367,11 @@ def validate_pgo_fetch_scope(repo_root):
         'echo "::warning::PGO profdata metadata missing: target=${target} branch=${branch}"',
         'summary_note="缺少元数据"',
         'rm -f "$metadata_path"',
-        'rm -rf ../build/profiles',
+        'rm -rf "$build_root/profiles"',
         'profdata_branch_for() {',
         'printf \'profdata-%s-%s\\n\' "$target_cpu" "$profile_target"',
         'fetch_profdata_with_fallback() {',
-        'local target_cpu="${{ matrix.target_cpu }}"',
+        'local target_cpu="$cpu"',
         'target_branch=$(profdata_branch_for "$target_cpu" "$target")',
         'baseline_branch=$(profdata_branch_for x86-64 "$target")',
         'if [ "$target_branch" = "$baseline_branch" ]; then',
@@ -6291,10 +6401,10 @@ def validate_pgo_fetch_scope(repo_root):
 
 
 def validate_build_compile_cpu_flags(repo_root):
-    path = repo_root / BUILD_WORKFLOW
-    parsed = load_yaml(repo_root, BUILD_WORKFLOW)
-    active_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'build', 'Compile X265'))
+    path = repo_root / BUILD_WINDOWS_HELPER
+    active_lines = shell_active_logical_lines(read_text(path))
     for required in (
+        'CPU="$1"',
         'resolve_cpu_march_flag() {',
         'x86-64)',
         'haswell|skylake|alderlake|raptorlake|arrowlake|znver2|znver3|znver4|znver5)',
@@ -6418,13 +6528,12 @@ def validate_windows_dependency_smoke_scope(repo_root):
 
 
 def validate_build_log_scope(repo_root):
-    build_path = repo_root / BUILD_WORKFLOW
-    parsed = load_yaml(repo_root, BUILD_WORKFLOW)
-    active_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Compile X265'))
+    build_path = repo_root / BUILD_WINDOWS_HELPER
+    active_lines = shell_active_logical_lines(read_text(build_path))
     required_lines = (
         'run_ninja_retry_verbose() {',
         'ninja "${ninja_args[@]}"',
-        'mkdir -p build/logs',
+        'mkdir -p "$build_root/logs"',
         'echo "=== Ninja failed, rerunning verbose diagnostics: $dir -> $log ==="',
         'ninja "${ninja_args[@]}" -v 2>&1 | tee "$log"',
     )
@@ -6432,23 +6541,23 @@ def validate_build_log_scope(repo_root):
         require_active_line_contains(active_lines, required, build_path, f'Build workflow Compile X265 must include: {required}')
     forbidden_lines = (
         'run_ninja_logged() {',
-        'mkdir -p build/logs',
         'echo "=== Verbose ninja: $dir -> $log ==="',
     )
-    if active_lines.count('mkdir -p build/logs') > 1:
-        fail('Build workflow Compile X265 must not precreate build/logs for successful builds', build_path)
+    if active_lines.count('mkdir -p "$build_root/logs"') > 1:
+        fail('Build workflow Compile X265 must not precreate build logs for successful builds', build_path)
     for forbidden in forbidden_lines:
-        if forbidden in active_lines and forbidden != 'mkdir -p build/logs':
+        if forbidden in active_lines:
             fail(f'Build workflow Compile X265 must not include: {forbidden}', build_path)
     print('Build log scope validated')
 
 
 def validate_build_compile_scope(repo_root):
-    build_path = repo_root / BUILD_WORKFLOW
-    parsed = load_yaml(repo_root, BUILD_WORKFLOW)
-    active_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Compile X265'))
+    build_path = repo_root / BUILD_WINDOWS_HELPER
+    active_lines = shell_active_logical_lines(read_text(build_path))
     validate_ci_compile_cmake_args(active_lines, build_path, 'Build workflow Compile X265')
     for required in (
+        'build_root="$2"',
+        'PGO_ALL_FLAG="-fprofile-instr-use=$GITHUB_WORKSPACE/$build_root/x265-all.profdata"',
         'FULL_COMPILE=false',
         'FULL_COMPILE=true',
         'if [ "${CI_FULL_EVENT}" = \'true\' ]; then',
@@ -6465,15 +6574,18 @@ def validate_build_compile_scope(repo_root):
         '-DUSE_MIMALLOC="${USE_MIMALLOC}"',
         'CXX_FLAGS="${BASE_CXX_FLAGS}"',
         'CXX_FLAGS_ALL="${BASE_CXX_FLAGS} ${PGO_ALL_FLAG}"',
-        'run_ninja_retry_verbose 8b build/8b "$NINJA_JOBS_TRIPLE" &',
-        'run_ninja_retry_verbose 12b build/12b "$NINJA_JOBS_TRIPLE" &',
-        'run_ninja_retry_verbose all-8b-lib build/all-8b-lib "$NINJA_JOBS_PAIR" &',
-        'run_ninja_retry_verbose all-12b-lib build/all-12b-lib "$NINJA_JOBS_PAIR" &',
+        'run_ninja_retry_verbose 8b "$build_root/8b" "$NINJA_JOBS_TRIPLE" &',
+        'run_ninja_retry_verbose 12b "$build_root/12b" "$NINJA_JOBS_TRIPLE" &',
+        'run_ninja_retry_verbose all-8b-lib "$build_root/all-8b-lib" "$NINJA_JOBS_PAIR" &',
+        'run_ninja_retry_verbose all-12b-lib "$build_root/all-12b-lib" "$NINJA_JOBS_PAIR" &',
+        'check_pgo_consume_commands "$build_root/all-8b-lib" "$PGO_ALL_FLAG" 50',
+        'check_pgo_consume_commands "$build_root/all-12b-lib" "$PGO_ALL_FLAG" 50',
+        'check_pgo_consume_commands "$build_root/all" "$PGO_ALL_FLAG" 60',
         '"${ALL_BUILD_EXTRA_ARGS[@]}"',
-        'run_ninja_retry_verbose all build/all',
+        'run_ninja_retry_verbose all "$build_root/all"',
         ):
         require_active_line_contains(active_lines, required, build_path, f'Build workflow Compile X265 must include: {required}')
-    if any(re.search(r'\bbuild/(?:8b|12b)-lib\b', line) for line in active_lines):
+    if any(re.search(r'\b(?:build|build_root)/(?:8b|12b)-lib\b', line) for line in active_lines):
         fail('Build workflow Compile X265 must skip unshipped standalone PGO libraries', build_path)
 
     full_gate_index = require_single_line_index(
@@ -6539,8 +6651,8 @@ def validate_build_compile_scope(repo_root):
         'local enable_tests=OFF',
         '-DENABLE_TESTS="$enable_tests"',
         '-DCMAKE_CXX_FLAGS="$cxx_flags"',
-        'check_pgo_consume_commands build/10b "$pgo_flag" 60',
-        'run_ninja_retry_verbose 10b build/10b "$jobs" "${targets[@]}"',
+        'check_pgo_consume_commands "$build_root/10b" "$pgo_flag" 60',
+        'run_ninja_retry_verbose 10b "$build_root/10b" "$jobs" "${targets[@]}"',
     ):
         require_line_containing_in_scope(
             active_lines, required, single_depth_function_index, representative_function_index, build_path,
@@ -6548,7 +6660,7 @@ def validate_build_compile_scope(repo_root):
         )
     for required in (
         'build_10bit_cli "$CXX_FLAGS_ALL" "$NPROC" "$PGO_ALL_FLAG"',
-        'cp build/10b/x265.exe build/all/x265.exe',
+        'cp "$build_root/10b/x265.exe" "$build_root/all/x265.exe"',
     ):
         require_line_containing_in_scope(
             active_lines,
@@ -6592,7 +6704,7 @@ def validate_package_scope(repo_root, bash):
     )
     require_active_line_contains(
         active_lines,
-        'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}")',
+        'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}" "$CI_FULL_EVENT")',
         build_path,
         'Build workflow Set Package Version must use x265_package_version_for_event with the validate-deps-cache-suffix outputs',
     )

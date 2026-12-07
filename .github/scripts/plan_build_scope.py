@@ -23,6 +23,11 @@ COMPILE_JOBS = PR_SKIPS | {
 PREPARATION = 'validate-deps-cache-suffix'
 BASELINE_JOBS = {PREPARATION, 'validate-ci-guardrails'}
 DAILY_BUILD_LEGS = {'build (x86-64)', 'build (haswell)', 'build (alderlake)', 'build (znver4)'}
+CPU_TARGETS = {
+    'full': ['x86-64', 'haswell', 'skylake', 'alderlake', 'raptorlake', 'arrowlake', 'znver2', 'znver3', 'znver4', 'znver5'],
+    'daily': ['x86-64', 'haswell', 'alderlake', 'znver4'],
+    'daily-grouped': ['x86-64', 'haswell', 'alderlake'],
+}
 GIT = ('C:/Program Files/Git/cmd/git.exe',) if os.name == 'nt' else ('git',)
 
 
@@ -132,11 +137,27 @@ def planned_scope(env):
         return False
 
 
-def check_results(needs, event_name, ref):
+def build_configuration(event_name, ref, requested=''):
+    if ref.startswith('refs/tags/'):
+        mode = 'full'
+    elif event_name == 'workflow_dispatch':
+        mode = requested or 'full'
+    else:
+        mode = 'daily'
+    if mode not in CPU_TARGETS:
+        raise SystemExit(f'Unknown Build mode: {mode}')
+    return {'build-mode': mode, 'full': str(mode == 'full').lower(),
+            'target-cpus': json.dumps(CPU_TARGETS[mode], separators=(',', ':'))}
+
+
+def check_results(needs, event_name, ref, requested=''):
     preparation = needs.get(PREPARATION, {})
-    scope = preparation.get('outputs', {}).get('summary-only')
-    if preparation.get('result') == 'success' and scope not in {'true', 'false'}:
-        raise SystemExit('Build preflight did not produce a valid scope')
+    outputs = preparation.get('outputs', {})
+    scope = outputs.get('summary-only')
+    if preparation.get('result') == 'success':
+        expected_config = build_configuration(event_name, ref, requested)
+        if scope not in {'true', 'false'} or any(outputs.get(key) != value for key, value in expected_config.items()):
+            raise SystemExit('Build preflight did not produce a valid scope')
     expected_skips = set()
     if scope == 'true':
         if not ((event_name == 'push' and ref.startswith('refs/heads/'))
@@ -158,11 +179,16 @@ def check_results(needs, event_name, ref):
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['plan']:
+        config = build_configuration(os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'],
+                                     os.environ.get('BUILD_MODE_INPUT', ''))
         result = str(planned_scope(os.environ)).lower()
         with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
             print(f'summary-only={result}', file=output)
-        print(f'Build scope summary-only={result}')
+            for key, value in config.items():
+                print(f'{key}={value}', file=output)
+        print(f'Build scope summary-only={result}, mode={config["build-mode"]}')
     elif sys.argv[1:] == ['verify']:
-        check_results(json.loads(os.environ['BUILD_NEEDS_JSON']), os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'])
+        check_results(json.loads(os.environ['BUILD_NEEDS_JSON']), os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'],
+                      os.environ.get('BUILD_MODE_INPUT', ''))
     else:
         raise SystemExit('Use plan or verify')
