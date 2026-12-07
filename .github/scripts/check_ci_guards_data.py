@@ -1390,13 +1390,11 @@ def build_step_requirements():
             'python .github/scripts/check_dependency_patch_suffixes.py',
             'python .github/scripts/check_dependency_patch_suffixes.py --before "$before" --after "$after"',
         )),
-        ('validate-deps-cache-suffix', 'Get Latest Tag', (
+        ('validate-deps-cache-suffix', 'Set Package Version', (
             'source .github/scripts/ci_version_helpers.sh',
-            'version=$(x265_latest_numeric_tag)',
-        )),
-        ('validate-deps-cache-suffix', 'Get CI Version', (
-            'source .github/scripts/ci_version_helpers.sh',
-            'version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")',
+            'latest_tag=$(x265_latest_numeric_tag)',
+            'ci_version=$(x265_ci_version_from_latest_tag "$latest_tag")',
+            'version=$(x265_package_version_for_event "$latest_tag" "$ci_version" "$CI_FULL_EVENT")',
         )),
         ('build', 'Runtime Smokes (All CLI)', (
             'bash x265/.github/scripts/runtime_smoke_suite.sh all',
@@ -1406,11 +1404,7 @@ def build_step_requirements():
         )),
         ('build', 'Verify Package Artifact', (
             'expected_count=4',
-            'bash x265/.github/scripts/verify_ci_archive.sh x265-release "x265-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z" artifact-check "${{ matrix.target_cpu }}" "$expected_count"',
-        )),
-        ('build', 'Set Package Version', (
-            'source x265/.github/scripts/ci_version_helpers.sh',
-            'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}" "$CI_FULL_EVENT")',
+            'bash x265/.github/scripts/verify_ci_archive.sh x265-release "x265-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-deps-cache-suffix.outputs.package-version }}.7z" artifact-check "${{ matrix.target_cpu }}" "$expected_count"',
         )),
         ('cxx20-linux-gcc-compile-commands', 'Run Linux GCC C++20 compile command diagnostics', (
             'check_cxx20_commands_gcc build/cxx20-linux-gcc-compile-commands',

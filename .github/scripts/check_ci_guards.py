@@ -5872,10 +5872,8 @@ def validate_build_pr_fast_gate(repo_root):
     metadata_outputs = preparation.get('outputs')
     if not isinstance(metadata_outputs, dict):
         fail('validate-deps-cache-suffix must expose metadata outputs', build_path)
-    if metadata_outputs.get('latest_tag') != '${{ steps.tag.outputs.version }}':
-        fail('validate-deps-cache-suffix must expose latest_tag from Get Latest Tag output', build_path)
-    if metadata_outputs.get('ci_version') != '${{ steps.ci_version.outputs.version }}':
-        fail('validate-deps-cache-suffix must expose ci_version from Get CI Version output', build_path)
+    if metadata_outputs.get('package-version') != '${{ steps.package_version.outputs.version }}':
+        fail('validate-deps-cache-suffix must expose the package version to the matrix', build_path)
     if metadata_outputs.get('summary-only') != '${{ steps.scope.outputs.summary-only }}':
         fail('validate-deps-cache-suffix must expose the Build scope', build_path)
     for output in ('build-mode', 'full', 'target-cpus'):
@@ -6320,27 +6318,23 @@ def validate_metadata_history_scope(repo_root, bash):
         'validate-deps-cache-suffix diff fallback must run the exact before/after dependency suffix command without permissive extra flags',
     )
 
-    for step_name, step_id in (('Get Latest Tag', 'tag'), ('Get CI Version', 'ci_version')):
-        step = workflow_step(parsed, path, 'validate-deps-cache-suffix', step_name)
-        if (step.get('id') != step_id
-                or step.get('if') != "github.event_name != 'pull_request' && steps.scope.outputs.summary-only != 'true'"):
-            fail(f'validate-deps-cache-suffix {step_name} must use id {step_id} and run for non-PR compilation', path)
-
-    latest_tag_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'validate-deps-cache-suffix', 'Get Latest Tag'))
+    step = workflow_step(parsed, path, 'validate-deps-cache-suffix', 'Set Package Version')
+    if (step.get('id') != 'package_version'
+            or step.get('if') != "github.event_name != 'pull_request' && steps.scope.outputs.summary-only != 'true'"
+            or step.get('continue-on-error')):
+        fail('validate-deps-cache-suffix Set Package Version must be required for non-PR compilation', path)
+    if step.get('env') != {'CI_FULL_EVENT': '${{ steps.scope.outputs.full }}'}:
+        fail('validate-deps-cache-suffix Set Package Version must use the planned full flag', path)
+    version_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'validate-deps-cache-suffix', 'Set Package Version'))
     for required in (
         'source .github/scripts/ci_version_helpers.sh',
-        'version=$(x265_latest_numeric_tag)',
+        'latest_tag=$(x265_latest_numeric_tag)',
+        'if [ "$CI_FULL_EVENT" = \'false\' ]; then',
+        'ci_version=$(x265_ci_version_from_latest_tag "$latest_tag")',
+        'version=$(x265_package_version_for_event "$latest_tag" "$ci_version" "$CI_FULL_EVENT")',
         'echo "version=$version" >> "$GITHUB_OUTPUT"',
     ):
-        require_active_line_contains(latest_tag_lines, required, path, f'validate-deps-cache-suffix Get Latest Tag must include: {required}')
-
-    ci_version_lines = shell_active_logical_lines(workflow_step_run(parsed, path, 'validate-deps-cache-suffix', 'Get CI Version'))
-    for required in (
-        'source .github/scripts/ci_version_helpers.sh',
-        'version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")',
-        'echo "version=$version" >> "$GITHUB_OUTPUT"',
-    ):
-        require_active_line_contains(ci_version_lines, required, path, f'validate-deps-cache-suffix Get CI Version must include: {required}')
+        require_active_line_contains(version_lines, required, path, f'validate-deps-cache-suffix Set Package Version must include: {required}')
     print('Metadata history scope validated')
 
 
@@ -6646,7 +6640,6 @@ def validate_package_scope(repo_root, bash):
     expected_if = "env.CI_FULL_EVENT == 'true' || matrix.target_cpu == 'x86-64'"
     for step_name in (
         'Package',
-        'Set Package Version',
         'Compress Package',
         'Verify Package Artifact',
         'Upload Artifact',
@@ -6654,20 +6647,6 @@ def validate_package_scope(repo_root, bash):
         step = workflow_step(parsed, build_path, 'build', step_name)
         if step.get('if') != expected_if:
             fail(f'Build workflow step {step_name} must package push artifacts only for the x86-64 representative build', build_path)
-
-    active_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Set Package Version'))
-    require_active_line_contains(
-        active_lines,
-        'source x265/.github/scripts/ci_version_helpers.sh',
-        build_path,
-        'Build workflow Set Package Version must source the CI version helper',
-    )
-    require_active_line_contains(
-        active_lines,
-        'version=$(x265_package_version_for_event "${{ needs.validate-deps-cache-suffix.outputs.latest_tag }}" "${{ needs.validate-deps-cache-suffix.outputs.ci_version }}" "$CI_FULL_EVENT")',
-        build_path,
-        'Build workflow Set Package Version must use x265_package_version_for_event with the validate-deps-cache-suffix outputs',
-    )
 
     profiling_path = repo_root / BUILD_PROFILING_WORKFLOW
     profiling = load_yaml(repo_root, BUILD_PROFILING_WORKFLOW)
@@ -6688,13 +6667,13 @@ def validate_package_scope(repo_root, bash):
     active_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Compress Package'))
     require_active_line_contains(
         active_lines,
-        'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z ./*.exe',
+        'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-win64-${{matrix.target_cpu}}-clang.${{ needs.validate-deps-cache-suffix.outputs.package-version }}.7z ./*.exe',
         build_path,
         'Build workflow Compress Package must use the runner-provided 7z executable',
     )
     verify_lines = shell_active_logical_lines(workflow_step_run(parsed, build_path, 'build', 'Verify Package Artifact'))
     for required, message in (
-        ('bash x265/.github/scripts/verify_ci_archive.sh x265-release "x265-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z" artifact-check "${{ matrix.target_cpu }}" "$expected_count"', 'Build workflow Verify Package Artifact must validate the packaged release archive'),
+        ('bash x265/.github/scripts/verify_ci_archive.sh x265-release "x265-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-deps-cache-suffix.outputs.package-version }}.7z" artifact-check "${{ matrix.target_cpu }}" "$expected_count"', 'Build workflow Verify Package Artifact must validate the packaged release archive'),
         ('expected_count=1', 'Build workflow Verify Package Artifact must default representative push verification to one packaged executable'),
         ('if [ "${CI_FULL_EVENT}" = \'true\' ]; then', 'Build workflow Verify Package Artifact must expand verification for workflow_dispatch and tagged releases'),
         ('expected_count=4', 'Build workflow Verify Package Artifact must verify four packaged executables for workflow_dispatch and tagged releases'),
@@ -6708,8 +6687,8 @@ def validate_package_scope(repo_root, bash):
     if not isinstance(upload_with, dict):
         fail('Build workflow Upload Artifact step must declare with inputs', build_path)
     for key, value in {
-        'name': 'x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}',
-        'path': 'x265-win64-${{matrix.target_cpu}}-clang.${{ steps.package_version.outputs.version }}.7z',
+        'name': 'x265-win64-${{matrix.target_cpu}}-clang.${{ needs.validate-deps-cache-suffix.outputs.package-version }}',
+        'path': 'x265-win64-${{matrix.target_cpu}}-clang.${{ needs.validate-deps-cache-suffix.outputs.package-version }}.7z',
         'compression-level': 0,
     }.items():
         if upload_with.get(key) != value:
