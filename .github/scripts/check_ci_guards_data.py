@@ -1442,13 +1442,10 @@ def profiling_step_requirements():
         ('validate-guardrails', 'Check CI guardrails', (
             'python .github/scripts/run_python_ci_guard_bundle.py --suite profdata',
         )),
-        ('build', 'Get Latest Tag', (
+        ('validate-guardrails', 'Set Package Version', (
             'source .github/scripts/ci_version_helpers.sh',
             'version=$(x265_latest_numeric_tag)',
-        )),
-        ('build', 'Get CI Version', (
-            'source .github/scripts/ci_version_helpers.sh',
-            'version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")',
+            'echo "version=$version" >> "$GITHUB_OUTPUT"',
         )),
         ('build', 'Package LLVM Profdata Tool', (
             'cp "$llvm_profdata" profdata-dist/',
@@ -1464,17 +1461,13 @@ def profiling_step_requirements():
             'TARGET_CPU="${{ matrix.target_cpu }}" bash x265/.github/scripts/profiling_smoke_package_verify.sh all',
         )),
         ('build', 'Compress Profiling Build', (
-            'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z ./*.exe',
+            'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z ./*.exe',
         )),
         ('build', 'Compress LLVM Profdata', (
             'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../llvm-profdata-win64-clang.${{ steps.llvm_profdata.outputs.version }}.7z ./*',
         )),
-        ('build', 'Set Package Version', (
-            'source x265/.github/scripts/ci_version_helpers.sh',
-            'version=$(x265_package_version_for_event "${{ steps.tag.outputs.version }}" "${{ steps.ci_version.outputs.version }}")',
-        )),
         ('build', 'Verify Profiling Artifact', (
-            'bash x265/.github/scripts/verify_ci_archive.sh x265-profiling "x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z" artifact-check-profiling "${{ matrix.target_cpu }}"',
+            'bash x265/.github/scripts/verify_ci_archive.sh x265-profiling "x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z" artifact-check-profiling "${{ matrix.target_cpu }}"',
         )),
         ('build', 'Verify LLVM Profdata Artifact', (
             'bash x265/.github/scripts/verify_ci_archive.sh llvm-profdata "llvm-profdata-win64-clang.${{ steps.llvm_profdata.outputs.version }}.7z" artifact-check-profdata',

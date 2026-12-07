@@ -27,6 +27,8 @@ jobs:
     if: ${{ !(github.event_name == 'push' && (github.event.deleted || !github.event.created)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      package-version: ${{ steps.package_version.outputs.version }}
     steps:
     - name: Checkout X265
       uses: actions/checkout@v6
@@ -39,6 +41,14 @@ jobs:
       run: |
         set -euo pipefail
         python .github/scripts/run_python_ci_guard_bundle.py --suite profdata
+
+    - name: Set Package Version
+      id: package_version
+      shell: bash
+      run: |
+        source .github/scripts/ci_version_helpers.sh
+        version=$(x265_latest_numeric_tag)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate-guardrails
@@ -68,24 +78,6 @@ jobs:
         path: x265
         fetch-depth: 0
         fetch-tags: true
-
-    - name: Get Latest Tag
-      id: tag
-      shell: bash
-      working-directory: x265
-      run: |
-        source .github/scripts/ci_version_helpers.sh
-        version=$(x265_latest_numeric_tag)
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-
-    - name: Get CI Version
-      id: ci_version
-      shell: bash
-      working-directory: x265
-      run: |
-        source .github/scripts/ci_version_helpers.sh
-        version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")
-        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Setup Shared Dependencies
       uses: ./x265/.github/actions/setup-windows-deps
@@ -319,18 +311,10 @@ jobs:
         path: .nasm-cache
         key: ${{ steps.compiler-cache.outputs.nasm-key }}
 
-    - name: Set Package Version
-      id: package_version
-      shell: bash
-      run: |
-        source x265/.github/scripts/ci_version_helpers.sh
-        version=$(x265_package_version_for_event "${{ steps.tag.outputs.version }}" "${{ steps.ci_version.outputs.version }}")
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-
     - name: Compress Profiling Build
       run: |
         cd dist
-        bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z ./*.exe
+        bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z ./*.exe
 
     - name: Compress LLVM Profdata
       if: matrix.target_cpu == 'x86-64'
@@ -340,7 +324,7 @@ jobs:
 
     - name: Verify Profiling Artifact
       run: |
-        bash x265/.github/scripts/verify_ci_archive.sh x265-profiling "x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z" artifact-check-profiling "${{ matrix.target_cpu }}"
+        bash x265/.github/scripts/verify_ci_archive.sh x265-profiling "x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z" artifact-check-profiling "${{ matrix.target_cpu }}"
 
     - name: Verify LLVM Profdata Artifact
       if: matrix.target_cpu == 'x86-64'
@@ -350,8 +334,8 @@ jobs:
     - name: Upload Combined Profiling Artifact
       uses: actions/upload-artifact@v7
       with:
-        name: x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}
-        path: x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z
+        name: x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}
+        path: x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z
         compression-level: 0
         retention-days: 7
 

@@ -5375,35 +5375,12 @@ def validate_required_snippets(repo_root, bash):
             if with_values.get(key) != value:
                 fail(f'Build Profiling step {step_name} must set {key}={value}', build_profiling_path)
 
-    latest_tag_lines = shell_active_logical_lines(
-        workflow_step_run(build_profiling, build_profiling_path, 'build', 'Get Latest Tag')
-    )
-    for required, message in (
-        ('source .github/scripts/ci_version_helpers.sh', 'Build Profiling Get Latest Tag must source the CI version helper'),
-        ('version=$(x265_latest_numeric_tag)', 'Build Profiling Get Latest Tag must call x265_latest_numeric_tag'),
-        ('echo "version=$version" >> "$GITHUB_OUTPUT"', 'Build Profiling Get Latest Tag must publish the selected version output'),
-    ):
-        require_active_line_contains(latest_tag_lines, required, build_profiling_path, message)
-
-    ci_version_lines = shell_active_logical_lines(
-        workflow_step_run(build_profiling, build_profiling_path, 'build', 'Get CI Version')
-    )
-    for required, message in (
-        ('source .github/scripts/ci_version_helpers.sh', 'Build Profiling Get CI Version must source the CI version helper'),
-        ('version=$(x265_ci_version_from_latest_tag "${{ steps.tag.outputs.version }}")', 'Build Profiling Get CI Version must call x265_ci_version_from_latest_tag with the latest tag output'),
-        ('echo "version=$version" >> "$GITHUB_OUTPUT"', 'Build Profiling Get CI Version must publish the selected version output'),
-    ):
-        require_active_line_contains(ci_version_lines, required, build_profiling_path, message)
-
-    package_version_lines = shell_active_logical_lines(
-        workflow_step_run(build_profiling, build_profiling_path, 'build', 'Set Package Version')
-    )
-    for required, message in (
-        ('source x265/.github/scripts/ci_version_helpers.sh', 'Build Profiling Set Package Version must source the CI version helper'),
-        ('version=$(x265_package_version_for_event "${{ steps.tag.outputs.version }}" "${{ steps.ci_version.outputs.version }}")', 'Build Profiling Set Package Version must use x265_package_version_for_event with the tag and CI version outputs'),
-        ('echo "version=$version" >> "$GITHUB_OUTPUT"', 'Build Profiling Set Package Version must publish the chosen version'),
-    ):
-        require_active_line_contains(package_version_lines, required, build_profiling_path, message)
+    package_version_step = workflow_step(build_profiling, build_profiling_path, 'validate-guardrails', 'Set Package Version')
+    if package_version_step.get('id') != 'package_version' or 'if' in package_version_step or package_version_step.get('continue-on-error'):
+        fail('Build Profiling Set Package Version must produce a required package_version step output', build_profiling_path)
+    profiling_outputs = profiling_guard.get('outputs', {})
+    if not isinstance(profiling_outputs, dict) or profiling_outputs.get('package-version') != '${{ steps.package_version.outputs.version }}':
+        fail('Build Profiling validate-guardrails must expose the package version to the matrix', build_profiling_path)
 
     build_pgo_path = repo_root / BUILD_PGO_WORKFLOW
     pgo_guard_step = workflow_step(build_pgo, build_pgo_path, 'validate-guardrails', 'Check CI guardrails')
@@ -6813,7 +6790,7 @@ def validate_package_scope(repo_root, bash):
     ))
     require_active_line_contains(
         active_lines,
-        'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z ./*.exe',
+        'bash ../x265/.github/scripts/ci_7z.sh a -t7z -mx=9 ../x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z ./*.exe',
         profiling_path,
         'Build Profiling workflow Compress Profiling Build must use the runner-provided 7z executable',
     )
@@ -6837,7 +6814,7 @@ def validate_package_scope(repo_root, bash):
     ))
     require_active_line_contains(
         verify_lines,
-        'bash x265/.github/scripts/verify_ci_archive.sh x265-profiling "x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z" artifact-check-profiling "${{ matrix.target_cpu }}"',
+        'bash x265/.github/scripts/verify_ci_archive.sh x265-profiling "x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z" artifact-check-profiling "${{ matrix.target_cpu }}"',
         profiling_path,
         'Build Profiling workflow Verify Profiling Artifact must validate the packaged profiling archive',
     )
@@ -6865,8 +6842,8 @@ def validate_package_scope(repo_root, bash):
     if not isinstance(combined_upload_with, dict):
         fail('Build Profiling Upload Combined Profiling Artifact step must declare with inputs', profiling_path)
     for key, value in {
-        'name': 'x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}',
-        'path': 'x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ steps.package_version.outputs.version }}.7z',
+        'name': 'x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}',
+        'path': 'x265-profiling-win64-${{ matrix.target_cpu }}-clang.${{ needs.validate-guardrails.outputs.package-version }}.7z',
         'compression-level': 0,
         'retention-days': 7,
     }.items():
