@@ -3610,6 +3610,8 @@ def validate_windows_deps_checkout_scope(repo_root):
     if not isinstance(install_packages, str):
         fail('Setup MSYS2 install package list missing', action_path)
     package_names = set(install_packages.split())
+    if 'git' in package_names:
+        fail('Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', action_path)
     if 'mingw-w64-clang-x86_64-python' not in package_names:
         fail('Setup Windows dependencies must install CLANG64 Python for C++20 guard helpers', action_path)
     if 'p7zip' in package_names:
@@ -3618,6 +3620,18 @@ def validate_windows_deps_checkout_scope(repo_root):
     if llvm_tools not in package_names or 'mingw-w64-clang-x86_64-llvm' in package_names:
         fail('Setup Windows dependencies must install only the CLANG64 LLVM tools package', action_path)
     provenance = shell_active_logical_lines(action_step_run(parsed, action_path, 'Verify MSYS2 Toolchain'))
+    for required in (
+        "test -x '/c/Program Files/Git/cmd/git.exe'",
+        'export PATH="$PATH:/c/Program Files/Git/cmd"',
+        'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
+        'printf \'MSYS2_PATH_TYPE=inherit\\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd\\n\' "$ORIGINAL_PATH" >> "$GITHUB_ENV"',
+    ):
+        require_active_line_contains(provenance, required, action_path, f'Windows toolchain must isolate runner Git: {required}')
+    lsmash_lines = shell_active_logical_lines(action_step_run(parsed, action_path, 'Compile L-SMASH'))
+    require_active_line_contains(
+        lsmash_lines, 'export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"', action_path,
+        'L-SMASH cold build must retain runner Git in its restricted PATH',
+    )
     if not any(line.startswith('pacman -Q ') and llvm_tools in line.split() for line in provenance):
         fail('Verify MSYS2 Toolchain must query the CLANG64 LLVM tools package', action_path)
     print('Windows dependency checkout scope validated')
@@ -6048,7 +6062,6 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
         fail('Windows GCC diagnostics setup must declare an MSYS2 install package list', build_path)
     package_set = set(packages.split())
     for required in (
-        'git',
         'mingw-w64-x86_64-cmake',
         'mingw-w64-x86_64-gcc',
         'mingw-w64-x86_64-ninja',
@@ -6056,9 +6069,17 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
     ):
         if required not in package_set:
             fail(f'Windows GCC diagnostics setup must install {required}', build_path)
-    for forbidden in ('make', 'nasm', 'pkgconf'):
+    for forbidden in ('git', 'make', 'nasm', 'pkgconf'):
         if forbidden in package_set:
             fail(f'Windows GCC diagnostics setup must not install unused MSYS2 package {forbidden}', build_path)
+    diagnostics = shell_active_logical_lines(workflow_step_run(
+        parsed, build_path, 'cxx20-gcc-compile-commands', 'Run GCC C++20 compile command diagnostics',
+    ))
+    for required in (
+        'export PATH="$PATH:/c/Program Files/Git/cmd"',
+        'test "$(command -v git)" = \'/c/Program Files/Git/cmd/git\'',
+    ):
+        require_active_line_contains(diagnostics, required, build_path, f'Windows GCC diagnostics must use runner Git: {required}')
     print('Windows GCC diagnostics setup validated')
 
 

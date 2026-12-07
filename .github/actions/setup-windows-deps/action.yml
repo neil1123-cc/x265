@@ -231,7 +231,6 @@ runs:
         install: >-
           make
           diffutils
-          git
           mingw-w64-clang-x86_64-nasm
           mingw-w64-clang-x86_64-clang
           mingw-w64-clang-x86_64-compiler-rt
@@ -256,6 +255,12 @@ runs:
           CLANG64) ;;
           *) echo "Unexpected MSYSTEM: ${MSYSTEM:-unset}" >&2; exit 1 ;;
         esac
+        # Keep MSYS2's restricted system path while reusing the runner's Git.
+        test -x '/c/Program Files/Git/cmd/git.exe'
+        export PATH="$PATH:/c/Program Files/Git/cmd"
+        test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
+        printf 'MSYS2_PATH_TYPE=inherit\nORIGINAL_PATH=%s:/c/Program Files/Git/cmd\n' "$ORIGINAL_PATH" >> "$GITHUB_ENV"
+        '/c/Program Files/Git/cmd/git.exe' --version
         echo "=== Dependency provenance ==="
         echo "ffmpeg=${{ inputs.ffmpeg-ref }} cache=${{ steps.cache-keys.outputs.ffmpeg }} enabled=${{ inputs.use-ffmpeg }}"
         echo "mimalloc=${{ inputs.mimalloc-ref }} enabled=${{ inputs.use-mimalloc }}"
@@ -464,7 +469,7 @@ runs:
       shell: msys2 {0}
       run: |
         set -x
-        export PATH="/clang64/bin:/usr/bin"
+        export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"
         hash -r
         clang --version
 

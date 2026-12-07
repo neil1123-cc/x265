@@ -1397,6 +1397,9 @@ def main():
             case(lambda repo: replace_text(windows_deps_action(repo), '        sparse-checkout: |\n          gop_muxer.cpp\n          gop_muxer.h', '        sparse-checkout: .'), 'Checkout GOP muxer must sparse-checkout only gop_muxer.cpp and gop_muxer.h', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-python\n', ''), 'Setup Windows dependencies must install CLANG64 Python for C++20 guard helpers', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          p7zip\n          diffutils'), 'Setup Windows dependencies must not install p7zip globally; package steps install it on demand', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), '          diffutils', '          git\n          diffutils'), 'Setup Windows dependencies must reuse runner Git instead of installing MSYS2 Git', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), 'ORIGINAL_PATH=%s:/c/Program Files/Git/cmd', 'ORIGINAL_PATH=%s'), 'Windows toolchain must isolate runner Git', 'windows-deps-checkout-scope'),
+            case(lambda repo: replace_text(windows_deps_action(repo), 'export PATH="/clang64/bin:/usr/bin:/c/Program Files/Git/cmd"', 'export PATH="/clang64/bin:/usr/bin"'), 'L-SMASH cold build must retain runner Git in its restricted PATH', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-llvm-tools\n', ''), 'Setup Windows dependencies must install only the CLANG64 LLVM tools package', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-llvm-tools\n', '          mingw-w64-clang-x86_64-llvm-tools\n          mingw-w64-clang-x86_64-llvm\n'), 'Setup Windows dependencies must install only the CLANG64 LLVM tools package', 'windows-deps-checkout-scope'),
             case(lambda repo: replace_text(windows_deps_action(repo), '          mingw-w64-clang-x86_64-llvm-tools \\\n', ''), 'Verify MSYS2 Toolchain must query the CLANG64 LLVM tools package', 'windows-deps-checkout-scope'),
@@ -3490,10 +3493,10 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            git',
-                    '',
+                    '            mingw-w64-x86_64-cmake',
+                    '            git\n            mingw-w64-x86_64-cmake',
                 ),
-                'Windows GCC diagnostics setup must install git',
+                'Windows GCC diagnostics setup must not install unused MSYS2 package git',
                 'windows-gcc-diagnostics-setup',
             ),
             case(

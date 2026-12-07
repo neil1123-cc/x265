@@ -705,7 +705,6 @@ jobs:
           msystem: MINGW64
           update: true
           install: >-
-            git
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ccache
             mingw-w64-x86_64-gcc
@@ -723,6 +722,8 @@ jobs:
       - name: Run GCC C++20 compile command diagnostics
         run: |
           set -euo pipefail
+          export PATH="$PATH:/c/Program Files/Git/cmd"
+          test "$(command -v git)" = '/c/Program Files/Git/cmd/git'
           source x265/.github/scripts/cxx20_scan_helpers.sh
           wait_for_jobs() {
             local status=0
