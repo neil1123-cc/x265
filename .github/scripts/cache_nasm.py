@@ -14,8 +14,8 @@ import tempfile
 INCLUDES = re.compile(rb'%\s*include\b([^\r\n]*)', re.IGNORECASE)
 LITERAL_INCLUDE = re.compile(rb'\s*"(x86inc\.asm|x86util\.asm)"\s*(?:;.*)?')
 EXTERNAL_INPUT = re.compile(
-    rb'\bincbin\b|%\s*(?:pathsearch|depend|(?:el)?ifn?(?:env|file)|env|isfile)\b|%\s*!'
-    rb'|__\??(?:UTC_)?(?:DATE|TIME|POSIX_TIME)(?:_NUM)?\??__',
+    rb'\bincbin\b|%\s*(?:require|pathsearch|depend|(?:el)?ifn?(?:env|file)|env|isfile)\b|%\s*!'
+    rb'|__\??(?:(?:UTC_)?(?:DATE|TIME|POSIX_TIME)(?:_NUM)?|PASS|BITS|PTR)\??__',
     re.IGNORECASE,
 )
 VALUE_FLAGS = ('-f', '-I', '-o', '-MD', '-MT')
@@ -77,13 +77,12 @@ def file_hash(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def known_dependencies(depfile, files):
-    # Reject a cache write if NASM used inputs outside the supported set.
+def dependency_paths(depfile):
     content = re.sub(r'\\\r?\n', '', depfile.read_text(encoding='utf-8'))
     _, separator, dependencies = content.partition(' :')
     names = re.findall(r'(?:\\[ \t]|[^\s])+', dependencies)
     paths = {Path(re.sub(r'\\([ \t])', r'\1', name)).resolve() for name in names}
-    return bool(separator) and paths == files.keys()
+    return paths if separator else set()
 
 
 def read_entry(entry):
@@ -133,7 +132,26 @@ def assemble(command, cache_dir):
         return result.returncode
 
     try:
-        if (not known_dependencies(depfile, files) or cache_inputs(args) != inputs
+        dependencies = dependency_paths(depfile)
+        if Path(args[-1]).resolve() not in dependencies or not dependencies <= files.keys():
+            return 0
+        if dependencies != files.keys():
+            if args[args.index('-f') + 1] != 'elf64':
+                return 0
+            # Ubuntu's NASM 2.16.01 -MD omits includes; a separate pass completes them.
+            with tempfile.TemporaryDirectory(dir=depfile.parent) as temporary:
+                complete_depfile = Path(temporary) / 'dependencies'
+                dependency_command = [compiler, '-M', *args]
+                index = dependency_command.index('-MD')
+                dependency_command[index:index + 2] = ['-MF', str(complete_depfile)]
+                result = subprocess.run(dependency_command, capture_output=True)
+                sys.stdout.buffer.write(result.stdout)
+                sys.stderr.buffer.write(result.stderr)
+                if (result.returncode or result.stdout or result.stderr
+                        or dependency_paths(complete_depfile) != files.keys()):
+                    return 0
+                depfile.write_bytes(complete_depfile.read_bytes())
+        if (dependency_paths(depfile) != files.keys() or cache_inputs(args) != inputs
                 or file_hash(compiler) != compiler_hash):
             return 0
         cache.mkdir(parents=True, exist_ok=True)

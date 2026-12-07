@@ -40,8 +40,10 @@ class NasmCacheTest(unittest.TestCase):
 
     def compile_object(self, command, *, capture_output):
         object_file = Path(command[command.index('-o') + 1])
-        depfile = Path(command[command.index('-MD') + 1])
-        object_file.write_bytes(b'compiled object')
+        dependency_flag = '-MF' if '-MF' in command else '-MD'
+        depfile = Path(command[command.index(dependency_flag) + 1])
+        if '-M' not in command:
+            object_file.write_bytes(b'compiled object')
         depfile.write_text(self.dependencies + '\n\n', encoding='utf-8')
         return subprocess.CompletedProcess(command, 0, b'', b'')
 
@@ -100,8 +102,48 @@ class NasmCacheTest(unittest.TestCase):
         self.assertFalse(self.cache.exists())
 
         self.dependencies += ' \\\n  unexpected.inc'
-        with patch('cache_nasm.subprocess.run', side_effect=self.compile_object):
+        with patch('cache_nasm.subprocess.run', side_effect=self.compile_object) as nasm:
             self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 1)
+        self.assertFalse(self.cache.exists())
+
+    def test_incomplete_depfile_is_regenerated_before_caching(self):
+        self.command[2] = 'elf64'
+        def nasm216(command, *, capture_output):
+            result = self.compile_object(command, capture_output=capture_output)
+            if '-M' not in command:
+                self.depfile.write_text('object.obj : ' + self.source.as_posix().replace(' ', r'\ ') + '\n')
+            return result
+
+        with patch('cache_nasm.subprocess.run', side_effect=nasm216) as nasm:
+            self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 2)
+            self.assertIn('-M', nasm.call_args.args[0])
+            self.assertIn('-MF', nasm.call_args.args[0])
+            self.assertEqual(self.depfile.read_text(), self.dependencies + '\n\n')
+            self.object.unlink()
+            self.depfile.unlink()
+            self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 2)
+            self.include.write_bytes(b'; changed include\n')
+            self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 4)
+
+    def test_dependency_pass_failure_preserves_original_depfile(self):
+        self.command[2] = 'elf64'
+        incomplete = 'object.obj : ' + self.source.as_posix().replace(' ', r'\ ') + '\n'
+
+        def nasm216(command, *, capture_output):
+            if '-M' in command:
+                Path(command[command.index('-MF') + 1]).write_text('invalid dependency output\n')
+                return subprocess.CompletedProcess(command, 1, b'', b'')
+            result = self.compile_object(command, capture_output=capture_output)
+            self.depfile.write_text(incomplete)
+            return result
+
+        with patch('cache_nasm.subprocess.run', side_effect=nasm216):
+            self.assertEqual(self.assemble(), 0)
+        self.assertEqual(self.depfile.read_text(), incomplete)
         self.assertFalse(self.cache.exists())
 
     def test_rebuilds_and_replaces_damaged_entries(self):
@@ -144,7 +186,11 @@ class NasmCacheTest(unittest.TestCase):
             self.assertEqual(self.assemble(), 0)
             self.source.write_bytes(b'%if\\\nfile "local-options.asm"\n%endif\n')
             self.assertEqual(self.assemble(), 0)
-            self.assertEqual(nasm.call_count, 4)
+            for source in (b'%require "hidden.asm"', b'%if __?PASS?__ == 2', b'%if __PASS__ == 2',
+                           b'%if __?BITS?__ == 64', b'%if __PTR__ == 8'):
+                self.source.write_bytes(source + b'\n')
+                self.assertEqual(self.assemble(), 0)
+            self.assertEqual(nasm.call_count, 9)
         self.assertFalse(self.cache.exists())
 
     def test_concurrent_publish(self):
