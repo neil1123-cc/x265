@@ -14,7 +14,15 @@ from test_check_workflow_concurrency import EXPRESSION, evaluate
 REPO = Path(__file__).resolve().parents[2]
 ARTIFACT = 'all/x265.exe'
 MOCK_PGO = r'''
-llvm-profdata() { printf 'LLVM version 23.1.6\n'; }
+llvm-profdata() { printf 'LLVM version 20.1.8\n'; }
+mkdir -p 'clang64 bin'
+cat > 'clang64 bin/llvm-profdata' <<'PROFDATA'
+#!/bin/sh
+printf 'LLVM version 23.1.6\n'
+exit "${MOCK_LLVM_PROFDATA_STATUS:-0}"
+PROFDATA
+chmod +x 'clang64 bin/llvm-profdata'
+export X265_LLVM_PROFDATA="$PWD/clang64 bin/llvm-profdata"
 timeout() { shift; "$@"; }
 git() {
   if [[ "$*" == *' fetch '* ]]; then
@@ -128,6 +136,7 @@ class WindowsCpuGroupingTest(unittest.TestCase):
                         result = self.run_bash(workspace, command, fail_cpu='haswell')
                         if name == 'Fetch PGO Profdata':
                             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertIn('Resolved local llvm-profdata toolchain: llvm-23.1', result.stdout)
                     return result
 
             failed = build_cpu(self.primary)
@@ -151,6 +160,17 @@ class WindowsCpuGroupingTest(unittest.TestCase):
             self.assertTrue(self.grouped_step_runs(self.verify))
             verification = self.run_bash(workspace, self.verify['run'])
             self.assertNotEqual(verification.returncode, 0, 'missing haswell output must fail even with znver4 present')
+
+            for probe in ('unset X265_LLVM_PROFDATA', 'export MOCK_LLVM_PROFDATA_STATUS=23'):
+                with self.subTest(probe=probe):
+                    command = (
+                        f'{MOCK_PGO}\n{probe}\n'
+                        'source x265/.github/scripts/fetch_windows_pgo.sh x86-64 build/probe'
+                    )
+                    result = self.run_bash(workspace, command)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn('Unable to resolve CLANG64 llvm-profdata toolchain', result.stdout)
+                    self.assertNotIn('Resolved local llvm-profdata toolchain:', result.stdout)
 
     def test_build_mode_selects_package_version(self):
         helper = (REPO / '.github/scripts/ci_version_helpers.sh').read_text(encoding='utf-8')

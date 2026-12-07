@@ -23,13 +23,14 @@ gop_muxer_cache_suffix=$(action_default "$setup_deps_action" gop-muxer-cache-suf
 test -n "$obuparse_cache_suffix"
 test -n "$lsmash_cache_suffix"
 test -n "$gop_muxer_cache_suffix"
-llvm_profdata_version=$(llvm-profdata --version | sed -nE 's/.*LLVM version ([0-9]+\.[0-9]+).*/\1/p' | head -1 || true)
 current_toolchain=""
-if [ -n "$llvm_profdata_version" ]; then
+if [ -n "${X265_LLVM_PROFDATA:-}" ] &&
+   llvm_profdata_version=$("$X265_LLVM_PROFDATA" --version | sed -nE 's/.*LLVM version ([0-9]+\.[0-9]+).*/\1/p' | head -1) &&
+   [ -n "$llvm_profdata_version" ]; then
   current_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"
   echo "Resolved local llvm-profdata toolchain: ${current_toolchain}"
 else
-  echo "::warning::Unable to resolve local llvm-profdata toolchain for PGO metadata diagnostics"
+  echo "::warning::Unable to resolve CLANG64 llvm-profdata toolchain for PGO metadata diagnostics"
 fi
 
 append_pgo_status() {

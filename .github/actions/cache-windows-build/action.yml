@@ -43,7 +43,7 @@ runs:
         CACHE_KIND: ${{ inputs.kind }}
         CACHE_CPU: ${{ inputs.target-cpu }}
         ISOLATE_COMPILER_CACHE: ${{ inputs.isolate-compiler-cache }}
-        NASM_INPUTS_HASH: ${{ hashFiles('x265/source/common/x86/**', 'x265/source/CMakeLists.txt', 'x265/source/common/CMakeLists.txt', 'x265/source/cmake/*ASM*', 'x265/.github/scripts/cache_nasm.py', 'x265/.github/scripts/nasm_ci_rules.cmake', 'x265/.github/scripts/build_x265_profiling.sh', 'x265/.github/actions/cache-windows-build/action.yml', 'x265/.github/actions/build-x265-profiling/action.yml') }}
+        NASM_INPUTS_HASH: ${{ hashFiles('x265/source/common/x86/**', 'x265/source/test/*.asm', 'x265/source/CMakeLists.txt', 'x265/source/common/CMakeLists.txt', 'x265/source/test/CMakeLists.txt', 'x265/source/cmake/*ASM*', 'x265/source/cmake/FindNasm.cmake', 'x265/.github/scripts/cache_nasm.py', 'x265/.github/scripts/nasm_ci_rules.cmake', 'x265/.github/scripts/build_x265_windows.sh', 'x265/.github/scripts/build_x265_profiling.sh', 'x265/.github/scripts/cxx20_scan_helpers.sh') }}
       run: |
         set -euo pipefail
         compiler_cache_path=.ccache
@@ -73,7 +73,6 @@ runs:
         fi
         {
           echo "compiler-cache-prefix=$cache_prefix$cache_mode-"
-          echo "nasm-mode=$nasm_mode"
           printf 'compiler-paths<<EOF\n%s\n%s\nEOF\n' "$compiler_cache_path" "$link_cache_path"
         } >> "$GITHUB_OUTPUT"
         {
@@ -95,10 +94,11 @@ runs:
             echo "X265_NASM_CACHE_DIR=$(cygpath -am "$GITHUB_WORKSPACE/.nasm-cache")"
             echo "X265_NASM_RULES=$nasm_rules"
           } >> "$GITHUB_ENV"
-          echo "nasm=$nasm_hash" >> "$GITHUB_OUTPUT"
-          echo "nasm-location=$nasm_location" >> "$GITHUB_OUTPUT"
           if [[ "$NASM_INPUTS_HASH" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "nasm-inputs=$NASM_INPUTS_HASH" >> "$GITHUB_OUTPUT"
+            {
+              echo "nasm-prefix=x265-nasm-v1-$RUNNER_OS-$nasm_hash-$nasm_location-$CACHE_KIND-$nasm_mode-"
+              echo "nasm-inputs=$NASM_INPUTS_HASH"
+            } >> "$GITHUB_OUTPUT"
           fi
         fi
 
@@ -112,14 +112,15 @@ runs:
           ${{ steps.config.outputs.compiler-cache-prefix }}
           ${{ steps.config.outputs.legacy-restore-prefix }}
 
-    # Exact input generations bound the cache; only x86-64 publishes it.
+    # Older archives can seed misses. The launcher validates every object against its current inputs.
     - name: Restore shared NASM cache
       id: restore-nasm
       if: steps.config.outputs.nasm-inputs != ''
       uses: actions/cache/restore@v5
       with:
         path: .nasm-cache
-        key: x265-nasm-v1-${{ runner.os }}-${{ steps.config.outputs.nasm }}-${{ steps.config.outputs.nasm-location }}-${{ inputs.kind }}-${{ steps.config.outputs.nasm-mode }}-${{ steps.config.outputs.nasm-inputs }}-objects
+        key: ${{ steps.config.outputs.nasm-prefix }}${{ steps.config.outputs.nasm-inputs }}-objects
+        restore-keys: ${{ steps.config.outputs.nasm-prefix }}
 
     - name: Reset compiler cache statistics
       shell: msys2 {0}

@@ -245,7 +245,7 @@ runs:
           mingw-w64-clang-x86_64-cmake
           mingw-w64-clang-x86_64-ninja
           mingw-w64-clang-x86_64-ccache
-          mingw-w64-clang-x86_64-llvm
+          mingw-w64-clang-x86_64-llvm-tools
           ${{ inputs.extra-msys2-packages }}
 
     - name: Verify MSYS2 Toolchain
@@ -263,20 +263,27 @@ runs:
         echo "lsmash=${{ inputs.lsmash-repository }}@${{ inputs.lsmash-ref }} suffix=${{ inputs.lsmash-cache-suffix }} patch=${{ inputs.lsmash-patch-path }} cache=${{ steps.cache-keys.outputs.lsmash }} enabled=${{ inputs.use-lsmash }}"
         echo "gop_muxer=${{ inputs.gop-muxer-repository }}@${{ inputs.gop-muxer-ref }} suffix=${{ inputs.gop-muxer-cache-suffix }} patch=${{ inputs.gop-muxer-patch-path }} enabled=${{ inputs.use-gop-muxer }} cache=${{ steps.cache-keys.outputs.gop-muxer }}"
         echo "=== Toolchain paths and versions ==="
+        llvm_profdata=/clang64/bin/llvm-profdata.exe
         for tool in clang c++ ld.lld llvm-ar llvm-ranlib llvm-profdata cmake ninja pkg-config; do
-          tool_path=$(command -v "$tool")
+          case "$tool" in
+            llvm-profdata) tool_path="$llvm_profdata" ;;
+            *) tool_path=$(command -v "$tool") ;;
+          esac
           case "$tool_path" in
             /clang64/bin/*|/usr/bin/*) ;;
             *) echo "Unexpected $tool path: $tool_path" >&2; exit 1 ;;
           esac
           printf '%s=%s\n' "$tool" "$tool_path"
-          "$tool" --version | head -1
+          "$tool_path" --version | head -1
         done
+        # Git Bash and MSYS2 have different POSIX roots.
+        llvm_profdata_path=$(cygpath -am "$llvm_profdata")
+        printf 'X265_LLVM_PROFDATA=%s\n' "$llvm_profdata_path" >> "$GITHUB_ENV"
         echo "=== MSYS2 package provenance ==="
         pacman -Q \
           mingw-w64-clang-x86_64-clang \
           mingw-w64-clang-x86_64-lld \
-          mingw-w64-clang-x86_64-llvm \
+          mingw-w64-clang-x86_64-llvm-tools \
           mingw-w64-clang-x86_64-libc++ \
           mingw-w64-clang-x86_64-compiler-rt
 

@@ -3609,10 +3609,17 @@ def validate_windows_deps_checkout_scope(repo_root):
     install_packages = setup_with.get('install')
     if not isinstance(install_packages, str):
         fail('Setup MSYS2 install package list missing', action_path)
-    if 'mingw-w64-clang-x86_64-python' not in install_packages.split():
+    package_names = set(install_packages.split())
+    if 'mingw-w64-clang-x86_64-python' not in package_names:
         fail('Setup Windows dependencies must install CLANG64 Python for C++20 guard helpers', action_path)
-    if 'p7zip' in install_packages.split():
+    if 'p7zip' in package_names:
         fail('Setup Windows dependencies must not install p7zip globally; package steps install it on demand', action_path)
+    llvm_tools = 'mingw-w64-clang-x86_64-llvm-tools'
+    if llvm_tools not in package_names or 'mingw-w64-clang-x86_64-llvm' in package_names:
+        fail('Setup Windows dependencies must install only the CLANG64 LLVM tools package', action_path)
+    provenance = shell_active_logical_lines(action_step_run(parsed, action_path, 'Verify MSYS2 Toolchain'))
+    if not any(line.startswith('pacman -Q ') and llvm_tools in line.split() for line in provenance):
+        fail('Verify MSYS2 Toolchain must query the CLANG64 LLVM tools package', action_path)
     print('Windows dependency checkout scope validated')
 
 
@@ -5801,6 +5808,11 @@ def validate_required_snippets(repo_root, bash):
             REQUIRED_WINDOWS_DEPS_ACTION_SNIPPETS[3],
             REQUIRED_WINDOWS_DEPS_ACTION_SNIPPETS[7],
             REQUIRED_WINDOWS_DEPS_ACTION_SNIPPETS[8],
+            'llvm_profdata=/clang64/bin/llvm-profdata.exe',
+            'llvm-profdata) tool_path="$llvm_profdata" ;;',
+            '"$tool_path" --version | head -1',
+            'llvm_profdata_path=$(cygpath -am "$llvm_profdata")',
+            'printf \'X265_LLVM_PROFDATA=%s\\n\' "$llvm_profdata_path" >> "$GITHUB_ENV"',
         )),
         ('Install Cached FFmpeg', REQUIRED_WINDOWS_DEPS_ACTION_SNIPPETS[4:6]),
         ('Verify FFmpeg Install', REQUIRED_WINDOWS_DEPS_ACTION_SNIPPETS[6:7]),
@@ -6332,7 +6344,10 @@ def validate_pgo_fetch_scope(repo_root):
         'build_root="$PWD/$2"',
         'local destination="$build_root/x265-${target}.profdata"',
         'local metadata_path="$build_root/x265-${target}.profdata.metadata.json"',
+        'if [ -n "${X265_LLVM_PROFDATA:-}" ] &&',
+        'llvm_profdata_version=$("$X265_LLVM_PROFDATA" --version |',
         'current_toolchain="llvm-${llvm_profdata_version//[^A-Za-z0-9_.-]/_}"',
+        'echo "::warning::Unable to resolve CLANG64 llvm-profdata toolchain for PGO metadata diagnostics"',
         'fetch_output=$(timeout 180s git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 fetch --quiet origin "$branch" --depth=1 2>&1)',
         'echo "::warning::PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"',
         'echo "PGO profdata fetch timed out: target=${target} branch=${branch} after 180s"',
