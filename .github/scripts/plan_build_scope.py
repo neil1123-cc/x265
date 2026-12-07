@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+from http.client import HTTPException
 import os
 from pathlib import Path
 import re
@@ -126,7 +127,7 @@ def planned_scope(env):
     except HTTPError as error:
         print(f'Could not verify the Build baseline: HTTP {error.code}. Running the original build scope.')
         return False
-    except (KeyError, OSError, SubprocessError, TypeError, ValueError) as error:
+    except (HTTPException, KeyError, OSError, SubprocessError, TypeError, ValueError) as error:
         print(f'Could not verify the Build scope: {type(error).__name__}. Running the original build scope.')
         return False
 

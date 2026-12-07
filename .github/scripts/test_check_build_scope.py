@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+from http.client import IncompleteRead
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -117,6 +118,13 @@ class BuildScopeTests(unittest.TestCase):
                     self.assertFalse(scope.planned_scope(ENV))
             self.assertIn('HTTP 403', output.getvalue())
             self.assertNotIn('fixture-token', output.getvalue())
+
+    def test_truncated_api_response_keeps_compilation_enabled(self):
+        with patch.object(Path, 'read_text', return_value=json.dumps(PUSH)), redirect_stdout(StringIO()) as output:
+            with patch.object(scope, 'git', side_effect=[HEAD.encode(), b'', SUMMARY_DIFF]):
+                with patch.object(scope, 'urlopen', side_effect=IncompleteRead(b'partial response', 100)):
+                    self.assertFalse(scope.planned_scope(ENV))
+            self.assertIn('IncompleteRead', output.getvalue())
 
     def test_baseline_requires_acceptance_or_all_legacy_compile_jobs(self):
         new_jobs = scope.BASELINE_JOBS | {'build-acceptance'}
