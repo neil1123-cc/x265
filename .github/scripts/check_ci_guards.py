@@ -4782,6 +4782,12 @@ def validate_warning_scan_runtime_smokes(repo_root):
 FULL_EVENT_ENV_VALUE = '${{ needs.validate-deps-cache-suffix.outputs.full }}'
 BUILD_SKIP_PUSH_EVENT = "github.event_name == 'push' && (github.event.deleted || (startsWith(github.event.ref, 'refs/tags/') && !github.event.created))"
 PROFILING_SKIP_PUSH_EVENT = "github.event_name == 'push' && (github.event.deleted || !github.event.created)"
+GUARDRAIL_SPARSE_CHECKOUT = '.\n.github\nsource\n'
+RELEASE_SPARSE_CHECKOUT = (
+    '.github/scripts/check_release_needs.py\n'
+    '.github/scripts/validate_release_assets.sh\n'
+    '.github/scripts/wait_for_release_peer.py\n'
+)
 FULL_WARNING_SCAN_SHELL_CONDITION = '[ "${CI_FULL_EVENT}" = \'true\' ]'
 FULL_WARNING_SCAN_STEP_IF = "env.CI_FULL_EVENT == 'true'"
 
@@ -5309,18 +5315,27 @@ def validate_required_snippets(repo_root, bash):
     build_profiling_job = jobs.get('build')
     if not isinstance(build_profiling_job, dict):
         fail('missing workflow job: build', build_profiling_path)
-    for job_name in ('build', 'publish-release'):
-        checkout_step = workflow_step(build_profiling, build_profiling_path, job_name, 'Checkout X265')
-        checkout_with = checkout_step.get('with')
-        if not isinstance(checkout_with, dict):
-            fail(f'Build Profiling {job_name} Checkout X265 step must declare with inputs', build_profiling_path)
-        for key, value in {
-            'path': 'x265',
-            'fetch-depth': 0,
+    profiling_checkouts = {
+        'validate-guardrails': {
+            'fetch-depth': 1,
             'fetch-tags': True,
-        }.items():
-            if checkout_with.get(key) != value:
-                fail(f'Build Profiling {job_name} Checkout X265 must set {key}={value}', build_profiling_path)
+            'sparse-checkout': GUARDRAIL_SPARSE_CHECKOUT,
+        },
+        'build': {'path': 'x265', 'fetch-depth': 0, 'fetch-tags': True},
+        'publish-release': {
+            'path': 'x265',
+            'fetch-depth': 1,
+            'persist-credentials': False,
+            'sparse-checkout': RELEASE_SPARSE_CHECKOUT,
+            'sparse-checkout-cone-mode': False,
+        },
+    }
+    for job_name, checkout_inputs in profiling_checkouts.items():
+        checkout_step = workflow_step(build_profiling, build_profiling_path, job_name, 'Checkout X265')
+        if (checkout_step.get('uses') != 'actions/checkout@v6'
+                or checkout_step.get('if') is not None
+                or checkout_step.get('with') != checkout_inputs):
+            fail(f'Build Profiling {job_name} Checkout X265 must use actions/checkout@v6 with {checkout_inputs!r}', build_profiling_path)
     build_profiling_strategy = build_profiling_job.get('strategy')
     if not isinstance(build_profiling_strategy, dict):
         fail('Build Profiling build job must define a strategy', build_profiling_path)
@@ -6260,7 +6275,7 @@ def validate_checkout_scope(repo_root):
         if with_values.get('sparse-checkout') != expected:
             fail(f'{job_name} Checkout X265 must use sparse-checkout {expected!r}', path)
 
-    common_sparse = '.\n.github\nsource\n'
+    common_sparse = GUARDRAIL_SPARSE_CHECKOUT
     expect_sparse('validate-ci-guardrails', common_sparse)
     expect_sparse('validate-deps-cache-suffix', '.\n.github\n')
     expect_sparse('cxx20-warning-scan', common_sparse)
@@ -6268,11 +6283,7 @@ def validate_checkout_scope(repo_root):
     expect_sparse('cxx20-linux-gcc-compile-commands', common_sparse)
     expect_sparse('linux-clang-sanitizers', common_sparse)
     expect_sparse('build', common_sparse)
-    expect_sparse('publish-release', (
-        '.github/scripts/check_release_needs.py\n'
-        '.github/scripts/validate_release_assets.sh\n'
-        '.github/scripts/wait_for_release_peer.py\n'
-    ))
+    expect_sparse('publish-release', RELEASE_SPARSE_CHECKOUT)
 
     release_checkout = workflow_step(parsed, path, 'publish-release', 'Checkout X265')
     if release_checkout.get('uses') != 'actions/checkout@v6':
