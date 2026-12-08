@@ -46,78 +46,41 @@ jobs:
           set -euo pipefail
           python .github/scripts/run_python_ci_guard_bundle.py --suite update-deps
 
-      - name: Get Latest FFmpeg Release
-        id: ffmpeg
+      - name: Get Latest Dependency Refs
+        id: latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 --retry-max-time 45 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/FFmpeg/FFmpeg/tags?per_page=100" | \
-            jq -r '.[].name' | \
-            grep -E '^n[0-9]+\.[0-9]+$' | \
-            sort -Vr | \
-            sed -n '1p')
-          test -n "$TAG"
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "FFmpeg latest release: $TAG"
+          github_api() {
+            curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 --retry-max-time 45 \
+              -H "Authorization: Bearer $GH_TOKEN" "$1"
+          }
+          latest_tag() {
+            github_api "$1" | jq -r '.[].name' | grep -E "$2" | sort -Vr | sed -n '1p'
+          }
+          latest_sha() {
+            local sha
+            sha=$(github_api "$1" | jq -r '.[0].sha') || return
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid commit SHA from $1" >&2
+              return 1
+            fi
+            printf '%s\n' "$sha"
+          }
 
-      - name: Get Latest Mimalloc Release
-        id: mimalloc
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 --retry-max-time 45 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/microsoft/mimalloc/tags?per_page=100" | \
-            jq -r '.[].name' | \
-            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | \
-            sort -Vr | \
-            sed -n '1p')
-          test -n "$TAG"
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "mimalloc latest release: $TAG"
-
-      - name: Get Latest Obuparse Release
-        id: obuparse
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 --retry-max-time 45 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/dwbuiten/obuparse/tags?per_page=100" | \
-            jq -r '.[].name' | \
-            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | \
-            sort -Vr | \
-            sed -n '1p')
-          test -n "$TAG"
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "obuparse latest release: $TAG"
-
-      - name: Get Latest L-SMASH Commit
-        id: lsmash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          SHA=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 --retry-max-time 45 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/vimeo/l-smash/commits?sha=master&per_page=1" | jq -r '.[0].sha')
-          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid L-SMASH commit SHA from GitHub" >&2
-            exit 1
-          fi
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "L-SMASH latest commit: $SHA"
-
-      - name: Get Latest GOP muxer Commit
-        id: gop_muxer
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          SHA=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 2 --retry-max-time 45 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/msg7086/gop_muxer/commits?sha=master&per_page=1" | jq -r '.[0].sha')
-          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid GOP muxer commit SHA from GitHub" >&2
-            exit 1
-          fi
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "GOP muxer latest commit: $SHA"
+          ffmpeg=$(latest_tag "https://api.github.com/repos/FFmpeg/FFmpeg/tags?per_page=100" '^n[0-9]+\.[0-9]+$')
+          mimalloc=$(latest_tag "https://api.github.com/repos/microsoft/mimalloc/tags?per_page=100" '^v[0-9]+\.[0-9]+\.[0-9]+$')
+          obuparse=$(latest_tag "https://api.github.com/repos/dwbuiten/obuparse/tags?per_page=100" '^v[0-9]+\.[0-9]+\.[0-9]+$')
+          lsmash=$(latest_sha "https://api.github.com/repos/vimeo/l-smash/commits?sha=master&per_page=1")
+          gop_muxer=$(latest_sha "https://api.github.com/repos/msg7086/gop_muxer/commits?sha=master&per_page=1")
+          {
+            echo "ffmpeg=$ffmpeg"
+            echo "mimalloc=$mimalloc"
+            echo "obuparse=$obuparse"
+            echo "lsmash=$lsmash"
+            echo "gop_muxer=$gop_muxer"
+          } | tee -a "$GITHUB_OUTPUT"
 
       - name: Get Current Versions
         id: current
@@ -149,73 +112,55 @@ jobs:
         id: check
         run: |
           CHANGES=""
-          NEED_BUILD="false"
+          REFS_CHANGED="false"
 
-          if [ "${{ steps.ffmpeg.outputs.tag }}" != "${{ steps.current.outputs.ffmpeg }}" ]; then
-            CHANGES="${CHANGES}FFmpeg ${{ steps.current.outputs.ffmpeg }} -> ${{ steps.ffmpeg.outputs.tag }}, "
-            NEED_BUILD="true"
-            echo "ffmpeg_changed=true" >> $GITHUB_OUTPUT
-          else
-            echo "ffmpeg_changed=false" >> $GITHUB_OUTPUT
+          if [ "${{ steps.latest.outputs.ffmpeg }}" != "${{ steps.current.outputs.ffmpeg }}" ]; then
+            CHANGES="${CHANGES}FFmpeg ${{ steps.current.outputs.ffmpeg }} -> ${{ steps.latest.outputs.ffmpeg }}, "
+            REFS_CHANGED="true"
           fi
 
-          if [ "${{ steps.mimalloc.outputs.tag }}" != "${{ steps.current.outputs.mimalloc }}" ]; then
-            CHANGES="${CHANGES}mimalloc ${{ steps.current.outputs.mimalloc }} -> ${{ steps.mimalloc.outputs.tag }}, "
-            NEED_BUILD="true"
-            echo "mimalloc_changed=true" >> $GITHUB_OUTPUT
-          else
-            echo "mimalloc_changed=false" >> $GITHUB_OUTPUT
+          if [ "${{ steps.latest.outputs.mimalloc }}" != "${{ steps.current.outputs.mimalloc }}" ]; then
+            CHANGES="${CHANGES}mimalloc ${{ steps.current.outputs.mimalloc }} -> ${{ steps.latest.outputs.mimalloc }}, "
+            REFS_CHANGED="true"
           fi
 
-          if [ "${{ steps.obuparse.outputs.tag }}" != "${{ steps.current.outputs.obuparse }}" ]; then
-            CHANGES="${CHANGES}obuparse ${{ steps.current.outputs.obuparse }} -> ${{ steps.obuparse.outputs.tag }}, "
-            NEED_BUILD="true"
-            echo "obuparse_changed=true" >> $GITHUB_OUTPUT
-          else
-            echo "obuparse_changed=false" >> $GITHUB_OUTPUT
+          if [ "${{ steps.latest.outputs.obuparse }}" != "${{ steps.current.outputs.obuparse }}" ]; then
+            CHANGES="${CHANGES}obuparse ${{ steps.current.outputs.obuparse }} -> ${{ steps.latest.outputs.obuparse }}, "
+            REFS_CHANGED="true"
           fi
 
-          if [ -n "${{ steps.current.outputs.lsmash_sha }}" ] && [ "${{ steps.lsmash.outputs.sha }}" != "${{ steps.current.outputs.lsmash_sha }}" ]; then
+          if [ -n "${{ steps.current.outputs.lsmash_sha }}" ] && [ "${{ steps.latest.outputs.lsmash }}" != "${{ steps.current.outputs.lsmash_sha }}" ]; then
             CURRENT_LSMASH_SHORT=$(printf '%s' "${{ steps.current.outputs.lsmash_sha }}" | cut -c1-8)
-            LATEST_LSMASH_SHORT=$(printf '%s' "${{ steps.lsmash.outputs.sha }}" | cut -c1-8)
+            LATEST_LSMASH_SHORT=$(printf '%s' "${{ steps.latest.outputs.lsmash }}" | cut -c1-8)
             CHANGES="${CHANGES}L-SMASH ${CURRENT_LSMASH_SHORT} -> ${LATEST_LSMASH_SHORT}, "
-            NEED_BUILD="true"
-            echo "lsmash_changed=true" >> $GITHUB_OUTPUT
-          else
-            echo "lsmash_changed=false" >> $GITHUB_OUTPUT
+            REFS_CHANGED="true"
           fi
 
-          if [ -n "${{ steps.current.outputs.gop_muxer_sha }}" ] && [ "${{ steps.gop_muxer.outputs.sha }}" != "${{ steps.current.outputs.gop_muxer_sha }}" ]; then
+          if [ -n "${{ steps.current.outputs.gop_muxer_sha }}" ] && [ "${{ steps.latest.outputs.gop_muxer }}" != "${{ steps.current.outputs.gop_muxer_sha }}" ]; then
             CURRENT_GOP_MUXER_SHORT=$(printf '%s' "${{ steps.current.outputs.gop_muxer_sha }}" | cut -c1-8)
-            LATEST_GOP_MUXER_SHORT=$(printf '%s' "${{ steps.gop_muxer.outputs.sha }}" | cut -c1-8)
+            LATEST_GOP_MUXER_SHORT=$(printf '%s' "${{ steps.latest.outputs.gop_muxer }}" | cut -c1-8)
             CHANGES="${CHANGES}GOP muxer ${CURRENT_GOP_MUXER_SHORT} -> ${LATEST_GOP_MUXER_SHORT}, "
-            NEED_BUILD="true"
-            echo "gop_muxer_changed=true" >> $GITHUB_OUTPUT
-          else
-            echo "gop_muxer_changed=false" >> $GITHUB_OUTPUT
+            REFS_CHANGED="true"
           fi
 
+          NEED_BUILD="$REFS_CHANGED"
           if [ ! -f .github/deps-cache.json ]; then
             NEED_BUILD="true"
             CHANGES="${CHANGES}first run (initializing cache), "
-            echo "first_run=true" >> $GITHUB_OUTPUT
-          else
-            echo "first_run=false" >> $GITHUB_OUTPUT
           fi
 
           echo "changes=${CHANGES%,*}" >> $GITHUB_OUTPUT
+          echo "refs_changed=$REFS_CHANGED" >> $GITHUB_OUTPUT
           echo "need_build=$NEED_BUILD" >> $GITHUB_OUTPUT
 
           if [ "$NEED_BUILD" = "true" ]; then
             echo "=== Changes detected: ${CHANGES%,*} ==="
-            echo "L-SMASH cache suffix remains: $(sed -n '/lsmash-cache-suffix:/,/lsmash-path:/p' .github/actions/setup-windows-deps/action.yml | sed -n 's/^ *default: //p' | head -1)"
-            echo "GOP muxer cache suffix remains: $(sed -n '/gop-muxer-cache-suffix:/,/gop-muxer-path:/p' .github/actions/setup-windows-deps/action.yml | sed -n 's/^ *default: //p' | head -1)"
           else
             echo "=== No changes detected ==="
           fi
 
       - name: Update Dependency Refs
-        if: steps.check.outputs.ffmpeg_changed == 'true' || steps.check.outputs.mimalloc_changed == 'true' || steps.check.outputs.obuparse_changed == 'true' || steps.check.outputs.lsmash_changed == 'true' || steps.check.outputs.gop_muxer_changed == 'true'
+        if: steps.check.outputs.refs_changed == 'true'
         run: |
           set -euo pipefail
           action=.github/actions/setup-windows-deps/action.yml
@@ -229,22 +174,22 @@ jobs:
           gop_muxer_suffix=$(sed -n '/gop-muxer-cache-suffix:/,/gop-muxer-path:/p' "$action" | sed -n 's/^ *default: //p' | head -1)
           echo "Current L-SMASH cache suffix: ${lsmash_suffix}"
           echo "Current GOP muxer cache suffix: ${gop_muxer_suffix}"
-          sed -i "0,/default: n[0-9]\+\.[0-9]\+/s//default: ${{ steps.ffmpeg.outputs.tag }}/" "$action"
-          sed -i "0,/default: v[0-9]\+\.[0-9]\+\.[0-9]\+/s//default: ${{ steps.mimalloc.outputs.tag }}/" "$action"
-          sed -i "/obuparse-ref:/,/extra-msys2-packages:/s/default: v[0-9]\+\.[0-9]\+\.[0-9]\+/default: ${{ steps.obuparse.outputs.tag }}/" "$action"
-          sed -i "/lsmash-ref:/,/lsmash-cache-suffix:/s/default: [0-9a-f]\{40\}/default: ${{ steps.lsmash.outputs.sha }}/" "$action"
-          sed -i "/gop-muxer-ref:/,/gop-muxer-cache-suffix:/s/default: [0-9a-f]\{40\}/default: ${{ steps.gop_muxer.outputs.sha }}/" "$action"
+          sed -i "0,/default: n[0-9]\+\.[0-9]\+/s//default: ${{ steps.latest.outputs.ffmpeg }}/" "$action"
+          sed -i "0,/default: v[0-9]\+\.[0-9]\+\.[0-9]\+/s//default: ${{ steps.latest.outputs.mimalloc }}/" "$action"
+          sed -i "/obuparse-ref:/,/extra-msys2-packages:/s/default: v[0-9]\+\.[0-9]\+\.[0-9]\+/default: ${{ steps.latest.outputs.obuparse }}/" "$action"
+          sed -i "/lsmash-ref:/,/lsmash-cache-suffix:/s/default: [0-9a-f]\{40\}/default: ${{ steps.latest.outputs.lsmash }}/" "$action"
+          sed -i "/gop-muxer-ref:/,/gop-muxer-cache-suffix:/s/default: [0-9a-f]\{40\}/default: ${{ steps.latest.outputs.gop_muxer }}/" "$action"
 
       - name: Update Deps Cache
         if: steps.check.outputs.need_build == 'true'
         run: |
           cat > .github/deps-cache.json << EOF
           {
-            "ffmpeg": "${{ steps.ffmpeg.outputs.tag }}",
-            "mimalloc": "${{ steps.mimalloc.outputs.tag }}",
-            "lsmash": "${{ steps.lsmash.outputs.sha }}",
-            "obuparse": "${{ steps.obuparse.outputs.tag }}",
-            "gop_muxer": "${{ steps.gop_muxer.outputs.sha }}",
+            "ffmpeg": "${{ steps.latest.outputs.ffmpeg }}",
+            "mimalloc": "${{ steps.latest.outputs.mimalloc }}",
+            "lsmash": "${{ steps.latest.outputs.lsmash }}",
+            "obuparse": "${{ steps.latest.outputs.obuparse }}",
+            "gop_muxer": "${{ steps.latest.outputs.gop_muxer }}",
             "updated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
           EOF

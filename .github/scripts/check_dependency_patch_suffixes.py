@@ -18,7 +18,6 @@ DEPENDENCY_RULES = (
         'ref_field': 'lsmash-ref',
         'repository_field': 'lsmash-repository',
         'expected_repository': 'vimeo/l-smash',
-        'latest_step_id': 'lsmash',
         'latest_api': 'https://api.github.com/repos/vimeo/l-smash/commits?sha=master&per_page=1',
         'patch_path': '.github/patches/l-smash-clang-coff-refptr.patch',
         'patch_field': 'lsmash-patch-path',
@@ -47,7 +46,6 @@ DEPENDENCY_RULES = (
         'ref_field': 'gop-muxer-ref',
         'repository_field': 'gop-muxer-repository',
         'expected_repository': 'msg7086/gop_muxer',
-        'latest_step_id': 'gop_muxer',
         'latest_api': 'https://api.github.com/repos/msg7086/gop_muxer/commits?sha=master&per_page=1',
         'patch_path': '.github/patches/gop-muxer-lsmash-add-box.patch',
         'patch_field': 'gop-muxer-patch-path',
@@ -72,31 +70,27 @@ DEPS_CACHE_REF_RULES = (
         'cache_key': 'ffmpeg',
         'action_field': 'ffmpeg-ref',
         'tag_pattern': FFMPEG_TAG_RE,
-        'latest_step_id': 'ffmpeg',
         'latest_api': 'https://api.github.com/repos/FFmpeg/FFmpeg/tags?per_page=100',
-        'update_ref_snippet': 'sed -i "0,/default: n[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.ffmpeg.outputs.tag }}/" "$action"',
+        'update_ref_snippet': 'sed -i "0,/default: n[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.latest.outputs.ffmpeg }}/" "$action"',
     },
     {
         'name': 'mimalloc',
         'cache_key': 'mimalloc',
         'action_field': 'mimalloc-ref',
         'tag_pattern': SEMVER_TAG_RE,
-        'latest_step_id': 'mimalloc',
         'latest_api': 'https://api.github.com/repos/microsoft/mimalloc/tags?per_page=100',
-        'update_ref_snippet': 'sed -i "0,/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.mimalloc.outputs.tag }}/" "$action"',
+        'update_ref_snippet': 'sed -i "0,/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.latest.outputs.mimalloc }}/" "$action"',
     },
     {
         'name': 'Obuparse',
         'cache_key': 'obuparse',
         'action_field': 'obuparse-ref',
         'tag_pattern': SEMVER_TAG_RE,
-        'latest_step_id': 'obuparse',
         'latest_api': 'https://api.github.com/repos/dwbuiten/obuparse/tags?per_page=100',
-        'update_ref_snippet': 'sed -i "/obuparse-ref:/,/extra-msys2-packages:/s/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/default: ${{ steps.obuparse.outputs.tag }}/" "$action"',
+        'update_ref_snippet': 'sed -i "/obuparse-ref:/,/extra-msys2-packages:/s/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/default: ${{ steps.latest.outputs.obuparse }}/" "$action"',
     },
     *DEPENDENCY_RULES,
 )
-TAG_CACHE_REF_RULES = tuple(rule for rule in DEPS_CACHE_REF_RULES if 'tag_pattern' in rule)
 PATCH_SUFFIX_RULES = DEPENDENCY_RULES
 
 
@@ -249,28 +243,31 @@ def validate_update_deps_provenance(repo_root):
     if not update_path.is_file():
         fail('missing update-deps workflow', update_path)
     text = update_path.read_text()
-    for rule in TAG_CACHE_REF_RULES:
+    for rule in DEPS_CACHE_REF_RULES:
+        key = rule['cache_key']
+        api = rule['latest_api']
+        output = f'${{{{ steps.latest.outputs.{key} }}}}'
+        tag_pattern = rule.get('tag_pattern')
+        if tag_pattern is not None:
+            lookup = f'''{key}=$(latest_tag "{api}" '{tag_pattern.pattern}')'''
+            update_ref = rule['update_ref_snippet']
+        else:
+            lookup = f'{key}=$(latest_sha "{api}")'
+            update_ref = (
+                f'sed -i "/{rule["ref_field"]}:/,/{rule["suffix_field"]}:/'
+                f's/default: [0-9a-f]\\{{40\\}}/default: {output}/" "$action"'
+            )
         required = (
-            rule['latest_api'],
-            f'id: {rule["latest_step_id"]}',
-            rule['update_ref_snippet'],
-            f'"{rule["cache_key"]}": "${{{{ steps.{rule["latest_step_id"]}.outputs.tag }}}}"',
-        )
-        for snippet in required:
-            if snippet not in text:
-                fail(f"update-deps workflow is not pinned to {rule['name']} provenance snippet: {snippet}", update_path)
-    for rule in DEPENDENCY_RULES:
-        required = (
-            f'https://api.github.com/repos/{rule["expected_repository"]}/commits?sha=master&per_page=1',
-            f'id: {rule["latest_step_id"]}',
-            f'${{{{ steps.{rule["latest_step_id"]}.outputs.sha }}}}',
-            f'/{rule["ref_field"]}:/,/{rule["suffix_field"]}:/s/default: [0-9a-f]\\{{40\\}}/',
-            f'"{rule["cache_key"]}": "${{{{ steps.{rule["latest_step_id"]}.outputs.sha }}}}"',
+            lookup,
+            f'echo "{key}=${key}"',
+            update_ref,
+            f'"{key}": "{output}"',
         )
         for snippet in required:
             if snippet not in text:
                 fail(f"update-deps workflow is not pinned to {rule['name']} provenance snippet: {snippet}", update_path)
     for snippet in (
+        'id: latest',
         'for anchor in ffmpeg-ref mimalloc-ref obuparse-ref lsmash-ref lsmash-cache-suffix gop-muxer-ref gop-muxer-cache-suffix; do',
     ):
         if snippet not in text:

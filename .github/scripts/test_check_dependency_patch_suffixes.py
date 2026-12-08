@@ -99,31 +99,21 @@ name: Update Dependencies
 jobs:
   update-deps:
     steps:
-      - name: Get Latest FFmpeg Release
-        id: ffmpeg
+      - name: Get Latest Dependency Refs
+        id: latest
         run: |
-          TAG=$(curl -fsSL "https://api.github.com/repos/FFmpeg/FFmpeg/tags?per_page=100" | jq -r '.[].name')
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-      - name: Get Latest Mimalloc Release
-        id: mimalloc
-        run: |
-          TAG=$(curl -fsSL "https://api.github.com/repos/microsoft/mimalloc/tags?per_page=100" | jq -r '.[].name')
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-      - name: Get Latest Obuparse Release
-        id: obuparse
-        run: |
-          TAG=$(curl -fsSL "https://api.github.com/repos/dwbuiten/obuparse/tags?per_page=100" | jq -r '.[].name')
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-      - name: Get Latest L-SMASH Commit
-        id: lsmash
-        run: |
-          SHA=$(curl -fsSL "https://api.github.com/repos/vimeo/l-smash/commits?sha=master&per_page=1" | jq -r '.[0].sha')
-          echo "sha=$SHA" >> $GITHUB_OUTPUT
-      - name: Get Latest GOP muxer Commit
-        id: gop_muxer
-        run: |
-          SHA=$(curl -fsSL "https://api.github.com/repos/msg7086/gop_muxer/commits?sha=master&per_page=1" | jq -r '.[0].sha')
-          echo "sha=$SHA" >> $GITHUB_OUTPUT
+          ffmpeg=$(latest_tag "https://api.github.com/repos/FFmpeg/FFmpeg/tags?per_page=100" '^n[0-9]+\\.[0-9]+$')
+          mimalloc=$(latest_tag "https://api.github.com/repos/microsoft/mimalloc/tags?per_page=100" '^v[0-9]+\\.[0-9]+\\.[0-9]+$')
+          obuparse=$(latest_tag "https://api.github.com/repos/dwbuiten/obuparse/tags?per_page=100" '^v[0-9]+\\.[0-9]+\\.[0-9]+$')
+          lsmash=$(latest_sha "https://api.github.com/repos/vimeo/l-smash/commits?sha=master&per_page=1")
+          gop_muxer=$(latest_sha "https://api.github.com/repos/msg7086/gop_muxer/commits?sha=master&per_page=1")
+          {
+            echo "ffmpeg=$ffmpeg"
+            echo "mimalloc=$mimalloc"
+            echo "obuparse=$obuparse"
+            echo "lsmash=$lsmash"
+            echo "gop_muxer=$gop_muxer"
+          } | tee -a "$GITHUB_OUTPUT"
       - name: Update Dependency Refs
         run: |
           for anchor in ffmpeg-ref mimalloc-ref obuparse-ref lsmash-ref lsmash-cache-suffix gop-muxer-ref gop-muxer-cache-suffix; do
@@ -133,20 +123,20 @@ jobs:
           gop_muxer_suffix=$(sed -n '/gop-muxer-cache-suffix:/,/gop-muxer-path:/p' "$action" | sed -n 's/^ *default: //p' | head -1)
           echo "Current L-SMASH cache suffix: ${lsmash_suffix}"
           echo "Current GOP muxer cache suffix: ${gop_muxer_suffix}"
-          sed -i "0,/default: n[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.ffmpeg.outputs.tag }}/" "$action"
-          sed -i "0,/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.mimalloc.outputs.tag }}/" "$action"
-          sed -i "/obuparse-ref:/,/extra-msys2-packages:/s/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/default: ${{ steps.obuparse.outputs.tag }}/" "$action"
-          sed -i "/lsmash-ref:/,/lsmash-cache-suffix:/s/default: [0-9a-f]\\{40\\}/default: ${{ steps.lsmash.outputs.sha }}/" "$action"
-          sed -i "/gop-muxer-ref:/,/gop-muxer-cache-suffix:/s/default: [0-9a-f]\\{40\\}/default: ${{ steps.gop_muxer.outputs.sha }}/" "$action"
+          sed -i "0,/default: n[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.latest.outputs.ffmpeg }}/" "$action"
+          sed -i "0,/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/s//default: ${{ steps.latest.outputs.mimalloc }}/" "$action"
+          sed -i "/obuparse-ref:/,/extra-msys2-packages:/s/default: v[0-9]\\+\\.[0-9]\\+\\.[0-9]\\+/default: ${{ steps.latest.outputs.obuparse }}/" "$action"
+          sed -i "/lsmash-ref:/,/lsmash-cache-suffix:/s/default: [0-9a-f]\\{40\\}/default: ${{ steps.latest.outputs.lsmash }}/" "$action"
+          sed -i "/gop-muxer-ref:/,/gop-muxer-cache-suffix:/s/default: [0-9a-f]\\{40\\}/default: ${{ steps.latest.outputs.gop_muxer }}/" "$action"
       - name: Update Deps Cache
         run: |
           cat > .github/deps-cache.json << EOF
           {
-            "ffmpeg": "${{ steps.ffmpeg.outputs.tag }}",
-            "mimalloc": "${{ steps.mimalloc.outputs.tag }}",
-            "lsmash": "${{ steps.lsmash.outputs.sha }}",
-            "obuparse": "${{ steps.obuparse.outputs.tag }}",
-            "gop_muxer": "${{ steps.gop_muxer.outputs.sha }}"
+            "ffmpeg": "${{ steps.latest.outputs.ffmpeg }}",
+            "mimalloc": "${{ steps.latest.outputs.mimalloc }}",
+            "lsmash": "${{ steps.latest.outputs.lsmash }}",
+            "obuparse": "${{ steps.latest.outputs.obuparse }}",
+            "gop_muxer": "${{ steps.latest.outputs.gop_muxer }}"
           }
           EOF
 '''
@@ -364,6 +354,17 @@ def main():
             'https://api.github.com/repos/other/gop_muxer/commits?sha=master&per_page=1',
         )
         expect_fail(run('--repo-root', str(repo)), 'update-deps workflow is not pinned to GOP muxer provenance snippet')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        write_repo(repo)
+        replace_text(
+            repo / '.github' / 'workflows' / 'update-deps.yml',
+            'echo "gop_muxer=$gop_muxer"',
+            'echo "gop_muxer=$lsmash"',
+        )
+        expect_fail(run('--repo-root', str(repo)), 'update-deps workflow is not pinned to GOP muxer provenance snippet')
+
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         write_repo(repo)
