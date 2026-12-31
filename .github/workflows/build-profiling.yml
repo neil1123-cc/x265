@@ -128,7 +128,7 @@ jobs:
             [ -z "${seen[$dll_key]:-}" ] || continue
 
             dll_path=''
-            for base in /clang64/bin /mingw64/bin /usr/bin; do
+            for base in /clang64/bin /usr/bin; do
               if [ -f "$base/$dll_name" ]; then
                 dll_path="$base/$dll_name"
                 break
