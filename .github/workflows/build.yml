@@ -161,7 +161,7 @@ jobs:
       shell: msys2 {0}
       run: |
         set -ex
-        export PATH="/clang64/bin:/usr/bin:/mingw64/bin"
+        export PATH="/clang64/bin:/usr/bin"
         echo "=== Step 1: Check library files ==="
         ls -la /usr/local/lib/liblsmash.a /usr/local/lib/libobuparse.a 2>&1
         echo "=== Step 2: Check symbols in liblsmash ==="

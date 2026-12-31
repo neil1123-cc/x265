@@ -237,7 +237,7 @@ runs:
       shell: msys2 {0}
       run: |
         set -x
-        export PATH="/clang64/bin:/usr/bin:/mingw64/bin"
+        export PATH="/clang64/bin:/usr/bin"
         hash -r
         clang --version
 
