@@ -5893,18 +5893,18 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
     with_values = step.get('with')
     if not isinstance(with_values, dict):
         fail('Windows GCC diagnostics setup is missing with inputs', build_path)
-    if with_values.get('msystem') != 'MINGW64':
-        fail('Windows GCC diagnostics setup must run under MINGW64', build_path)
+    if with_values.get('msystem') != 'UCRT64':
+        fail('Windows GCC diagnostics setup must run under UCRT64', build_path)
     packages = with_values.get('install')
     if not isinstance(packages, str):
         fail('Windows GCC diagnostics setup must declare an MSYS2 install package list', build_path)
     package_set = set(packages.split())
     for required in (
         'git',
-        'mingw-w64-x86_64-cmake',
-        'mingw-w64-x86_64-gcc',
-        'mingw-w64-x86_64-ninja',
-        'mingw-w64-x86_64-python',
+        'mingw-w64-ucrt-x86_64-cmake',
+        'mingw-w64-ucrt-x86_64-gcc',
+        'mingw-w64-ucrt-x86_64-ninja',
+        'mingw-w64-ucrt-x86_64-python',
     ):
         if required not in package_set:
             fail(f'Windows GCC diagnostics setup must install {required}', build_path)

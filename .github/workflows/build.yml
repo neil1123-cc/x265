@@ -605,14 +605,14 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           release: false
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-python
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
 
       - name: Run GCC C++20 compile command diagnostics
         run: |
@@ -633,6 +633,7 @@ jobs:
 
           configure_cxx20_scan x265/source build/cxx20-gcc-compile-commands \
             --cxx-compiler=g++ \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
             -DENABLE_CLI=ON \
             -DENABLE_ASSEMBLY=OFF \
             -DENABLE_HDR10_PLUS=ON \
@@ -662,6 +663,7 @@ jobs:
           (
             configure_cxx20_scan x265/source build/cxx20-gcc-compile-commands-12bit \
               --cxx-compiler=g++ \
+              -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
               -DENABLE_CLI=OFF \
               -DENABLE_ASSEMBLY=OFF \
               -DENABLE_HDR10_PLUS=OFF \
