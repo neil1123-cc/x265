@@ -46,7 +46,7 @@ class WindowsCacheModesTest(unittest.TestCase):
             env.pop('CI_FULL_EVENT', None)
         else:
             env['CI_FULL_EVENT'] = full_event
-        inputs = {'compiler': 'gcc' if kind == 'diagnostics-gcc' else 'clang',
+        inputs = {'compiler': 'gcc' if kind == 'diagnostics-gcc-ucrt64' else 'clang',
                   'kind': kind, 'target-cpu': cpu, 'isolate-compiler-cache': str(isolate).lower()}
         for variable, name in (('CACHE_COMPILER', 'compiler'), ('CACHE_KIND', 'kind'), ('CACHE_CPU', 'target-cpu'),
                                ('ISOLATE_COMPILER_CACHE', 'isolate-compiler-cache')):
@@ -106,11 +106,15 @@ class WindowsCacheModesTest(unittest.TestCase):
                     self.assertTrue(result['nasm-restore-keys'][0].endswith(f'-{kind}-{nasm_mode}-'))
 
     def test_other_cache_callers_use_their_existing_event_prefixes(self):
+        build = load_yaml(REPO, Path('.github/workflows/build.yml'))
+        steps = build['jobs']['cxx20-gcc-compile-commands']['steps']
+        cache = next(step for step in steps if step.get('id') == 'compiler-cache')
+        self.assertEqual(cache['with']['kind'], 'diagnostics-gcc-ucrt64')
         cases = (
             ('profiling', 'push', 'refs/tags/4.3', '23.1.6', None),
             ('pgo', 'workflow_dispatch', 'refs/heads/master', '23.1.6', None),
-            ('diagnostics-gcc', 'pull_request', 'refs/pull/5/merge', '16.1.0', 'false'),
-            ('diagnostics-gcc', 'workflow_dispatch', 'refs/heads/master', '16.1.0', 'true'),
+            ('diagnostics-gcc-ucrt64', 'pull_request', 'refs/pull/5/merge', '16.1.0', 'false'),
+            ('diagnostics-gcc-ucrt64', 'workflow_dispatch', 'refs/heads/master', '16.1.0', 'true'),
         )
         for kind, event, ref, compiler, full_event in cases:
             with self.subTest(kind=kind, event=event):

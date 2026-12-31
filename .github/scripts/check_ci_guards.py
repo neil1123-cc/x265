@@ -6049,22 +6049,24 @@ def validate_windows_gcc_diagnostics_setup(repo_root):
     with_values = step.get('with')
     if not isinstance(with_values, dict):
         fail('Windows GCC diagnostics setup is missing with inputs', build_path)
-    if with_values.get('msystem') != 'MINGW64':
-        fail('Windows GCC diagnostics setup must run under MINGW64', build_path)
+    if with_values.get('msystem') != 'UCRT64':
+        fail('Windows GCC diagnostics setup must run under UCRT64', build_path)
     packages = with_values.get('install')
     if not isinstance(packages, str):
         fail('Windows GCC diagnostics setup must declare an MSYS2 install package list', build_path)
     package_set = set(packages.split())
     for required in (
-        'mingw-w64-x86_64-ccache',
-        'mingw-w64-x86_64-gcc',
+        'mingw-w64-ucrt-x86_64-ccache',
+        'mingw-w64-ucrt-x86_64-gcc',
     ):
         if required not in package_set:
             fail(f'Windows GCC diagnostics setup must install {required}', build_path)
-    for forbidden in ('git', 'make', 'nasm', 'pkgconf', 'mingw-w64-x86_64-python',
-                      'mingw-w64-x86_64-cmake', 'mingw-w64-x86_64-ninja'):
-        if forbidden in package_set:
-            fail(f'Windows GCC diagnostics setup must not install unused MSYS2 package {forbidden}', build_path)
+    for package in sorted(package_set):
+        if package.startswith('mingw-w64-x86_64-') or package in (
+            'git', 'make', 'nasm', 'pkgconf', 'mingw-w64-ucrt-x86_64-python',
+            'mingw-w64-ucrt-x86_64-cmake', 'mingw-w64-ucrt-x86_64-ninja',
+        ):
+            fail(f'Windows GCC diagnostics setup must not install unused MSYS2 package {package}', build_path)
     find_tools = workflow_step(parsed, build_path, 'cxx20-gcc-compile-commands', 'Find runner build tools')
     if find_tools.get('shell') != 'pwsh' or not {
         f'"X265_RUNNER_{tool.upper()}=$((Get-Command {tool}.exe -CommandType Application -TotalCount 1).Source)" >> $env:GITHUB_ENV'

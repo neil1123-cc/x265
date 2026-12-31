@@ -3542,10 +3542,24 @@ def main():
                 'warning-scan-dependencies',
             ),
             case(
+                lambda repo: replace_text(build_workflow(repo), 'msystem: UCRT64', 'msystem: MINGW64'),
+                'Windows GCC diagnostics setup must run under UCRT64',
+                'windows-gcc-diagnostics-setup',
+            ),
+            case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            mingw-w64-x86_64-gcc',
-                    '            git\n            mingw-w64-x86_64-gcc',
+                    '            mingw-w64-ucrt-x86_64-gcc',
+                    '            mingw-w64-x86_64-gcc\n            mingw-w64-ucrt-x86_64-gcc',
+                ),
+                'Windows GCC diagnostics setup must not install unused MSYS2 package mingw-w64-x86_64-gcc',
+                'windows-gcc-diagnostics-setup',
+            ),
+            case(
+                lambda repo: replace_text(
+                    build_workflow(repo),
+                    '            mingw-w64-ucrt-x86_64-gcc',
+                    '            git\n            mingw-w64-ucrt-x86_64-gcc',
                 ),
                 'Windows GCC diagnostics setup must not install unused MSYS2 package git',
                 'windows-gcc-diagnostics-setup',
@@ -3553,8 +3567,8 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    "            mingw-w64-x86_64-gcc",
-                    "            make\n            mingw-w64-x86_64-gcc",
+                    "            mingw-w64-ucrt-x86_64-gcc",
+                    "            make\n            mingw-w64-ucrt-x86_64-gcc",
                 ),
                 'Windows GCC diagnostics setup must not install unused MSYS2 package make',
                 'windows-gcc-diagnostics-setup',
@@ -3562,10 +3576,10 @@ def main():
             case(
                 lambda repo: replace_text(
                     build_workflow(repo),
-                    '            mingw-w64-x86_64-gcc',
-                    '            mingw-w64-x86_64-python\n            mingw-w64-x86_64-gcc',
+                    '            mingw-w64-ucrt-x86_64-gcc',
+                    '            mingw-w64-ucrt-x86_64-python\n            mingw-w64-ucrt-x86_64-gcc',
                 ),
-                'Windows GCC diagnostics setup must not install unused MSYS2 package mingw-w64-x86_64-python',
+                'Windows GCC diagnostics setup must not install unused MSYS2 package mingw-w64-ucrt-x86_64-python',
                 'windows-gcc-diagnostics-setup',
             ),
             case(

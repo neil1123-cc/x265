@@ -155,8 +155,8 @@ def main():
         gcc_modules_dir = root / 'gcc-standard-library-modules'
         gcc_modules = [
             (f'g++ -std=gnu++20 -c {path}', path)
-            for path in ('C:/msys64/mingw64/include/c++/16.2.0/bits/std.cc',
-                         'C:/msys64/mingw64/include/c++/16.2.0/bits/std.compat.cc')
+            for path in ('C:/msys64/ucrt64/include/c++/16.2.0/bits/std.cc',
+                         'C:/msys64/ucrt64/include/c++/16.2.0/bits/std.compat.cc')
         ]
         write_compile_commands_entries(gcc_modules_dir, gcc_modules + [
             ('g++ -std=gnu++20 -DX265_DEPTH=8 -c source/common/common.cpp', 'source/common/common.cpp'),

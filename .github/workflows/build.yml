@@ -664,18 +664,18 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           release: false
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-ccache
-            mingw-w64-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ccache
+            mingw-w64-ucrt-x86_64-gcc
 
       - name: Cache GCC diagnostics compilation
         id: compiler-cache
         uses: ./x265/.github/actions/cache-windows-build
         with:
           target-cpu: x86-64
-          kind: diagnostics-gcc
+          kind: diagnostics-gcc-ucrt64
           compiler: gcc
 
       - name: Run GCC C++20 compile command diagnostics
